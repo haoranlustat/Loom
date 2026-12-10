@@ -1,179 +1,108 @@
 <p align="center">
-  <img src="assets/loom-hero.svg" alt="Loom: ten coloured threads hang from a beam; at the falsify bar three are cut, and the seven that pass are woven into cloth." width="100%">
+  <img src="assets/loom-hero.png" alt="Loom: ten coloured threads hang from a beam. At the blind check three are cut; the seven that pass are woven into cloth." width="100%">
 </p>
 
 # Loom: One Researcher, Ten Agent Research Threads
 
 [![CI](https://github.com/haoranlustat/loom/actions/workflows/ci.yml/badge.svg)](https://github.com/haoranlustat/loom/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-2f3e7a.svg)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/license-MIT-1a1a1a.svg)](LICENSE)
 
-## What is Loom?
+**Loom lets one researcher supervise many AI research agents. Every result an agent
+reports is checked by an independent, blind agent before it reaches you.**
 
-Suppose you start ten AI agents on ten research questions before lunch. By evening
-you have ten reports. Each is fluent, confident and plausible, and you cannot tell
-which ones are right without redoing the work. Running the agents was easy. Reading
-them is what breaks.
+It is an [agent skill](skills/loom/SKILL.md): one page of instructions your agents
+follow, and one small tool that keeps the records.
 
-Loom is a method for that moment. It does not run experiments, schedule jobs, or
-care which framework your agents use. It governs one thing: **what a result has to
-look like before it is allowed to reach you.**
+## What Loom is for
 
-Under Loom, an agent does not write a report. It asserts a *claim*: one sentence that
-could be proven wrong, tied to the raw evidence. A second agent, shown only the claim
-and the evidence, tries to break it. What it fails to break is what you read.
+Starting ten agents on ten research questions is easy. By evening you have ten
+reports. Each is fluent and confident, and you cannot tell which are right without
+redoing the work yourself.
 
-Loom ships as an [agent skill](skills/loom/SKILL.md), a page of instructions your
-agents follow, plus a [single-file tool](skills/loom/scripts/loom.py) that keeps the
-records and refuses malformed ones.
-
-### The picture
-
-The drawing at the top is the whole method.
-
-- **The threads** are your research lines, one per agent. They run on their own.
-- **The bar they pass through** is falsification. Every claim has to get through it,
-  and some are cut there.
-- **The cloth** is what survived. You do not watch the threads. You look at the cloth.
-
-## Three principles
-
-**1. A result is a claim, not a report.**
-One sentence that could be proven wrong, with the raw *evidence* under it, the
-*scope* it was observed in, and its *weakest point*: the most likely way it is wrong.
-Leave one out and it is not a weak claim. It is not a claim.
-
-**2. The checker is blind.**
-Whoever tests a claim sees the claim and its evidence, and nothing else: no author,
-no project, no reasoning. Its one job is to break the claim. A claim survives only
-when the attacks that failed are written down.
-
-**3. The researcher reads only the delta.**
-You see what survived since you last looked, each statement tied to its evidence.
-Refuted claims go back to their thread. Nobody summarises in between.
-
-### Why blind?
-
-The usual design gives one agent the role of reviewer and tells it to be strict. But
-that reviewer reads the author's explanation before it judges, and an explanation is
-persuasive. It ends up evaluating an argument instead of the evidence, and "looks
-good to me" costs it nothing.
-
-Loom's falsifier is not told to be strict. It is given nothing to agree with, and it
-cannot pass a claim without recording what it tried.
-
-## How a result travels
-
-| Step | Who | What happens |
-|---|---|---|
-| **Assert** | the agent that did the work | Writes the claim as a small file. The tool checks that every part is there, that each quote really is in the evidence, and that the numbers add up. Then it freezes a copy of the evidence. |
-| **Blind** | anyone | The tool prints a packet: the claim and the frozen evidence. The author's notes, name and project are left out. |
-| **Verdict** | a fresh agent that has seen only the packet | *Refuted*, with a quote from the evidence that contradicts the claim. Or *survived*, with at least three attacks that were tried and failed. |
-| **Delta** | you | One page: what survived since you last looked. A thread refuted three times in a row is flagged as stuck. |
-
-A claim is a few lines of TOML:
-
-```toml
-thread = "centroid-baseline"
-assertion = "On class-balanced data, nearest-centroid reaches 84.25% mean test accuracy over 5 seeds, 33.80 points above the majority-class baseline (50.45%)."
-scope = "Two Gaussian blobs in 2D, separation 1.5, class balance 0.5, seeds 0-4."
-weakest_point = "Five seeds is a small sample: one unlucky seed near the baseline would make the mean margin misleading."
-narrative = "Anything else you want on record. The falsifier never sees this."
-
-[[evidence]]                       # a file the experiment wrote
-path = "results/metrics.json"
-lines = "42-46"
-quote = '"centroid_mean": 0.8425'
-
-[[derived]]                        # a number you computed; the tool recomputes it
-value = "33.80"
-from = "84.25 - 50.45"
-```
-
-## One claim's life
-
-Output from [`examples/quickstart`](examples/quickstart), which replays with one
-command. (Its two verdicts are written by hand so that it runs offline.)
-
-**A slip never gets in.** The tool recomputes the arithmetic and refuses the claim:
-
-```console
-$ loom assert claims/01-wrong-arithmetic.toml
-claims/01-wrong-arithmetic.toml: REJECTED
-  - derived #1: 35.8 = 84.25 - 50.45 is wrong; it evaluates to 33.80
-  - 35.8 is in the assertion but in no evidence slice and no [[derived]] entry
-Nothing was filed.
-```
-
-**An overreach is caught by someone who cannot be talked out of it.** The fixed claim
-adds that the result is "robust to class imbalance". The author has an argument for
-that. The falsifier never sees the argument; it sees the evidence:
-
-```toml
-[[counter]]
-cites = "E2"
-quote = '"class_balance": 0.5'
-argument = """
-The assertion says the margin is robust to class imbalance, but the run configuration
-shows a single class balance of 0.5. No imbalanced condition was run.
-"""
-```
-
-The claim goes back to its thread. You are not interrupted.
-
-**You read the delta.** The thread narrows the claim to what it measured. Four
-attacks fail. Now it reaches you. The coloured line is the thread; each bar across
-it is one attack that failed.
+Loom changes what reaches you. Instead of ten reports to verify, you get one page of
+results that have already survived an attempt to break them.
 
 <p align="center">
-  <img src="assets/delta-view.png" alt="The Loom delta: one surviving claim, where it holds, its weakest point, and the four attacks that failed to break it." width="720">
+  <img src="assets/fig-problem.png" alt="Without Loom, ten agents send ten reports to one researcher. With Loom, the same ten threads pass a blind check; three are stopped, and the rest arrive as one page." width="100%">
 </p>
 
-## Use it
+## The idea
 
-Python 3.11+, no dependencies.
+Loom does not run your experiments or manage your agents. It decides one thing: what
+a result must look like before you are asked to believe it.
+
+<p align="center">
+  <img src="assets/fig-loop.png" alt="Agents produce a claim. A blind check either refutes it, sending it back to its thread with the reason, or lets it through to the delta, which the researcher reads." width="100%">
+</p>
+
+Three principles make up the whole method.
+
+### 1. A result is a claim, not a report
+
+A report explains itself, and a good explanation is hard to check. A claim is built
+to be checked. It has four parts, and all four are required.
+
+<p align="center">
+  <img src="assets/fig-claim.png" alt="A report is a page of fluent text. A claim has four parts: an assertion, the evidence, the scope, and its weakest point." width="100%">
+</p>
+
+### 2. The checker is blind
+
+A reviewer who reads the author's reasoning ends up judging the argument. Loom's
+checker never sees it. It gets the claim and the raw evidence, and one job: try to
+break the claim. A claim passes only if the attempts that failed are written down.
+
+<p align="center">
+  <img src="assets/fig-blind.png" alt="The author has reasoning, notes, the claim, the evidence, the project and their name. Only the claim and the evidence pass through to the checker." width="100%">
+</p>
+
+### 3. You read only what survived
+
+Claims that fail go back to the agent that made them, with the reason. You are not
+interrupted. What you read is the *delta*: one page of what has survived since you
+last looked, each result with its evidence and the attacks it withstood.
+
+<p align="center">
+  <img src="assets/delta-view.png" alt="A Loom delta page: one surviving claim, where it holds, its weakest point, and the four attacks that failed to break it." width="680">
+</p>
+
+## How to use it
+
+**1. Install the skill.** Python 3.11 or newer; nothing else.
 
 ```bash
-# as a Claude Code plugin
 claude plugin marketplace add haoranlustat/loom
 claude plugin install loom@loomlab
-
-# or for any agent: copy skills/loom into its skills folder,
-# or just point it at skills/loom/SKILL.md
 ```
 
-Six commands:
+For any other agent, copy [`skills/loom`](skills/loom) into its skills folder, or
+point it at [`skills/loom/SKILL.md`](skills/loom/SKILL.md).
+
+**2. Create one shared store** in the folder your research lives in. The tool is a
+single file, so give it a short name first.
 
 ```bash
-loom init                    # once, in the research root shared by all threads
-loom assert claim.toml       # author: check the claim, freeze the evidence, file it
-loom blind C-0001            # print the blind packet for a fresh context
-loom verdict verdict.toml    # falsifier: refuted with a quote, or survived with 3 failed attacks
-loom delta                   # you: what survived since the last ack (--html for a page)
-loom ack                     # you: read it
+alias loom="python3 /path/to/skills/loom/scripts/loom.py"
+loom init
 ```
 
-To see it run: `git clone https://github.com/haoranlustat/loom && ./loom/examples/quickstart/run.sh`
+**3. Tell your agents**, once, in their standing instructions:
 
-## Questions
+> Report every result through Loom. Until a claim has survived a blind check, do not
+> call it a finding.
 
-**Do I need ten agents?**
-No. The method is the same for one thread or twenty. Ten is where reading everything
-yourself stops being possible.
+From here the agents do the work themselves: they write claims, hand them to a fresh
+agent for the blind check, and revise what gets refuted.
 
-**Which agents does it work with?**
-Any agent that can read a Markdown file and run a Python script. Loom never talks to
-a model; it only reads and writes files in a `.loom/` folder.
+**4. Read the delta** whenever you like.
 
-**Who is the falsifier?**
-Any model in a fresh context: a new subagent, a new session, or a different model
-altogether. What matters is that it has seen the packet and nothing else.
+```bash
+loom delta        # what survived since you last looked
+loom ack          # mark it as read
+```
 
-**What does "survived" mean?**
-That specific attacks were tried and failed, and that they are on record for you to
-read. It is evidence with its history attached.
-
-**Is Loom an agent framework?**
-No. It starts no agents and schedules nothing. It is the layer above that: the form
-results arrive in.
+To watch one claim go through the whole process, run the
+[worked example](examples/quickstart). The full method, as your agents read it, is
+in [`SKILL.md`](skills/loom/SKILL.md).
 
 [MIT](LICENSE)
