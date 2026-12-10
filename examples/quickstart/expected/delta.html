@@ -1,50 +1,60 @@
 <!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Loom delta</title><style>
-:root{--bg:#f7f5f0;--card:#fffdf8;--ink:#1c1a17;--soft:#6b655c;--line:#e4ddd0;--ok:#1f7a5a;
---okbg:#e4f3ec;--warn:#a2590a;--warnbg:#fbeedb;--accent:#3d5a80}
-@media (prefers-color-scheme:dark){:root{--bg:#14130f;--card:#1c1a16;--ink:#ece7dc;
---soft:#a39b8d;--line:#322e27;--ok:#6fd3a8;--okbg:#17332a;--warn:#f0b35e;--warnbg:#3a2a12;
---accent:#9fbfe6}}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);
-font:16px/1.6 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
-main{max-width:860px;margin:0 auto;padding:40px 20px 72px}h1{font-size:28px;margin:0 0 4px}
-h2{font-size:14px;text-transform:uppercase;letter-spacing:.08em;color:var(--soft);
-margin:36px 0 12px}.sub{color:var(--soft);margin:0}
-.card{background:var(--card);border:1px solid var(--line);border-left:4px solid var(--ok);
-border-radius:4px 12px 12px 4px;padding:18px 20px;margin:0 0 14px}
-.card.warn{border-left-color:var(--warn)}
-.tag{display:inline-block;font-size:12px;font-weight:600;padding:2px 9px;border-radius:999px;
-margin-right:6px;background:var(--okbg);color:var(--ok)}
-.tag.warn{background:var(--warnbg);color:var(--warn)}
-.tag.plain{background:transparent;border:1px solid var(--line);color:var(--soft)}
-.claim{font-size:18px;line-height:1.5;margin:10px 0 12px}
-dl{display:grid;grid-template-columns:150px 1fr;gap:6px 14px;margin:0;font-size:14.5px}
-dt{color:var(--soft)}dd{margin:0}details{margin-top:12px;border-top:1px solid var(--line);
-padding-top:10px}summary{cursor:pointer;color:var(--accent);font-size:14px;font-weight:600}
-pre{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px 12px;
-overflow:auto;font:12.5px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace}
-code{font:13px ui-monospace,SFMono-Regular,Menlo,monospace}
-ol{margin:8px 0;padding-left:22px}li{margin:8px 0}.muted{color:var(--soft)}
-@media (max-width:640px){dl{grid-template-columns:1fr}}
+:root{--paper:#fff;--ink:#1b2444;--mid:#4d5b96;--soft:#69728f;--rule:#dfe3f0;--wash:#f1f3fa;
+--madder:#c2412d}
+@media (prefers-color-scheme:dark){:root{--paper:#151c38;--ink:#e8ebf7;--mid:#a8b4ea;
+--soft:#9aa3c4;--rule:#2c365f;--wash:#1d2647;--madder:#f0866f}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--paper);color:var(--ink);
+font:16px/1.65 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+main{max-width:740px;margin:0 auto;padding:56px 24px 80px}
+h1,.claim{font-family:Charter,"Bitstream Charter","Iowan Old Style","Palatino Linotype",Georgia,serif}
+header{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;
+gap:4px 24px;padding-bottom:22px;border-bottom:2px solid var(--ink)}
+h1{font-size:36px;line-height:1.1;font-weight:700;margin:0;letter-spacing:-.01em}
+.when{margin:0;color:var(--soft);font-size:15px}
+.lede{flex-basis:100%;margin:14px 0 0;font-size:18px;line-height:1.55}
+.entry{display:grid;grid-template-columns:28px 1fr;column-gap:22px;padding:34px 0 30px;
+border-bottom:1px solid var(--rule)}
+.warp{position:relative;padding-top:6px}
+.warp::before{content:"";position:absolute;left:12px;top:0;bottom:0;width:4px;border-radius:2px;
+background:var(--thread);z-index:1}
+.warp i{display:block;position:relative;height:4px;border-radius:2px;background:var(--ink);
+margin-bottom:8px;z-index:0}
+.warp i:nth-child(odd){z-index:2}
+.origin{margin:0 0 8px;color:var(--mid);font-size:15px}
+.claim{margin:0 0 20px;font-size:23px;line-height:1.42;font-variant-numeric:lining-nums}
+dl{display:grid;grid-template-columns:118px 1fr;gap:8px 18px;margin:0}
+dt{color:var(--soft)}dd{margin:0}
+details{margin-top:16px}
+summary{cursor:pointer;color:var(--mid);font-weight:600}
+summary:focus-visible{outline:2px solid var(--mid);outline-offset:3px}
+ol{margin:12px 0 0;padding-left:22px}li{margin:0 0 14px;padding-left:4px}
+li em{font-style:normal;color:var(--soft)}
+.source{margin:14px 0 6px;color:var(--soft);font-size:14.5px}
+pre{margin:0;background:var(--wash);border-radius:6px;padding:12px 14px;overflow:auto;
+font:13px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+code{font:14px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.foot{margin:28px 0 0;color:var(--soft);font-size:15px}
+@media (max-width:560px){dl{grid-template-columns:1fr;gap:2px 0}dd{margin-bottom:8px}
+.claim{font-size:20px}h1{font-size:30px}}
 </style></head><body><main>
-<h1>Loom delta</h1>
-<p class="sub">2026-12-10T10:00:00Z · everything so far</p>
-<p class="sub">1 survived · 0 stuck · 1 awaiting falsification · 1 refuted and back with their threads</p>
-<h2>Survived (1)</h2>
-<div class="card"><span class="tag">survived</span><span class="tag plain">C-0002</span><span class="tag plain">centroid-baseline</span><p class="claim">On class-balanced data, nearest-centroid reaches 84.25% mean test accuracy over 5 seeds, 33.80 points above the majority-class baseline (50.45%), with a between-seed standard deviation of 0.77 points.</p><dl><dt>Holds for</dt><dd>Two Gaussian blobs in 2D, separation 1.5, class balance 0.5, 400 train and 400 test points, seeds 0-4. Nothing is claimed about imbalanced data or other separations.</dd><dt>Declared weak point</dt><dd>Five seeds is a small sample: one unlucky seed near the baseline would make the mean margin misleading.</dd></dl><details><summary>The 4 attacks that failed</summary><ol>
-<li><span class="muted">Tried:</span> Looked for any single seed where the centroid classifier comes close to the baseline, which would make the mean margin misleading.<br><span class="muted">Found:</span> The smallest per-seed margin is 0.3125 (seed 4: 0.8475 against 0.535). No seed is near the baseline, so the mean is not hiding a failure.</li>
-<li><span class="muted">Tried:</span> Averaged the five per-seed values in E3 for each classifier and compared them with the summary block in E1 and the figures in the assertion.<br><span class="muted">Found:</span> Centroid: (0.8475 + 0.8475 + 0.83 + 0.84 + 0.8475) / 5 = 0.8425. Majority: (0.465 + 0.505 + 0.5125 + 0.505 + 0.535) / 5 = 0.5045. Difference 0.3380. All three match the assertion.</li>
-<li><span class="muted">Tried:</span> Recomputed the sample standard deviation of the five centroid accuracies in E3.<br><span class="muted">Found:</span> Squared deviations from 0.8425 sum to 0.0002375; dividing by 4 and taking the root gives 0.0077, which is the 0.77 points stated.</li>
-<li><span class="muted">Tried:</span> Compared every condition named in the assertion with the configuration in E2, looking for a clause the runs do not cover.<br><span class="muted">Found:</span> Balanced classes, five seeds, 400 test points: each is in E2 (class_balance 0.5, seeds 0 to 4, n_test 400). The assertion claims nothing beyond them.</li>
+<header><h1>Loom delta</h1><p class="when">10 December 2026, 10:00 UTC</p>
+<p class="lede">1 claim survived falsification so far. 1 is waiting for a falsifier. 1 was refuted and went back to its thread.</p></header>
+<article class="entry" style="--thread:#5b61d6"><div class="warp" aria-hidden="true"><i></i><i></i><i></i><i></i></div><div><p class="origin">centroid-baseline, claim C-0002</p><p class="claim">On class-balanced data, nearest-centroid reaches 84.25% mean test accuracy over 5 seeds, 33.80 points above the majority-class baseline (50.45%), with a between-seed standard deviation of 0.77 points.</p><dl><dt>Holds for</dt><dd>Two Gaussian blobs in 2D, separation 1.5, class balance 0.5, 400 train and 400 test points, seeds 0-4. Nothing is claimed about imbalanced data or other separations.</dd><dt>Weakest point</dt><dd>Five seeds is a small sample: one unlucky seed near the baseline would make the mean margin misleading.</dd></dl><details><summary>4 attacks failed to break it</summary><ol>
+<li><em>Tried</em> Looked for any single seed where the centroid classifier comes close to the baseline, which would make the mean margin misleading.<br><em>Found</em> The smallest per-seed margin is 0.3125 (seed 4: 0.8475 against 0.535). No seed is near the baseline, so the mean is not hiding a failure.</li>
+<li><em>Tried</em> Averaged the five per-seed values in E3 for each classifier and compared them with the summary block in E1 and the figures in the assertion.<br><em>Found</em> Centroid: (0.8475 + 0.8475 + 0.83 + 0.84 + 0.8475) / 5 = 0.8425. Majority: (0.465 + 0.505 + 0.5125 + 0.505 + 0.535) / 5 = 0.5045. Difference 0.3380. All three match the assertion.</li>
+<li><em>Tried</em> Recomputed the sample standard deviation of the five centroid accuracies in E3.<br><em>Found</em> Squared deviations from 0.8425 sum to 0.0002375; dividing by 4 and taking the root gives 0.0077, which is the 0.77 points stated.</li>
+<li><em>Tried</em> Compared every condition named in the assertion with the configuration in E2, looking for a clause the runs do not cover.<br><em>Found</em> Balanced classes, five seeds, 400 test points: each is in E2 (class_balance 0.5, seeds 0 to 4, n_test 400). The assertion claims nothing beyond them.</li>
 </ol></details><details><summary>The evidence, as frozen</summary>
-<p><b>E1</b> <code>results/metrics.json lines 42-46</code> <span class="muted">sha256 4485316f8891</span></p>
+<p class="source">E1: results/metrics.json, lines 42-46</p>
 <pre>  &quot;summary&quot;: {
     &quot;centroid_mean&quot;: 0.8425,
     &quot;centroid_stdev&quot;: 0.0077,
     &quot;majority_mean&quot;: 0.5045
   }</pre>
-<p><b>E2</b> <code>results/metrics.json lines 2-14</code> <span class="muted">sha256 4485316f8891</span></p>
+<p class="source">E2: results/metrics.json, lines 2-14</p>
 <pre>  &quot;config&quot;: {
     &quot;n_train&quot;: 400,
     &quot;n_test&quot;: 400,
@@ -58,7 +68,7 @@ ol{margin:8px 0;padding-left:22px}li{margin:8px 0}.muted{color:var(--soft)}
       4
     ]
   },</pre>
-<p><b>E3</b> <code>results/metrics.json lines 15-41</code> <span class="muted">sha256 4485316f8891</span></p>
+<p class="source">E3: results/metrics.json, lines 15-41</p>
 <pre>  &quot;per_seed&quot;: [
     {
       &quot;seed&quot;: 0,
@@ -86,5 +96,5 @@ ol{margin:8px 0;padding-left:22px}li{margin:8px 0}.muted{color:var(--soft)}
       &quot;majority_acc&quot;: 0.535
     }
   ],</pre>
-</details></div>
-<p class="muted">Run <code>loom ack</code> when you have read this.</p></main></body></html>
+</details></div></article>
+<p class="foot">Run <code>loom ack</code> when you have read this.</p></main></body></html>

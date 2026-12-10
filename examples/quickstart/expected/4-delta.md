@@ -1,15 +1,13 @@
 # Loom delta · 2026-12-10T10:00:00Z
 
-1 survived · 0 stuck · 1 awaiting falsification · 1 refuted and back with their threads · everything so far
+1 claim survived falsification so far. 1 is waiting for a falsifier. 1 was refuted and went back to its thread.
 
-## Survived (1)
-
-### C-0002 · centroid-baseline
+## C-0002 · centroid-baseline
 
 > On class-balanced data, nearest-centroid reaches 84.25% mean test accuracy over 5 seeds, 33.80 points above the majority-class baseline (50.45%), with a between-seed standard deviation of 0.77 points.
 
 - **Holds for:** Two Gaussian blobs in 2D, separation 1.5, class balance 0.5, 400 train and 400 test points, seeds 0-4. Nothing is claimed about imbalanced data or other separations.
-- **Declared weak point:** Five seeds is a small sample: one unlucky seed near the baseline would make the mean margin misleading.
+- **Weakest point:** Five seeds is a small sample: one unlucky seed near the baseline would make the mean margin misleading.
 - **Attacks that failed (4):**
   1. The smallest per-seed margin is 0.3125 (seed 4: 0.8475 against 0.535). No seed is near the baseline, so the mean is not hiding a failure.
   2. Centroid: (0.8475 + 0.8475 + 0.83 + 0.84 + 0.8475) / 5 = 0.8425. Majority: (0.465 + 0.505 + 0.5125 + 0.505 + 0.535) / 5 = 0.5045. Difference 0.3380. All three match the assertion.

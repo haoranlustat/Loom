@@ -488,30 +488,48 @@ def build_view(loom: Loom, show_all: bool) -> dict:
             "stuck": stuck, "count": count}
 
 
-def headline(view: dict) -> str:
-    return (f"{len(view['survived'])} survived · {len(view['stuck'])} stuck · "
-            f"{view['count']['asserted']} awaiting falsification · "
-            f"{view['count']['refuted']} refuted and back with their threads")
+THREAD_COLOURS = ["#d9573b", "#e08a2e", "#c9a227", "#6f9f3a", "#2f9e78",
+                  "#1d8a8a", "#2f7fc2", "#5b61d6", "#9255c9", "#cf4f86"]
+
+
+def thread_colour(name: str) -> str:
+    """Each thread keeps one colour, so a reader learns to recognise it."""
+    return THREAD_COLOURS[int(hashlib.sha256(name.encode()).hexdigest(), 16) % len(THREAD_COLOURS)]
+
+
+def count_of(number: int, noun: str) -> str:
+    return f"{number} {noun}{'' if number == 1 else 's'}"
+
+
+def summary(view: dict) -> str:
+    since = "so far" if view["all"] else "since your last ack"
+    survived, waiting, refuted = len(view["survived"]), view["count"]["asserted"], \
+        view["count"]["refuted"]
+    parts = [f"{count_of(survived, 'claim')} survived falsification {since}." if survived
+             else f"No claim has survived falsification {since}."]
+    if view["stuck"]:
+        parts.append(f"{count_of(len(view['stuck']), 'thread')} "
+                     f"{'is' if len(view['stuck']) == 1 else 'are'} stuck.")
+    if waiting:
+        parts.append(f"{waiting} {'is' if waiting == 1 else 'are'} waiting for a falsifier.")
+    if refuted:
+        parts.append(f"{refuted} {'was' if refuted == 1 else 'were'} refuted and went back to "
+                     f"{'its thread' if refuted == 1 else 'their threads'}.")
+    return " ".join(parts)
 
 
 def render_md(view: dict) -> str:
-    out = [f"# Loom delta · {view['generated']}", "",
-           headline(view) + (" · everything so far" if view["all"] else " · since your last ack"),
-           "", f"## Survived ({len(view['survived'])})", ""]
-    if not view["survived"]:
-        out += ["Nothing new has survived falsification.", ""]
+    out = [f"# Loom delta · {view['generated']}", "", summary(view), ""]
     for item in view["survived"]:
-        out += [f"### {item['id']} · {item['thread']}", "", f"> {item['assertion']}", "",
+        out += [f"## {item['id']} · {item['thread']}", "", f"> {item['assertion']}", "",
                 f"- **Holds for:** {item['scope']}",
-                f"- **Declared weak point:** {item['weakest_point']}",
+                f"- **Weakest point:** {item['weakest_point']}",
                 f"- **Attacks that failed ({len(item['attacks'])}):**"]
         out += [f"  {n}. {clip(a['found'])}" for n, a in enumerate(item["attacks"], start=1)]
         out += ["- **Evidence:** " + ", ".join(
             e["path"] + (f":{e['lines']}" if e.get("lines") else "") for e in item["evidence"]), ""]
-    if view["stuck"]:
-        out += [f"## Stuck ({len(view['stuck'])})", ""]
     for item in view["stuck"]:
-        out += [f"### {item['thread']}", "",
+        out += [f"## Stuck · {item['thread']}", "",
                 f"Refuted {STUCK_AFTER} times in a row ({' → '.join(item['ids'])}). "
                 "The question may be wrong, not the wording.", "",
                 f"- **Latest claim:** {item['assertion']}",
@@ -520,77 +538,90 @@ def render_md(view: dict) -> str:
     return "\n".join(out)
 
 
+# The page borrows from the loom itself: indigo ink, and one coloured warp thread per
+# research thread, crossed once for every attack that failed to break the claim.
 CSS = """
-:root{--bg:#f7f5f0;--card:#fffdf8;--ink:#1c1a17;--soft:#6b655c;--line:#e4ddd0;--ok:#1f7a5a;
---okbg:#e4f3ec;--warn:#a2590a;--warnbg:#fbeedb;--accent:#3d5a80}
-@media (prefers-color-scheme:dark){:root{--bg:#14130f;--card:#1c1a16;--ink:#ece7dc;
---soft:#a39b8d;--line:#322e27;--ok:#6fd3a8;--okbg:#17332a;--warn:#f0b35e;--warnbg:#3a2a12;
---accent:#9fbfe6}}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);
-font:16px/1.6 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
-main{max-width:860px;margin:0 auto;padding:40px 20px 72px}h1{font-size:28px;margin:0 0 4px}
-h2{font-size:14px;text-transform:uppercase;letter-spacing:.08em;color:var(--soft);
-margin:36px 0 12px}.sub{color:var(--soft);margin:0}
-.card{background:var(--card);border:1px solid var(--line);border-left:4px solid var(--ok);
-border-radius:4px 12px 12px 4px;padding:18px 20px;margin:0 0 14px}
-.card.warn{border-left-color:var(--warn)}
-.tag{display:inline-block;font-size:12px;font-weight:600;padding:2px 9px;border-radius:999px;
-margin-right:6px;background:var(--okbg);color:var(--ok)}
-.tag.warn{background:var(--warnbg);color:var(--warn)}
-.tag.plain{background:transparent;border:1px solid var(--line);color:var(--soft)}
-.claim{font-size:18px;line-height:1.5;margin:10px 0 12px}
-dl{display:grid;grid-template-columns:150px 1fr;gap:6px 14px;margin:0;font-size:14.5px}
-dt{color:var(--soft)}dd{margin:0}details{margin-top:12px;border-top:1px solid var(--line);
-padding-top:10px}summary{cursor:pointer;color:var(--accent);font-size:14px;font-weight:600}
-pre{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px 12px;
-overflow:auto;font:12.5px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace}
-code{font:13px ui-monospace,SFMono-Regular,Menlo,monospace}
-ol{margin:8px 0;padding-left:22px}li{margin:8px 0}.muted{color:var(--soft)}
-@media (max-width:640px){dl{grid-template-columns:1fr}}
+:root{--paper:#fff;--ink:#1b2444;--mid:#4d5b96;--soft:#69728f;--rule:#dfe3f0;--wash:#f1f3fa;
+--madder:#c2412d}
+@media (prefers-color-scheme:dark){:root{--paper:#151c38;--ink:#e8ebf7;--mid:#a8b4ea;
+--soft:#9aa3c4;--rule:#2c365f;--wash:#1d2647;--madder:#f0866f}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--paper);color:var(--ink);
+font:16px/1.65 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+main{max-width:740px;margin:0 auto;padding:56px 24px 80px}
+h1,.claim{font-family:Charter,"Bitstream Charter","Iowan Old Style","Palatino Linotype",Georgia,serif}
+header{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;
+gap:4px 24px;padding-bottom:22px;border-bottom:2px solid var(--ink)}
+h1{font-size:36px;line-height:1.1;font-weight:700;margin:0;letter-spacing:-.01em}
+.when{margin:0;color:var(--soft);font-size:15px}
+.lede{flex-basis:100%;margin:14px 0 0;font-size:18px;line-height:1.55}
+.entry{display:grid;grid-template-columns:28px 1fr;column-gap:22px;padding:34px 0 30px;
+border-bottom:1px solid var(--rule)}
+.warp{position:relative;padding-top:6px}
+.warp::before{content:"";position:absolute;left:12px;top:0;bottom:0;width:4px;border-radius:2px;
+background:var(--thread);z-index:1}
+.warp i{display:block;position:relative;height:4px;border-radius:2px;background:var(--ink);
+margin-bottom:8px;z-index:0}
+.warp i:nth-child(odd){z-index:2}
+.origin{margin:0 0 8px;color:var(--mid);font-size:15px}
+.claim{margin:0 0 20px;font-size:23px;line-height:1.42;font-variant-numeric:lining-nums}
+dl{display:grid;grid-template-columns:118px 1fr;gap:8px 18px;margin:0}
+dt{color:var(--soft)}dd{margin:0}
+details{margin-top:16px}
+summary{cursor:pointer;color:var(--mid);font-weight:600}
+summary:focus-visible{outline:2px solid var(--mid);outline-offset:3px}
+ol{margin:12px 0 0;padding-left:22px}li{margin:0 0 14px;padding-left:4px}
+li em{font-style:normal;color:var(--soft)}
+.source{margin:14px 0 6px;color:var(--soft);font-size:14.5px}
+pre{margin:0;background:var(--wash);border-radius:6px;padding:12px 14px;overflow:auto;
+font:13px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+code{font:14px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.foot{margin:28px 0 0;color:var(--soft);font-size:15px}
+@media (max-width:560px){dl{grid-template-columns:1fr;gap:2px 0}dd{margin-bottom:8px}
+.claim{font-size:20px}h1{font-size:30px}}
 """
 
 
 def render_html(view: dict) -> str:
     esc = html.escape
-    scope = "everything so far" if view["all"] else "since your last ack"
+    try:
+        when = _dt.datetime.strptime(view["generated"], "%Y-%m-%dT%H:%M:%SZ") \
+            .strftime("%-d %B %Y, %H:%M UTC")
+    except ValueError:
+        when = view["generated"]
     out = ["<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">",
            "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">",
            f"<title>Loom delta</title><style>{CSS}</style></head><body><main>",
-           "<h1>Loom delta</h1>",
-           f"<p class=\"sub\">{esc(view['generated'])} · {scope}</p>",
-           f"<p class=\"sub\">{esc(headline(view))}</p>",
-           f"<h2>Survived ({len(view['survived'])})</h2>"]
-    if not view["survived"]:
-        out.append("<p class=\"muted\">Nothing new has survived falsification.</p>")
+           f"<header><h1>Loom delta</h1><p class=\"when\">{esc(when)}</p>",
+           f"<p class=\"lede\">{esc(summary(view))}</p></header>"]
     for item in view["survived"]:
-        out.append(f"<div class=\"card\"><span class=\"tag\">survived</span>"
-                   f"<span class=\"tag plain\">{esc(item['id'])}</span>"
-                   f"<span class=\"tag plain\">{esc(item['thread'])}</span>"
+        crossings = "<i></i>" * len(item["attacks"])
+        out.append(f"<article class=\"entry\" style=\"--thread:{thread_colour(item['thread'])}\">"
+                   f"<div class=\"warp\" aria-hidden=\"true\">{crossings}</div><div>"
+                   f"<p class=\"origin\">{esc(item['thread'])}, claim {esc(item['id'])}</p>"
                    f"<p class=\"claim\">{esc(item['assertion'])}</p><dl>"
                    f"<dt>Holds for</dt><dd>{esc(item['scope'])}</dd>"
-                   f"<dt>Declared weak point</dt><dd>{esc(item['weakest_point'])}</dd></dl>"
-                   f"<details><summary>The {len(item['attacks'])} attacks that failed</summary><ol>")
+                   f"<dt>Weakest point</dt><dd>{esc(item['weakest_point'])}</dd></dl>"
+                   f"<details><summary>{count_of(len(item['attacks']), 'attack')} failed to "
+                   "break it</summary><ol>")
         for attack in item["attacks"]:
-            out.append(f"<li><span class=\"muted\">Tried:</span> {esc(attack['tried'])}<br>"
-                       f"<span class=\"muted\">Found:</span> {esc(attack['found'])}</li>")
+            out.append(f"<li><em>Tried</em> {esc(attack['tried'])}<br>"
+                       f"<em>Found</em> {esc(attack['found'])}</li>")
         out.append("</ol></details><details><summary>The evidence, as frozen</summary>")
         for record in item["evidence"]:
-            where = record["path"] + (f" lines {record['lines']}" if record.get("lines") else "")
-            out.append(f"<p><b>{esc(record['id'])}</b> <code>{esc(where)}</code> "
-                       f"<span class=\"muted\">sha256 {esc(record['sha256'][:12])}</span></p>")
-            out.append("<p class=\"muted\">binary file</p>" if record["binary"]
+            where = record["path"] + (f", lines {record['lines']}" if record.get("lines") else "")
+            out.append(f"<p class=\"source\">{esc(record['id'])}: {esc(where)}</p>")
+            out.append("<p class=\"source\">Binary file.</p>" if record["binary"]
                        else f"<pre>{esc(record['text'])}</pre>")
-        out.append("</details></div>")
-    if view["stuck"]:
-        out.append(f"<h2>Stuck ({len(view['stuck'])})</h2>")
+        out.append("</details></div></article>")
     for item in view["stuck"]:
-        out.append(f"<div class=\"card warn\"><span class=\"tag warn\">stuck</span>"
-                   f"<span class=\"tag plain\">{esc(item['thread'])}</span>"
+        out.append("<article class=\"entry\" style=\"--thread:var(--madder)\">"
+                   "<div class=\"warp\" aria-hidden=\"true\"></div><div>"
+                   f"<p class=\"origin\">{esc(item['thread'])} is stuck: refuted {STUCK_AFTER} "
+                   f"times in a row ({esc(', '.join(item['ids']))})</p>"
                    f"<p class=\"claim\">{esc(item['assertion'])}</p><dl>"
-                   f"<dt>Refuted</dt><dd>{STUCK_AFTER} times in a row: "
-                   f"{esc(' → '.join(item['ids']))}</dd>"
-                   f"<dt>Latest refutation</dt><dd>{esc(item['reason'])}</dd></dl></div>")
-    out.append("<p class=\"muted\">Run <code>loom ack</code> when you have read this.</p>"
+                   f"<dt>Latest refutation</dt><dd>{esc(item['reason'])}</dd></dl></div></article>")
+    out.append("<p class=\"foot\">Run <code>loom ack</code> when you have read this.</p>"
                "</main></body></html>")
     return "\n".join(out) + "\n"
 

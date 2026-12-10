@@ -178,18 +178,19 @@ class ResearcherReadsTheDelta(Case):
     def test_survivors_appear_once(self):
         self.claim()
         self.judge(SURVIVED, "C-0001")
-        self.assertIn("### C-0001 · alpha", self.ok("delta"))
+        self.assertIn("## C-0001 · alpha", self.ok("delta"))
         self.ok("ack")
         later = self.ok("delta")
-        self.assertIn("0 survived", later)
-        self.assertNotIn("### C-0001", later)
-        self.assertIn("### C-0001", self.ok("delta", "--all"))
+        self.assertIn("No claim has survived falsification since your last ack.", later)
+        self.assertNotIn("## C-0001", later)
+        self.assertIn("## C-0001", self.ok("delta", "--all"))
 
     def test_refuted_claims_go_back_to_the_thread_not_the_researcher(self):
         self.claim()
         self.judge(REFUTED, "C-0001")
         delta = self.ok("delta")
-        self.assertIn("0 survived", delta)
+        self.assertIn("No claim has survived", delta)
+        self.assertIn("1 was refuted and went back to its thread.", delta)
         self.assertNotIn("Only three seeds", delta)
         self.assertIn("Only three seeds", self.ok("delta", "--thread", "alpha"))
 
@@ -201,6 +202,7 @@ class ResearcherReadsTheDelta(Case):
         self.claim()
         self.judge(REFUTED, "C-0003")
         self.assertIn("C-0001 → C-0002 → C-0003", self.ok("delta"))
+        self.assertIn("1 thread is stuck.", self.ok("delta"))
         self.ok("ack")
         self.assertNotIn("## Stuck", self.ok("delta"))
 
