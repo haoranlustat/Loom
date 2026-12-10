@@ -74,8 +74,9 @@ claims too, and need runs behind them.
 ### Falsify
 
 `loom blind C-0001` prints the packet: assertion, scope, weakest point, frozen
-evidence. Give it to a context that has seen nothing else about the work, such as a
-new subagent or session whose entire prompt is the packet. Add no background. If you
+evidence. Give it to a context that has seen nothing else about the work. In Claude
+Code, Codex, Antigravity or Grok Build that means a new subagent, or a new session,
+whose entire prompt is the packet. Add no background. If you
 wrote the claim or have read its thread, you are not blind: do not judge it, and say
 that it still needs a falsifier.
 

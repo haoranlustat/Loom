@@ -10,8 +10,9 @@
 **Loom lets one researcher supervise many AI research agents. Every result an agent
 reports is checked by an independent, blind agent before it reaches you.**
 
-It is an [agent skill](skills/loom/SKILL.md): one page of instructions your agents
-follow, and one small tool that keeps the records.
+It is an [agent skill](skills/loom/SKILL.md) for **Claude Code, Codex, Antigravity
+and Grok Build**: one page of instructions your agents follow, and one small tool
+that keeps the records.
 
 ## What Loom is for
 
@@ -68,21 +69,33 @@ last looked, each result with its evidence and the attacks it withstood.
 
 ## How to use it
 
-**1. Install the skill.** Python 3.11 or newer; nothing else.
+**1. Install the skill** for the agent you use. Python 3.11 or newer; nothing else.
 
 ```bash
-claude plugin marketplace add haoranlustat/loom
-claude plugin install loom@loomlab
+git clone https://github.com/haoranlustat/loom && cd loom
+./install.sh claude         # Claude Code
+./install.sh codex          # Codex
+./install.sh antigravity    # Antigravity
+./install.sh grok           # Grok Build
 ```
 
-For any other agent, copy [`skills/loom`](skills/loom) into its skills folder, or
-point it at [`skills/loom/SKILL.md`](skills/loom/SKILL.md).
+| Agent | Where the skill goes |
+|---|---|
+| Claude Code | `~/.claude/skills/loom` |
+| Codex | `~/.agents/skills/loom` |
+| Antigravity | `~/.gemini/config/skills/loom` |
+| Grok Build | `~/.grok/skills/loom` |
 
-**2. Create one shared store** in the folder your research lives in. The tool is a
-single file, so give it a short name first.
+To install it for a single project instead, copy [`skills/loom`](skills/loom) to
+`.agents/skills/loom` in that project (read by Codex, Antigravity and Grok Build) or
+to `.claude/skills/loom` (Claude Code). Claude Code users can also install it as a
+plugin: `claude plugin marketplace add haoranlustat/loom`, then
+`claude plugin install loom@loomlab`.
+
+**2. Create one shared store** in the folder your research lives in. The installer
+prints an `alias` line that gives the tool a short name; with that in place:
 
 ```bash
-alias loom="python3 /path/to/skills/loom/scripts/loom.py"
 loom init
 ```
 
