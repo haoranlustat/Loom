@@ -57,11 +57,15 @@ def load_toml(path: Path) -> dict:
 def atomic_write(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.parent / f".{path.name}.tmp.{os.getpid()}"
-    with tmp.open("w", encoding="utf-8") as handle:
-        handle.write(text)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(tmp, path)
+    try:
+        with tmp.open("w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def append_jsonl(path: Path, record: dict) -> None:
@@ -178,12 +182,20 @@ class ClaimStore:
         path = self.dir / "log.jsonl"
         if not path.is_file():
             return []
-        lines = path.read_text(encoding="utf-8").splitlines()
-        return [{"seq": i, **json.loads(line)} for i, line in enumerate(lines, start=1) if line.strip()]
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+            return [{"seq": i, **json.loads(line)} for i, line in enumerate(lines, start=1) if line.strip()]
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ClaimError(f"{path} is corrupted: {exc}")
 
     def cursor(self) -> int:
         marker = self.dir / "seen.json"
-        return json.loads(marker.read_text(encoding="utf-8"))["seq"] if marker.is_file() else 0
+        if not marker.is_file():
+            return 0
+        try:
+            return int(json.loads(marker.read_text(encoding="utf-8"))["seq"])
+        except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+            raise ClaimError(f"{marker} is corrupted: {exc}")
 
     def state(self) -> dict:
         claims, verdicts = self._records("claims"), self._records("verdicts")
@@ -693,20 +705,21 @@ def cmd_ack(args) -> int:
     return 0
 
 
-def register(sub) -> None:
+def register(sub, parents=None) -> None:
     """Attach optional claim commands to the CLI subparser."""
-    command = sub.add_parser("assert", help="type-check a claim, freeze its evidence, file it")
+    shared = list(parents or [])
+    command = sub.add_parser("assert", parents=shared, help="type-check a claim, freeze its evidence, file it")
     command.add_argument("draft")
     command.set_defaults(func=cmd_assert)
-    command = sub.add_parser("blind", help="print a claim's blind packet (no id: list waiting)")
+    command = sub.add_parser("blind", parents=shared, help="print a claim's blind packet (no id: list waiting)")
     command.add_argument("claim", nargs="?")
     command.set_defaults(func=cmd_blind)
-    command = sub.add_parser("verdict", help="type-check and file a falsifier's verdict")
+    command = sub.add_parser("verdict", parents=shared, help="type-check and file a falsifier's verdict")
     command.add_argument("draft")
     command.set_defaults(func=cmd_verdict)
-    command = sub.add_parser("delta", help="what survived since the last ack")
+    command = sub.add_parser("delta", parents=shared, help="what survived since the last ack")
     command.add_argument("--html", metavar="FILE", help="write a self-contained page")
     command.add_argument("--thread", metavar="NAME", help="one thread's own view instead")
     command.add_argument("--all", action="store_true", help="ignore the ack cursor")
     command.set_defaults(func=cmd_delta)
-    sub.add_parser("ack", help="mark the delta as read").set_defaults(func=cmd_ack)
+    sub.add_parser("ack", parents=shared, help="mark the delta as read").set_defaults(func=cmd_ack)

@@ -20,7 +20,9 @@ skills_dir() {
     codex)       echo "$HOME/.agents/skills" ;;
     antigravity) echo "$HOME/.gemini/config/skills" ;;
     grok)        echo "$HOME/.grok/skills" ;;
-    */*|~*)      echo "$1" ;;
+    '~/'*)       echo "$HOME/${1#"~/"}" ;;
+    '~')         echo "$HOME" ;;
+    */*)         echo "$1" ;;
     *)           return 1 ;;
   esac
 }

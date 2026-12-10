@@ -76,6 +76,8 @@ MAX_FILE_BYTES = 32768
 MAX_OUTPUT_CHARS = 16384
 DEFAULT_API_TURNS = 24
 PROTECTED_FILES = {"CHARTER.md", "loom.toml"}
+PROTECTED_FILES_LOWER = {name.lower() for name in PROTECTED_FILES}
+POSIX_SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
 
 
 @dataclass
@@ -226,12 +228,20 @@ def _from_alias_table(name: str, entry: dict, model_override: str | None) -> Age
         cmd = shlex.split(raw_cmd) if isinstance(raw_cmd, str) else [str(x) for x in raw_cmd]
         if not cmd:
             raise AgentError(f"agent alias {name!r}: `cmd` must not be empty")
-        if model_override:
-            if any("{model}" in part for part in cmd):
-                cmd = [part.replace("{model}", model_override) for part in cmd]
-            elif entry.get("model_flag"):
-                cmd.extend([str(entry["model_flag"]), model_override])
-            else:
+        default_model = str(entry.get("model") or "").strip() or None
+        chosen_model = model_override or default_model
+        has_model_placeholder = any("{model}" in part for part in cmd)
+        if has_model_placeholder:
+            if not chosen_model:
+                raise AgentError(
+                    f"agent alias {name!r} requires a model "
+                    f"(use model@{name} or set `model` in its config)"
+                )
+            cmd = [part.replace("{model}", chosen_model) for part in cmd]
+        elif chosen_model:
+            if entry.get("model_flag"):
+                cmd.extend([str(entry["model_flag"]), chosen_model])
+            elif model_override:
                 raise AgentError(
                     f"agent alias {name!r} does not accept a model override "
                     "(add `model_flag` or `{model}` in its config)"
@@ -250,15 +260,25 @@ def _from_alias_table(name: str, entry: dict, model_override: str | None) -> Age
             raise AgentError(f"agent alias {name!r}: `style` must be 'openai' or 'anthropic'")
         default_base = "https://api.anthropic.com/v1" if style == "anthropic" \
             else "https://api.openai.com/v1"
+        api_base = str(entry.get("api_base") or default_base)
+        if "key_env" in entry and entry["key_env"] is not None:
+            key_env = str(entry["key_env"]).strip()
+        elif _is_local_url(api_base):
+            key_env = ""  # never leak a cloud LOOM_API_KEY to localhost endpoints
+        else:
+            key_env = "LOOM_API_KEY"
+        raw_turns = entry.get("max_turns", DEFAULT_API_TURNS)
+        if isinstance(raw_turns, bool) or not isinstance(raw_turns, int) or raw_turns < 1:
+            raise AgentError(f"agent alias {name!r}: `max_turns` must be an integer >= 1")
         return AgentSpec(
             label=f"{model_override}@{name}" if model_override else name,
             kind="api",
-            api_base=str(entry.get("api_base") or default_base),
+            api_base=api_base,
             api_model=model_override or str(entry.get("model") or "gpt-4o"),
-            api_key_env=str(entry.get("key_env") or "LOOM_API_KEY"),
+            api_key_env=key_env,
             api_key=str(entry.get("api_key") or ""),
             api_style=style,
-            max_turns=int(entry.get("max_turns") or DEFAULT_API_TURNS),
+            max_turns=raw_turns,
         )
     raise AgentError(f"agent alias {name!r} must set `cmd` or `api_base`/`model`")
 
@@ -282,7 +302,9 @@ def available_summary() -> list[str]:
         env_key = API_PRESETS[name][0]
         if os.environ.get(env_key, "").strip():
             ready.append(f"{name}(api)")
-    if os.environ.get("LOOM_API_BASE", "").strip():
+    api_base = os.environ.get("LOOM_API_BASE", "").strip()
+    api_key = os.environ.get("LOOM_API_KEY", "").strip()
+    if api_key or (api_base and _is_local_url(api_base)):
         ready.append("api")
     ready.append("app")
     return ready
@@ -316,6 +338,15 @@ def _kill_group(proc: subprocess.Popen) -> None:
             pass
 
 
+def _close_pipes(proc: subprocess.Popen) -> None:
+    for stream in (proc.stdin, proc.stdout, proc.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+
 def _run_subprocess(
     cmd: list[str],
     cwd: Path,
@@ -324,6 +355,7 @@ def _run_subprocess(
     stdin_text: str | None = None,
     timeout: float | None = None,
     capture: bool = False,
+    devnull_stdin: bool = False,
 ) -> tuple[int, str, bool]:
     """Run a subprocess in its own process group. Returns (returncode, output, timed_out)."""
     kwargs: dict = {
@@ -335,6 +367,8 @@ def _run_subprocess(
     }
     if stdin_text is not None:
         kwargs["stdin"] = subprocess.PIPE
+    elif devnull_stdin:
+        kwargs["stdin"] = subprocess.DEVNULL
     if capture:
         kwargs["stdout"] = subprocess.PIPE
         kwargs["stderr"] = subprocess.STDOUT
@@ -347,9 +381,16 @@ def _run_subprocess(
         return proc.returncode, out or "", False
     except subprocess.TimeoutExpired:
         _kill_group(proc)
-        return 124, "", True
-    except KeyboardInterrupt:
+        partial = ""
+        try:
+            out, _ = proc.communicate(timeout=1)
+            partial = out or ""
+        except Exception:
+            _close_pipes(proc)
+        return 124, partial, True
+    except BaseException:
         _kill_group(proc)
+        _close_pipes(proc)
         raise
 
 
@@ -370,12 +411,16 @@ def _run_cli(spec: AgentSpec, prompt: str, cwd: Path, env: dict[str, str],
         cmd.append(prompt)
 
     try:
-        rc, _out, timed_out = _run_subprocess(cmd, cwd, env, stdin_text=stdin_text, timeout=timeout)
+        rc, _out, timed_out = _run_subprocess(
+            cmd, cwd, env, stdin_text=stdin_text, timeout=timeout, devnull_stdin=True,
+        )
     except FileNotFoundError:
         base_name = spec.label.split("@")[-1].lower()
         hint = API_HINTS.get(base_name)
         extra = f" ({hint})" if hint else ""
         return RunResult(ok=False, reason=f"cannot run {cmd[0]}: not found{extra}", unavailable=True)
+    except OSError as exc:
+        return RunResult(ok=False, reason=f"cannot run {cmd[0]}: {exc}", unavailable=True)
 
     if timed_out:
         return RunResult(ok=False, reason=f"{spec.label} timed out after {int(timeout or 0)}s")
@@ -456,6 +501,13 @@ def _safe_path(root: Path, raw_path: str) -> Path:
     return target
 
 
+def _posix_shell() -> str:
+    env_shell = os.environ.get("SHELL", "").strip()
+    if env_shell and Path(env_shell).name in POSIX_SHELLS and Path(env_shell).is_file():
+        return env_shell
+    return "/bin/sh"
+
+
 def _exec_tool(name: str, args: dict, cwd: Path, env: dict[str, str],
                cmd_timeout: float) -> str:
     try:
@@ -471,10 +523,14 @@ def _exec_tool(name: str, args: dict, cwd: Path, env: dict[str, str],
                 text += f"\n...[truncated, {len(blob)} bytes total]"
             return text
         if name == "write_file":
+            root_resolved = cwd.resolve()
             target = _safe_path(cwd, args.get("path", ""))
-            rel = target.relative_to(cwd.resolve()).as_posix()
-            if rel in PROTECTED_FILES or rel == ".loom" or rel.startswith(".loom/"):
+            rel = target.relative_to(root_resolved).as_posix()
+            parts_lower = [part.lower() for part in Path(rel).parts]
+            if rel.lower() in PROTECTED_FILES_LOWER or (parts_lower and parts_lower[0] == ".loom"):
                 return f"error: {rel} is protected by Loom and cannot be edited directly."
+            if target == root_resolved or target.is_dir():
+                return f"error: cannot overwrite directory: {rel}"
             content = args.get("content")
             if not isinstance(content, str):
                 return "error: content must be a string"
@@ -485,9 +541,9 @@ def _exec_tool(name: str, args: dict, cwd: Path, env: dict[str, str],
             command = args.get("command", "")
             if not isinstance(command, str) or not command.strip():
                 return "error: command must be a non-empty string"
-            shell = os.environ.get("SHELL", "/bin/sh")
             rc, output, timed_out = _run_subprocess(
-                [shell, "-c", command], cwd, env, timeout=cmd_timeout, capture=True
+                [_posix_shell(), "-c", command],
+                cwd, env, timeout=cmd_timeout, capture=True, devnull_stdin=True,
             )
             if len(output) > MAX_OUTPUT_CHARS:
                 output = output[:MAX_OUTPUT_CHARS] + "\n...[output truncated]"
@@ -511,7 +567,7 @@ def _http_post_json(url: str, payload: dict, headers: dict[str, str], timeout: f
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({})) \
         if _is_local_url(url) else urllib.request.build_opener()
     try:
-        with opener.open(req, timeout=max(5.0, timeout)) as resp:
+        with opener.open(req, timeout=max(1.0, timeout)) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         body = ""
@@ -532,11 +588,11 @@ def _run_api(
     timeout: float | None,
     cycle_closed: Callable[[], bool],
 ) -> RunResult:
-    api_key = spec.api_key or os.environ.get(spec.api_key_env, "").strip()
+    api_key = spec.api_key or (os.environ.get(spec.api_key_env, "").strip() if spec.api_key_env else "")
     if not api_key and not _is_local_url(spec.api_base):
         return RunResult(
             ok=False,
-            reason=f"{spec.label} requires {spec.api_key_env} to be set",
+            reason=f"{spec.label} requires {spec.api_key_env or 'an API key'} to be set",
             unavailable=True,
         )
 
@@ -579,15 +635,17 @@ def _loop_openai(
                 headers,
                 min(180.0, remaining()),
             )
+            if isinstance(data, dict) and data.get("error"):
+                raise AgentError(str(data["error"])[:240])
             msg = data["choices"][0]["message"]
         except (AgentError, KeyError, IndexError, TypeError) as exc:
             return RunResult(ok=False, reason=f"{spec.label}: {exc}")
 
         tool_calls = msg.get("tool_calls") or []
-        assistant_entry: dict = {"role": "assistant", "content": msg.get("content")}
+        assistant_entry: dict = {"role": "assistant", "content": msg.get("content") or ""}
         if tool_calls:
             assistant_entry["tool_calls"] = tool_calls
-        if "reasoning_content" in msg:
+        if msg.get("reasoning_content") is not None:
             assistant_entry["reasoning_content"] = msg["reasoning_content"]
         messages.append(assistant_entry)
 
@@ -597,24 +655,34 @@ def _loop_openai(
             return RunResult(ok=True)
 
         for call in tool_calls:
-            fn = call.get("function") or {}
+            if deadline is not None and time.monotonic() >= deadline:
+                return RunResult(ok=False, reason=f"{spec.label} timed out")
+            if not isinstance(call, dict):
+                continue
+            fn = call.get("function") if isinstance(call.get("function"), dict) else {}
             name = str(fn.get("name", ""))
-            raw_args = fn.get("arguments", "{}")
+            raw_args = fn.get("arguments")
             try:
-                parsed = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+                if raw_args is None or raw_args == "":
+                    parsed: dict = {}
+                elif isinstance(raw_args, dict):
+                    parsed = raw_args
+                elif isinstance(raw_args, str):
+                    parsed = json.loads(raw_args)
+                else:
+                    raise ValueError("tool arguments must be a JSON object")
                 if not isinstance(parsed, dict):
                     raise ValueError("tool arguments must be a JSON object")
                 result = _exec_tool(name, parsed, cwd, env, min(300.0, remaining()))
-            except (json.JSONDecodeError, ValueError) as exc:
+            except (json.JSONDecodeError, ValueError, TypeError) as exc:
                 result = f"error: invalid tool arguments: {exc}"
             messages.append({
                 "role": "tool",
                 "tool_call_id": str(call.get("id", "")),
                 "content": result,
             })
-
-        if cycle_closed():
-            return RunResult(ok=True)
+            if cycle_closed():
+                return RunResult(ok=True)
 
     return RunResult(ok=False, reason=f"{spec.label} reached max turns ({spec.max_turns})")
 
@@ -632,9 +700,10 @@ def _loop_anthropic(
     url = f"{spec.api_base.rstrip('/')}/messages"
     headers = {
         "Content-Type": "application/json",
-        "x-api-key": api_key,
         "anthropic-version": "2023-06-01",
     }
+    if api_key:
+        headers["x-api-key"] = api_key
     tools = [
         {"name": t["name"], "description": t["description"], "input_schema": t["parameters"]}
         for t in TOOL_DEFS
@@ -651,6 +720,8 @@ def _loop_anthropic(
                 headers,
                 min(180.0, remaining()),
             )
+            if isinstance(data, dict) and data.get("error"):
+                raise AgentError(str(data["error"])[:240])
             blocks = data.get("content") or []
             if not isinstance(blocks, list):
                 raise ValueError("missing content blocks")
@@ -668,6 +739,8 @@ def _loop_anthropic(
 
         results = []
         for block in uses:
+            if deadline is not None and time.monotonic() >= deadline:
+                return RunResult(ok=False, reason=f"{spec.label} timed out")
             args = block.get("input") if isinstance(block.get("input"), dict) else {}
             output = _exec_tool(str(block.get("name", "")), args, cwd, env,
                                 min(300.0, remaining()))
@@ -676,10 +749,9 @@ def _loop_anthropic(
                 "tool_use_id": str(block.get("id", "")),
                 "content": output,
             })
+            if cycle_closed():
+                return RunResult(ok=True)
         messages.append({"role": "user", "content": results})
-
-        if cycle_closed():
-            return RunResult(ok=True)
 
     return RunResult(ok=False, reason=f"{spec.label} reached max turns ({spec.max_turns})")
 

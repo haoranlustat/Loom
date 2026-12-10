@@ -620,6 +620,82 @@ class LongHorizonGuardrails(ThreadCase):
         self.assertEqual(argv[0], "--")
         self.assertEqual(argv[1], "keep-me")
 
+    def test_disk_cleanup_cannot_be_bypassed_by_stepback_or_finished(self):
+        (self.root / "loom.toml").write_text("[resources]\ndisk_clean_at = 80\ndisk_stop_at = 90\n")
+        self.ok("seal")
+        loom.disk = lambda path: (85, 10 * 2 ** 30)
+        self.plan()
+        self.no("done", "stepback", "Tried to step back instead of cleaning disk.", says="85% full")
+        self.no("done", "finished", "Tried to finish without cleaning disk first.", says="85% full")
+        self.ok("done", "cleanup", "Removed temporary artifacts from scratch.")
+        self.plan()
+        self.ok("done", "stepback", "Reviewed charter after freeing space.")
+
+    def test_malformed_config_types_and_run_cli_bounds(self):
+        bad_configs = [
+            '[budget]\nfiles = "twelve"\n',
+            "[budget]\nfiles = true\n",
+            'ignore = "data"\n',
+            '[resources]\nauto_clean_scratch = "yes"\n',
+            "[resources]\ngpu = true\n",
+            "[agents]\nwork = 123\n",
+        ]
+        for cfg in bad_configs:
+            (self.root / "loom.toml").write_text(cfg)
+            code, output = self.run_loom("seal")
+            self.assertEqual(code, 2, f"expected clean error for {cfg!r}, got: {output}")
+
+        # Restore valid config and verify CLI numeric bounds
+        (self.root / "loom.toml").write_text(self.limits)
+        self.ok("seal")
+        for bad_args in (
+            ("run", "--max-cycles", "0", "--", "true"),
+            ("run", "--pause", "-1", "--", "true"),
+            ("run", "--hours", "0", "--", "true"),
+            ("run", "--timeout", "-5", "--", "true"),
+        ):
+            code, output = self.run_loom(*bad_args)
+            self.assertEqual(code, 2, f"expected exit 2 for {bad_args}, got {code}: {output}")
+
+    def test_unclosed_final_attempt_exits_nonzero_and_reports_honest_count(self):
+        # Close cycle 1 on first attempt, then fail to close on attempt 2.
+        flaky = self.root.parent / f"flaky_{self.root.name}.py"
+        flaky.write_text(
+            "import pathlib, subprocess, sys\n"
+            "log = pathlib.Path('.loom/cycles.jsonl')\n"
+            "if log.exists() and log.read_text().strip():\n"
+            "    sys.exit(0)\n"
+            "pathlib.Path('STATE.md').write_text('# State\\n\\n## Big picture\\nOk.\\n\\n"
+            "## Next\\nStep 2.\\n\\n## Waiting on the researcher\\nNothing.\\n')\n"
+            "subprocess.run([sys.executable, sys.argv[1], 'done', 'principle', 'Closed cycle one.'], check=True, capture_output=True)\n"
+        )
+        self.addCleanup(flaky.unlink, missing_ok=True)
+        code, output = self.run_loom(
+            "run", "--pause", "0", "--max-cycles", "2", "--",
+            sys.executable, str(flaky), str(SCRIPT),
+        )
+        self.assertEqual(code, 1, output)
+        self.assertIn("1 cycle(s) closed across 2 attempts (last attempt unclosed)", output)
+        self.assertNotIn("2 cycles run", output)
+
+    def test_home_flag_works_after_subcommand_and_preserves_raw_cmd_home(self):
+        other = self.root / "subthread"
+        self.ok("init", str(other))
+        charter = re.sub(r"<[^>]+>", "Subthread goal sentence.", loom.CHARTER_TEMPLATE)
+        (other / "CHARTER.md").write_text(charter)
+        (other / "loom.toml").write_text(self.limits)
+        self.ok("seal", "--home", str(other))
+        self.assertIn("Within budget", self.ok("check", "--home", str(other)))
+        seen = other / "scratch" / "argv.json"
+        code, output = self.run_loom(
+            "run", "--home", str(other), "--pause", "0", "--max-cycles", "1", "--",
+            sys.executable, "-c",
+            f"import json, pathlib, sys; pathlib.Path({str(seen)!r}).write_text(json.dumps(sys.argv[1:]))",
+            "--home", "child-flag",
+        )
+        self.assertEqual(code, 1, output)
+        self.assertEqual(json.loads(seen.read_text())[:2], ["--home", "child-flag"])
+
 
 class MultiThreadIsolation(ThreadCase):
     limits = "[resources]\ndisk_clean_at = 101\ndisk_stop_at = 101\n"
@@ -757,6 +833,88 @@ class MultiThreadIsolation(ThreadCase):
             time.sleep(0.1)
         self.assertIsNone(loom.running_info(loom.Thread(str(t3))))
         self.assertLess(len(loom.Thread(str(t3)).cycles()), 20)
+
+    def test_stop_force_terminates_child_process_group_and_releases_lock(self):
+        t = self.make_sibling("forced")
+        sleeper = self.root.parent / f"sleep_{self.root.name}.py"
+        sleeper.write_text(
+            "import os, pathlib, subprocess, sys, time\n"
+            "grand = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+            "pathlib.Path('scratch/pids.txt').write_text(f'{os.getpid()} {grand.pid}\\n')\n"
+            "time.sleep(30)\n"
+            "pathlib.Path('scratch/orphaned.txt').write_text('should never exist')\n"
+        )
+        self.addCleanup(sleeper.unlink, missing_ok=True)
+        self.ok(
+            "run", "--home", str(t), "--bg", "--pause", "0", "--max-cycles", "1", "--",
+            sys.executable, str(sleeper),
+        )
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not (t / "scratch/pids.txt").exists():
+            time.sleep(0.05)
+        self.assertTrue((t / "scratch/pids.txt").exists())
+        child_pid, grand_pid = (int(x) for x in (t / "scratch/pids.txt").read_text().split())
+
+        stop_out = self.ok("stop", "--force", str(t))
+        self.assertIn("sent SIGTERM", stop_out)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and loom.running_info(loom.Thread(str(t))) is not None:
+            time.sleep(0.05)
+        self.assertIsNone(loom.running_info(loom.Thread(str(t))))
+        for pid in (child_pid, grand_pid):
+            alive = True
+            wait_until = time.monotonic() + 2.0
+            while time.monotonic() < wait_until:
+                try:
+                    os.kill(pid, 0)
+                    time.sleep(0.05)
+                except OSError:
+                    alive = False
+                    break
+            if alive:
+                os.kill(pid, signal.SIGKILL)
+            self.assertFalse(alive, f"process {pid} survived loom stop --force")
+        self.assertFalse((t / "scratch/orphaned.txt").exists())
+
+    def test_rejected_concurrent_run_does_not_delete_stop_marker(self):
+        thread = loom.Thread(str(self.root))
+        lock = loom.ThreadLock(thread)
+        lock.acquire({"pid": 999999, "agent": "claude", "cycle": 1, "gpu": ""})
+        self.addCleanup(lock.release)
+        stop_file = self.root / ".loom" / "STOP"
+        stop_file.write_text("stop requested\n")
+        code, output = self.run_loom("run", "--", "true")
+        self.assertEqual(code, 2, output)
+        self.assertTrue(stop_file.exists(), "rejected concurrent run deleted .loom/STOP")
+
+    def test_threads_isolates_corrupt_thread_and_normalizes_gpu_spaces(self):
+        good = self.make_sibling("healthy")
+        bad = self.make_sibling("corrupt")
+        (bad / "loom.toml").write_text("broken = [[\n")
+        code, listing = self.run_loom("threads", str(self.root))
+        self.assertEqual(code, 1, listing)
+        self.assertIn("corrupt: ERROR", listing)
+        self.assertIn("healthy: not started", listing)
+
+        agent = self.make_agent()
+        self.ok(
+            "run", "--home", str(good), "--pause", "0", "--max-cycles", "1", "--gpu", "0, 1",
+            "--", sys.executable, str(agent), str(SCRIPT), "work",
+        )
+        logged = (good / "scratch/attempts.log").read_text().strip()
+        self.assertTrue(logged.endswith("|0,1"), logged)
+
+    def test_running_info_uses_shared_lock_without_reader_collision(self):
+        import fcntl
+        lock_path = self.root / ".loom" / "run.lock"
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path.write_text('{"pid": 12345, "agent": "stale"}\n')
+        with lock_path.open("r", encoding="utf-8") as reader:
+            fcntl.flock(reader.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+            try:
+                self.assertIsNone(loom.running_info(loom.Thread(str(self.root))))
+            finally:
+                fcntl.flock(reader.fileno(), fcntl.LOCK_UN)
 
 
 class HeterogeneousAgentsAndSwitching(ThreadCase):
@@ -1046,6 +1204,122 @@ class HeterogeneousAgentsAndSwitching(ThreadCase):
         self.assertIn("Agents ", status)
         self.assertIn("deepseek(api)", status)
         self.assertIn("app", status)
+
+    def test_unavailable_fallback_does_not_inject_false_nudge(self):
+        agent = self.make_agent()
+        agents_file = self.root.parent / f"nudge_{self.root.name}.toml"
+        agents_file.write_text(
+            '[missing]\ncmd = ["definitely-not-installed-xyz"]\n\n'
+            f'[broken]\ncmd = [{json.dumps(sys.executable)}, {json.dumps(str(agent))}, '
+            f'{json.dumps(str(SCRIPT))}, "fail"]\n\n'
+            f'[good]\ncmd = [{json.dumps(sys.executable)}, {json.dumps(str(agent))}, '
+            f'{json.dumps(str(SCRIPT))}, "good"]\n'
+        )
+        self.addCleanup(agents_file.unlink, missing_ok=True)
+        os.environ["LOOM_AGENTS_FILE"] = str(agents_file)
+
+        # Fallback after an unavailable binary must NOT get a false nudge.
+        self.ok("run", "--pause", "0", "--max-cycles", "1", "--agent", "missing,good")
+        self.assertNotIn("The previous attempt ended without closing",
+                         (self.root / "scratch/prompt_0.txt").read_text())
+
+        # Fallback after an agent that actually ran and failed MUST get the nudge.
+        self.ok("run", "--pause", "0", "--max-cycles", "1", "--agent", "broken,good")
+        self.assertIn("The previous attempt ended without closing",
+                      (self.root / "scratch/prompt_2.txt").read_text())
+
+    def test_toml_agent_tables_role_validation_and_bg_app_rejection(self):
+        # [agents.work] TOML table resolves cleanly when no CLI --agent is passed.
+        (self.root / "loom.toml").write_text(
+            self.limits + '\n[agents.work]\napi_base = "http://localhost:11434/v1"\nmodel = "qwen"\n'
+        )
+        self.ok("seal")
+        cfg = loom.Thread(str(self.root)).config()
+        ns = type("A", (), {"cmd": [], "agent": None, "stepback_agent": None, "cleanup_agent": None})()
+        specs = loom._resolve_cycle_agents(ns, cfg, "work")
+        self.assertEqual(specs[0].kind, "api")
+        self.assertEqual(specs[0].api_model, "qwen")
+
+        # Invalid stepback role in loom.toml fails upfront even when starting in work mode.
+        (self.root / "loom.toml").write_text(
+            self.limits + '\n[agents]\nwork = "claude"\nstepback = "no_such_agent"\n'
+        )
+        self.ok("seal")
+        code_bad, out_bad = self.run_loom("run", "--max-cycles", "1")
+        self.assertEqual(code_bad, 2, out_bad)
+        self.assertIn("unknown agent", out_bad)
+
+        # Interactive `app` configured on stepback role is rejected upfront under --bg.
+        (self.root / "loom.toml").write_text(
+            self.limits + '\n[agents]\nwork = "claude"\nstepback = "app"\n'
+        )
+        self.ok("seal")
+        code_bg, out_bg = self.run_loom("run", "--bg", "--max-cycles", "1")
+        self.assertEqual(code_bg, 2, out_bg)
+        self.assertIn("cannot be run with `--bg`", out_bg)
+
+        # CLI alias with {model} uses default `model` when given, or fails cleanly when absent.
+        agents = loom._agents
+        tpl = agents.resolve_specs("tpl", user_aliases={"tpl": {"cmd": "mycli --m {model} -p", "model": "v1"}})[0]
+        self.assertEqual(tpl.cmd, ["mycli", "--m", "v1", "-p"])
+        with self.assertRaises(agents.AgentError):
+            agents.resolve_specs("tpl", user_aliases={"tpl": {"cmd": "mycli --m {model} -p"}})
+
+    def test_api_case_insensitive_protection_no_local_key_leak_and_malformed_tool_args(self):
+        agents = loom._agents
+        # Case-insensitive protection blocks CHARTER.md, loom.toml, and .loom/ regardless of casing.
+        for path in ("charter.md", "LOOM.TOML", ".LOOM/seal.json", ".Loom/cycles.jsonl"):
+            res = agents._exec_tool("write_file", {"path": path, "content": "hacked"}, self.root, dict(os.environ), 5.0)
+            self.assertIn("protected by Loom", res)
+        self.assertEqual(loom.Thread(str(self.root)).seal(), "sealed")
+
+        # run_shell uses DEVNULL stdin so stdin-reading commands never hang.
+        shell_out = agents._exec_tool("run_shell", {"command": "cat"}, self.root, dict(os.environ), 2.0)
+        self.assertIn("exit_code=0", shell_out)
+
+        # Local API aliases never leak cloud LOOM_API_KEY unless key_env is explicitly set.
+        os.environ["LOOM_API_KEY"] = "sk-cloud-secret"
+        local_spec = agents.resolve_specs(
+            "local", user_aliases={"local": {"api_base": "http://localhost:11434/v1", "model": "qwen"}}
+        )[0]
+        seen_headers = {}
+
+        def capture_headers(url, payload, headers, timeout):
+            seen_headers.update(headers)
+            return {"choices": [{"message": {"role": "assistant", "content": "ok"}}]}
+
+        with mock.patch.object(agents, "_http_post_json", side_effect=capture_headers), \
+                contextlib.redirect_stdout(io.StringIO()):
+            agents._run_api(local_spec, "hi", self.root, dict(os.environ), 5.0, lambda: False)
+        self.assertNotIn("Authorization", seen_headers)
+
+        # Malformed tool arguments (None, "", list) return tool errors instead of crashing.
+        for bad_args in (None, "", [1, 2]):
+            def bad_tool_post(url, payload, headers, timeout, ba=bad_args):
+                return {"choices": [{"message": {
+                    "role": "assistant", "content": None,
+                    "tool_calls": [{"id": "c1", "function": {"name": "read_file", "arguments": ba}}],
+                }}]}
+            with mock.patch.object(agents, "_http_post_json", side_effect=bad_tool_post):
+                r = agents._run_api(local_spec, "hi", self.root, dict(os.environ), 5.0, lambda: False)
+                self.assertFalse(r.ok)
+
+        # _http_post_json respects short timeouts (down to 1s, not clamped up to 5s).
+        ok_opener = mock.MagicMock()
+        ok_opener.open.return_value = _fake_http_response({"ok": True})
+        with mock.patch("urllib.request.build_opener", return_value=ok_opener):
+            agents._http_post_json("http://127.0.0.1:11434/v1/chat/completions", {}, {}, 1.5)
+            self.assertEqual(ok_opener.open.call_args.kwargs["timeout"], 1.5)
+
+        # available_summary reports `api` only when credentials or local base are actually ready.
+        os.environ.pop("LOOM_API_KEY", None)
+        os.environ["LOOM_API_BASE"] = "https://remote.example/v1"
+        self.assertNotIn("api", agents.available_summary())
+        os.environ["LOOM_API_BASE"] = "http://127.0.0.1:11434/v1"
+        self.assertIn("api", agents.available_summary())
+        os.environ.pop("LOOM_API_BASE", None)
+        os.environ["LOOM_API_KEY"] = "sk-only"
+        self.assertIn("api", agents.available_summary())
 
 
 if __name__ == "__main__":

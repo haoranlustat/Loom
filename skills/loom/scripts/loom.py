@@ -30,12 +30,14 @@ import fcntl
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import shlex
 import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 import tomllib
 from pathlib import Path
@@ -46,6 +48,10 @@ STORE = ".loom"
 
 
 class LoomError(Exception):
+    pass
+
+
+class _StopSignal(BaseException):
     pass
 
 
@@ -93,11 +99,15 @@ def load_toml(path: Path) -> dict:
 def atomic_write(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.parent / f".{path.name}.tmp.{os.getpid()}"
-    with tmp.open("w", encoding="utf-8") as handle:
-        handle.write(text)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(tmp, path)
+    try:
+        with tmp.open("w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def append_jsonl(path: Path, record: dict) -> None:
@@ -355,8 +365,18 @@ def folder_size(path: Path) -> int:
     return total
 
 
-def parse_gpu_spec(raw: str | None) -> str:
-    return str(raw or "").strip()
+def parse_gpu_spec(raw) -> str:
+    if raw is None:
+        return ""
+    if isinstance(raw, list):
+        parts = [str(item).strip() for item in raw if str(item).strip()]
+    else:
+        parts = [part.strip() for part in str(raw).split(",") if part.strip()]
+    if not parts:
+        return ""
+    if len(parts) == 1 and parts[0].lower() == "none":
+        return "none"
+    return ",".join(parts)
 
 
 def filter_gpus(found: list[dict], gpu_spec: str) -> list[dict]:
@@ -408,8 +428,11 @@ class Thread:
         path = self.store / "cycles.jsonl"
         if not path.is_file():
             return []
-        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()
-                if line.strip()]
+        try:
+            return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()
+                    if line.strip()]
+        except (OSError, json.JSONDecodeError) as exc:
+            raise LoomError(f"{path} is corrupted: {exc}")
 
     def fingerprint(self) -> str:
         return hashlib.sha256((self.text(CHARTER) + "\0" + self.text(CONFIG)).encode()).hexdigest()
@@ -418,8 +441,11 @@ class Thread:
         path = self.store / "seal.json"
         if not path.is_file():
             return "unsealed"
-        return "sealed" if json.loads(path.read_text(encoding="utf-8"))["sha"] == self.fingerprint() \
-            else "changed"
+        try:
+            sha = json.loads(path.read_text(encoding="utf-8"))["sha"]
+        except (OSError, json.JSONDecodeError, KeyError, TypeError) as exc:
+            raise LoomError(f"{path} is corrupted: {exc}")
+        return "sealed" if sha == self.fingerprint() else "changed"
 
     def files(self) -> list[Path]:
         """Every file that counts against the budget, relative to the thread's root."""
@@ -438,28 +464,56 @@ class Thread:
         return found
 
 
+def _req_int(section: str, name: str, value, minimum: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise LoomError(f"{CONFIG}: {section}.{name} must be an integer >= {minimum}")
+    return value
+
+
+def _req_num(section: str, name: str, value, minimum: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) \
+            or not math.isfinite(value) or value < minimum:
+        raise LoomError(f"{CONFIG}: {section}.{name} must be a number >= {minimum:g}")
+    return float(value)
+
+
 def _validate_config(config: dict) -> None:
+    for table in ("budget", "cycle", "resources", "agents"):
+        if not isinstance(config.get(table), dict):
+            raise LoomError(f"{CONFIG}: [{table}] must be a table")
     budget = config["budget"]
     cycle = config["cycle"]
     resources = config["resources"]
-    if int(budget["files"]) < 1:
-        raise LoomError(f"{CONFIG}: budget.files must be >= 1")
-    if int(budget["depth"]) < 0:
-        raise LoomError(f"{CONFIG}: budget.depth must be >= 0")
-    if int(budget["state_lines"]) < 10:
-        raise LoomError(f"{CONFIG}: budget.state_lines must be >= 10")
-    if int(cycle["step_back_every"]) < 2:
-        raise LoomError(f"{CONFIG}: cycle.step_back_every must be >= 2")
-    if int(cycle["detail_streak"]) < 1:
-        raise LoomError(f"{CONFIG}: cycle.detail_streak must be >= 1")
-    if float(cycle["timeout_seconds"]) < 0:
-        raise LoomError(f"{CONFIG}: cycle.timeout_seconds must be >= 0")
-    if int(resources["disk_stop_at"]) < int(resources["disk_clean_at"]):
+    _req_int("budget", "files", budget.get("files"), 1)
+    _req_int("budget", "depth", budget.get("depth"), 0)
+    _req_int("budget", "state_lines", budget.get("state_lines"), 10)
+    _req_int("cycle", "step_back_every", cycle.get("step_back_every"), 2)
+    _req_int("cycle", "detail_streak", cycle.get("detail_streak"), 1)
+    _req_num("cycle", "timeout_seconds", cycle.get("timeout_seconds"), 0)
+    clean_at = _req_int("resources", "disk_clean_at", resources.get("disk_clean_at"), 1)
+    stop_at = _req_int("resources", "disk_stop_at", resources.get("disk_stop_at"), 1)
+    if stop_at < clean_at:
         raise LoomError(f"{CONFIG}: resources.disk_stop_at must be >= resources.disk_clean_at")
-    scratch = str(resources.get("scratch", "")).strip()
+    if not isinstance(resources.get("auto_clean_scratch"), bool):
+        raise LoomError(f"{CONFIG}: resources.auto_clean_scratch must be true or false")
+    gpu_val = resources.get("gpu", "")
+    if isinstance(gpu_val, bool) or not isinstance(gpu_val, (str, int, list)):
+        raise LoomError(f"{CONFIG}: resources.gpu must be a string, integer, or list of GPU IDs")
+    if isinstance(gpu_val, list) and any(isinstance(x, bool) or not isinstance(x, (str, int)) for x in gpu_val):
+        raise LoomError(f"{CONFIG}: resources.gpu entries must be strings or integers")
+    scratch_raw = resources.get("scratch", "")
+    if not isinstance(scratch_raw, str):
+        raise LoomError(f"{CONFIG}: resources.scratch must be a subfolder name inside the thread")
+    scratch = scratch_raw.strip()
     scratch_path = Path(scratch)
     if not scratch or scratch_path.is_absolute() or ".." in scratch_path.parts or scratch in (".", ".loom"):
         raise LoomError(f"{CONFIG}: resources.scratch must be a subfolder name inside the thread")
+    ignore = config.get("ignore")
+    if not isinstance(ignore, list) or any(not isinstance(item, str) for item in ignore):
+        raise LoomError(f"{CONFIG}: ignore must be a list of folder names")
+    for key, val in config["agents"].items():
+        if not isinstance(val, (str, list, dict)):
+            raise LoomError(f"{CONFIG}: agents.{key} must be a string, list, or table")
 
 
 # ---------------------------------------------------------------------------
@@ -477,9 +531,16 @@ class ThreadLock:
     def acquire(self, meta: dict) -> None:
         self.thread.store.mkdir(parents=True, exist_ok=True)
         handle = self.path.open("a+", encoding="utf-8")
-        try:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+        acquired = False
+        for attempt in range(2):
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except BlockingIOError:
+                if attempt == 0:
+                    time.sleep(0.02)
+        if not acquired:
             handle.close()
             info = _read_lock_json(self.path)
             detail = _format_runner_info(info)
@@ -542,11 +603,11 @@ def running_info(thread: Thread) -> dict | None:
     if not path.is_file():
         return None
     try:
-        handle = path.open("r+", encoding="utf-8")
+        handle = path.open("r", encoding="utf-8")
     except OSError:
         return None
     try:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(handle.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
     except BlockingIOError:
         handle.close()
         return _read_lock_json(path) or {"pid": "?"}
@@ -559,7 +620,10 @@ def running_info(thread: Thread) -> dict | None:
 def clean_scratch(thread: Thread) -> int:
     """Safely empty this thread's scratch/ directory. Returns bytes freed."""
     scratch_name = thread.config()["resources"]["scratch"]
-    scratch = (thread.root / scratch_name).resolve()
+    raw_scratch = thread.root / scratch_name
+    if raw_scratch.is_symlink():
+        return 0
+    scratch = raw_scratch.resolve()
     if not scratch.is_dir() or not scratch.is_relative_to(thread.root.resolve()) \
             or scratch == thread.root.resolve():
         return 0
@@ -763,8 +827,10 @@ def cmd_done(args) -> int:
         if due:
             refusal.append(f"This cycle had to be a step back ({due}). Do the step back now and "
                            "close it with `loom done stepback`.")
-    elif kind in ("cleanup", "stepback", "finished"):
+    elif kind == "cleanup":
         refusal += report["budget_problems"]
+    elif kind in ("stepback", "finished"):
+        refusal += report["untidy"]
     cycles = thread.cycles()
     previous = cycles[-1].get("next") if cycles else \
         hashlib.sha256(flat(sections(STATE_TEMPLATE)["next"]).encode()).hexdigest()[:12]
@@ -866,15 +932,20 @@ def cmd_threads(args) -> int:
         print("No threads here. A thread is a folder with a CHARTER.md; `loom init NAME` makes one.")
         return 1
     gpu_owners: dict[str, list[str]] = {}
+    had_error = False
     for root in roots:
-        thread = Thread(str(root))
-        live = running_info(thread)
-        if live and live.get("gpu") and str(live["gpu"]).lower() != "none":
-            for idx in str(live["gpu"]).split(","):
-                idx = idx.strip()
-                if idx:
-                    gpu_owners.setdefault(idx, []).append(thread.root.name)
-        print("\n".join(describe(thread, live)) + "\n")
+        try:
+            thread = Thread(str(root))
+            live = running_info(thread)
+            if live and live.get("gpu") and str(live["gpu"]).lower() != "none":
+                for idx in str(live["gpu"]).split(","):
+                    idx = idx.strip()
+                    if idx:
+                        gpu_owners.setdefault(idx, []).append(thread.root.name)
+            print("\n".join(describe(thread, live)) + "\n")
+        except LoomError as exc:
+            had_error = True
+            print(f"{root.name}: ERROR ({exc})\n")
     for idx, owners in sorted(gpu_owners.items()):
         if len(owners) > 1:
             print(f"! GPU conflict: GPU {idx} is assigned to {', '.join(owners)}.")
@@ -882,7 +953,7 @@ def cmd_threads(args) -> int:
     print(f"Disk {used}% full, {human(free)} free.")
     for line in gpu_lines(gpus()):
         print(line)
-    return 0
+    return 1 if had_error else 0
 
 
 def cmd_stop(args) -> int:
@@ -892,8 +963,7 @@ def cmd_stop(args) -> int:
         return 1
     for root in roots:
         thread = Thread(str(root))
-        thread.store.mkdir(parents=True, exist_ok=True)
-        (thread.store / "STOP").write_text(f"stopped at {now()}\n", encoding="utf-8")
+        atomic_write(thread.store / "STOP", f"stopped at {now()}\n")
         live = running_info(thread)
         if live and args.force and isinstance(live.get("pid"), int) and live["pid"] != os.getpid():
             try:
@@ -932,7 +1002,7 @@ def _resolve_cycle_agents(args, config: dict, mode: str) -> list:
     configured = config.get("agents") or {}
     for key in (mode, "work", "default"):
         if key in configured and configured[key]:
-            return _agents.resolve_specs(configured[key], configured)
+            return _agents.resolve_specs(key, configured)
     raise LoomError(
         "give an agent with `--agent NAME` (claude, codex, agy, grok, dsh, deepseek, xai, "
         "openai, gemini, anthropic, api, app) or after `--`, for example: "
@@ -992,29 +1062,36 @@ def _spawn_background(thread: Thread, args) -> int:
 
 
 def cmd_run(args) -> int:
+    if args.max_cycles < 1:
+        raise LoomError("--max-cycles must be >= 1")
+    if not math.isfinite(args.pause) or args.pause < 0:
+        raise LoomError("--pause must be >= 0")
+    if args.hours is not None and (not math.isfinite(args.hours) or args.hours <= 0):
+        raise LoomError("--hours must be > 0")
+    if args.timeout is not None and (not math.isfinite(args.timeout) or args.timeout < 0):
+        raise LoomError("--timeout must be >= 0")
+
     thread = Thread(args.home)
     config = thread.config()
     if thread.seal() != "sealed":
         raise LoomError(inspect(thread)["blocking"][0])
 
-    # Validate agent specifications up front before touching locks or backgrounding.
-    initial_specs = _resolve_cycle_agents(args, config, cycle_mode(thread))
-    for role in ("work", "stepback", "cleanup"):
-        if (role == "stepback" and args.stepback_agent) or (role == "cleanup" and args.cleanup_agent):
-            _resolve_cycle_agents(args, config, role)
+    # Validate every reachable cycle role up front before touching locks or backgrounding.
+    role_specs = {role: _resolve_cycle_agents(args, config, role)
+                  for role in ("work", "stepback", "cleanup")}
+    initial_specs = role_specs.get(cycle_mode(thread), role_specs["work"])
 
     if args.bg:
-        if running_info(thread) is not None:
-            info = running_info(thread) or {}
+        info = running_info(thread)
+        if info is not None:
             raise LoomError(f"thread {thread.root.name} is already running ({_format_runner_info(info)})")
-        if all(spec.kind == "app" for spec in initial_specs):
+        if any(all(spec.kind == "app" for spec in specs) for specs in role_specs.values()):
             raise LoomError("`--agent app` is interactive and cannot be run with `--bg`")
         return _spawn_background(thread, args)
 
     gpu_spec = parse_gpu_spec(args.gpu if args.gpu is not None else config["resources"].get("gpu", ""))
     timeout = float(config["cycle"]["timeout_seconds"]) if args.timeout is None else float(args.timeout)
     stop_file, started, unclosed, closed_in_run = thread.store / "STOP", time.monotonic(), 0, 0
-    stop_file.unlink(missing_ok=True)
 
     def say(text: str) -> None:
         print(f"[loom] {text}", flush=True)
@@ -1022,6 +1099,21 @@ def cmd_run(args) -> int:
     lock = ThreadLock(thread)
     lock.acquire({"pid": os.getpid(), "agent": initial_specs[0].label,
                   "started": now(), "cycle": len(thread.cycles()) + 1, "gpu": gpu_spec})
+    # Clear any stale STOP marker only AFTER we exclusively own the thread lock.
+    stop_file.unlink(missing_ok=True)
+
+    prev_sigterm = None
+    in_main_thread = threading.current_thread() is threading.main_thread()
+    stopping = False
+    if in_main_thread:
+        def _on_sigterm(_signum, _frame):
+            nonlocal stopping
+            if not stopping:
+                stopping = True
+                raise _StopSignal()
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, _on_sigterm)
+
     try:
         for _ in range(args.max_cycles):
             report = inspect(thread)
@@ -1055,10 +1147,11 @@ def cmd_run(args) -> int:
             specs = _resolve_cycle_agents(args, config, mode)
             cycle_closed = False
             all_unavailable = True
+            attempted_in_cycle = False
             last_unavailable = ""
 
             for attempt_idx, spec in enumerate(specs):
-                nudge = unclosed > 0 or attempt_idx > 0
+                nudge = unclosed > 0 or attempted_in_cycle
                 prompt = build_run_prompt(thread, nudge=nudge, gpu_override=gpu_spec)
                 env = dict(os.environ)
                 env["LOOM_THREAD"] = thread.root.name
@@ -1074,15 +1167,11 @@ def cmd_run(args) -> int:
                 say(f"cycle {before + 1}: starting {spec.label}"
                     + (f" ({mode})" if mode != "work" else ""))
                 t0 = time.monotonic()
-                try:
-                    result = _agents.invoke(
-                        spec, prompt, thread.root, env,
-                        timeout=timeout if timeout > 0 else None,
-                        cycle_closed=lambda: len(thread.cycles()) > before,
-                    )
-                except KeyboardInterrupt:
-                    say("stopped by you.")
-                    return 0
+                result = _agents.invoke(
+                    spec, prompt, thread.root, env,
+                    timeout=timeout if timeout > 0 else None,
+                    cycle_closed=lambda: len(thread.cycles()) > before,
+                )
                 elapsed = int(round(time.monotonic() - t0))
 
                 if result.stopped:
@@ -1091,6 +1180,7 @@ def cmd_run(args) -> int:
 
                 if not result.unavailable:
                     all_unavailable = False
+                    attempted_in_cycle = True
                 else:
                     last_unavailable = result.reason
 
@@ -1126,14 +1216,35 @@ def cmd_run(args) -> int:
                         "Run `loom brief` yourself to see what it was asked to do.")
                     return 1
             if args.pause > 0:
-                time.sleep(args.pause)
-        if unclosed > 0 and closed_in_run == 0:
+                pause_end = time.monotonic() + args.pause
+                while time.monotonic() < pause_end:
+                    if stop_file.exists():
+                        say("stopped: .loom/STOP is present.")
+                        return 0
+                    time.sleep(min(0.5, max(0.0, pause_end - time.monotonic())))
+        if closed_in_run == 0:
             say(f"stopped: {args.max_cycles} attempt(s) ended without closing a cycle.")
             return 1
-        say(f"stopped: {args.max_cycles} cycles run. Run again to continue.")
+        if unclosed > 0:
+            say(f"stopped: {closed_in_run} cycle(s) closed across {args.max_cycles} attempts "
+                "(last attempt unclosed).")
+            return 1
+        if closed_in_run < args.max_cycles:
+            say(f"stopped: {closed_in_run} cycle(s) closed across {args.max_cycles} attempts. "
+                "Run again to continue.")
+            return 0
+        say(f"stopped: {closed_in_run} cycles run. Run again to continue.")
+        return 0
+    except KeyboardInterrupt:
+        say("stopped by you.")
+        return 0
+    except _StopSignal:
+        say("stopped: received SIGTERM.")
         return 0
     finally:
         lock.release()
+        if in_main_thread and prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
 
 
 def start_thread(root: Path) -> list[str]:
@@ -1166,37 +1277,46 @@ def main(argv=None) -> int:
     parser.add_argument("--home", help="the thread's folder (default: here, or the nearest "
                                        "folder above with a CHARTER.md). For claims: the "
                                        "folder that holds .loom/ (default: $LOOM_HOME)")
+    home_parent = argparse.ArgumentParser(add_help=False)
+    home_parent.add_argument("--home", default=argparse.SUPPRESS,
+                             help="the thread's folder (default: here, or nearest parent with CHARTER.md)")
+
     sub = parser.add_subparsers(dest="command", required=True)
 
-    command = sub.add_parser("init", help="start a thread here, or in FOLDER")
+    command = sub.add_parser("init", parents=[home_parent], help="start a thread here, or in FOLDER")
     command.add_argument("folder", nargs="?")
     command.set_defaults(func=cmd_init)
 
-    sub.add_parser("seal", help="freeze the charter and the budget").set_defaults(func=cmd_seal)
-    sub.add_parser("brief", help="what this cycle must be").set_defaults(func=cmd_brief)
+    sub.add_parser("seal", parents=[home_parent], help="freeze the charter and the budget") \
+        .set_defaults(func=cmd_seal)
+    sub.add_parser("brief", parents=[home_parent], help="what this cycle must be") \
+        .set_defaults(func=cmd_brief)
 
-    command = sub.add_parser("done", help="close a cycle")
+    command = sub.add_parser("done", parents=[home_parent], help="close a cycle")
     command.add_argument("kind", choices=list(KINDS), metavar="KIND",
                          help="; ".join(f"{kind}: {meaning}" for kind, meaning in KINDS.items()))
     command.add_argument("note", help="one sentence: how this cycle moved toward the goal")
     command.set_defaults(func=cmd_done)
 
-    sub.add_parser("check", help="the seal, the budget and the disk; exit 1 if any is broken") \
+    sub.add_parser("check", parents=[home_parent],
+                   help="the seal, the budget and the disk; exit 1 if any is broken") \
         .set_defaults(func=cmd_check)
-    sub.add_parser("status", help="disk, GPU, CPU, ready agents, and largest folders") \
+    sub.add_parser("status", parents=[home_parent],
+                   help="disk, GPU, CPU, ready agents, and largest folders") \
         .set_defaults(func=cmd_status)
 
-    command = sub.add_parser("threads", help="one short block per thread")
+    command = sub.add_parser("threads", parents=[home_parent], help="one short block per thread")
     command.add_argument("folders", nargs="*", help="threads, or folders that contain threads")
     command.set_defaults(func=cmd_threads)
 
-    command = sub.add_parser("stop", help="stop one or more running threads cleanly")
+    command = sub.add_parser("stop", parents=[home_parent], help="stop one or more running threads cleanly")
     command.add_argument("--force", action="store_true",
                          help="also send SIGTERM to a currently running runner process")
     command.add_argument("folders", nargs="*", help="threads, or folders that contain threads")
     command.set_defaults(func=cmd_stop)
 
-    command = sub.add_parser("run", help="run cycle after cycle with any agent, API, or app")
+    command = sub.add_parser("run", parents=[home_parent],
+                             help="run cycle after cycle with any agent, API, or app")
     command.add_argument("--agent", metavar="SPEC",
                          help="preset, model@provider, alias, or comma-separated fallback list "
                               "(claude, codex, agy, grok, dsh, deepseek, xai, openai, gemini, "
@@ -1222,7 +1342,7 @@ def main(argv=None) -> int:
                               "argument, or replaces {prompt})")
     command.set_defaults(func=cmd_run)
 
-    _claims.register(sub)
+    _claims.register(sub, parents=[home_parent])
 
     args = parser.parse_args(argv)
     try:
