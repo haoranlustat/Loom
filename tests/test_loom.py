@@ -3,6 +3,8 @@ import contextlib
 import importlib.util
 import io
 import os
+import re
+import sys
 import tempfile
 import textwrap
 import unittest
@@ -231,6 +233,238 @@ class ResearcherReadsTheDelta(Case):
             os.environ["LOOM_HOME"] = str(self.root)
             self.ok("delta")
             os.chdir(self.root)
+
+
+# ---------------------------------------------------------------------------
+# threads: the goal is fixed, keep only what is needed, resources are watched,
+# the work never stops
+# ---------------------------------------------------------------------------
+
+STATE = "# State\n\n## Big picture\nOn track.\n\n## Next\n{next}\n\n" \
+        "## Waiting on the researcher\n{asks}\n"
+
+# Stands in for a headless coding agent: reads the brief, does what it says, closes the cycle.
+AGENT = r"""
+import pathlib, subprocess, sys
+loom, mode = sys.argv[1], sys.argv[2]
+pathlib.Path("prompt.txt").write_text(sys.argv[-1])
+if mode == "silent":
+    sys.exit(0)
+log = pathlib.Path(".loom/cycles.jsonl")
+done = len(log.read_text().splitlines()) if log.exists() else 0
+brief = subprocess.run([sys.executable, loom, "brief"], capture_output=True, text=True).stdout
+kind = "stepback" if "This cycle: step back" in brief else "principle"
+if mode == "finish" and done == 2:
+    kind = "finished"
+pathlib.Path("STATE.md").write_text(
+    "# State\n\n## Big picture\nOn track.\n\n## Next\nStep %d.\n\n"
+    "## Waiting on the researcher\nNothing.\n" % (done + 2))
+subprocess.run([sys.executable, loom, "done", kind, "Took the next step toward the goal."],
+               capture_output=True)
+"""
+
+
+class ThreadCase(Case):
+    limits = ""
+
+    def setUp(self):
+        super().setUp()
+        (self.root / "metrics.json").unlink()
+        self._probes = (loom.disk, loom.gpus)
+        loom.disk = lambda path: (40, 500 * 2 ** 30)
+        loom.gpus = lambda: []
+        charter = re.sub(r"<[^>]+>", "A sentence the researcher wrote.", loom.CHARTER_TEMPLATE)
+        (self.root / "CHARTER.md").write_text(charter)
+        if self.limits:
+            (self.root / "loom.toml").write_text(self.limits)
+        self.ok("seal")
+        self.steps = 0
+
+    def tearDown(self):
+        loom.disk, loom.gpus = self._probes
+        super().tearDown()
+
+    def plan(self, asks="Nothing."):
+        self.steps += 1
+        (self.root / "STATE.md").write_text(STATE.format(next=f"Step {self.steps}.", asks=asks))
+
+    def cycle(self, kind, note="Ran the experiment the charter asks for."):
+        self.plan()
+        return self.ok("done", kind, note)
+
+    def no(self, *argv, says):
+        code, output = self.run_loom(*argv)
+        self.assertEqual(code, 1, output)
+        self.assertIn(says, output)
+        return output
+
+
+class TheGoalIsFixed(ThreadCase):
+    def test_an_unfilled_charter_cannot_be_sealed(self):
+        (self.root / "CHARTER.md").write_text(loom.CHARTER_TEMPLATE)
+        self.no("seal", says="still needs: Goal, Question, Done when, Not doing")
+
+    def test_every_cycle_starts_from_the_charter(self):
+        brief = self.ok("brief")
+        self.assertIn("**Done when.** A sentence the researcher wrote.", brief)
+        self.assertIn("This cycle: one step of work", brief)
+
+    def test_a_changed_charter_stops_the_thread(self):
+        with open(self.root / "CHARTER.md", "a") as handle:
+            handle.write("\nAlso try a transformer.\n")
+        self.no("check", says="changed after it was sealed")
+        self.assertIn("## Stop", self.ok("brief"))
+        self.plan()
+        self.no("done", "principle", "Tried the transformer as well.", says="Not recorded")
+
+    def test_the_budget_is_sealed_with_the_charter(self):
+        (self.root / "loom.toml").write_text("[budget]\nfiles = 500\n")
+        self.no("check", says="changed after it was sealed")
+
+    def test_every_fifth_cycle_is_a_step_back(self):
+        for _ in range(4):
+            self.cycle("principle")
+        self.assertIn("This cycle: step back", self.ok("brief"))
+        self.plan()
+        self.no("done", "principle", "Kept going with the experiment.",
+                says="had to be a step back")
+        self.ok("done", "stepback", "Dropped the ablation; the baseline is the open question.")
+        self.assertIn("This cycle: one step of work", self.ok("brief"))
+
+    def test_three_details_in_a_row_force_a_step_back(self):
+        for _ in range(3):
+            self.cycle("detail", "Added an option to the plotting script.")
+        self.assertIn("3 detail cycles in a row", self.ok("brief"))
+
+
+class KeepOnlyWhatIsNeeded(ThreadCase):
+    def fill(self, count, folder="."):
+        (self.root / folder).mkdir(parents=True, exist_ok=True)
+        for i in range(count):
+            (self.root / folder / f"module_{i}.py").write_text("x = 1\n")
+
+    def test_one_file_too_many_turns_the_next_cycle_into_a_clean_up(self):
+        self.fill(13)
+        self.no("check", says="13 files; the budget is 12")
+        self.assertIn("This cycle: clean up", self.ok("brief"))
+        self.plan()
+        self.no("done", "detail", "Split the loader into its own module.", says="13 files")
+        (self.root / "module_0.py").unlink()
+        self.ok("done", "cleanup", "Merged the loader back into the main script.")
+        self.assertIn("Within budget", self.ok("check"))
+
+    def test_folders_stay_shallow(self):
+        self.fill(1, "src/core/utils")
+        self.no("check", says="3 levels deep (src/core/utils/module_0.py); the budget is 2")
+
+    def test_data_outputs_scratch_and_hidden_files_are_not_code(self):
+        for folder in ("data", "results/run1/deep/deeper", "scratch", ".cache"):
+            self.fill(30, folder)
+        (self.root / ".gitignore").write_text("scratch/\n")
+        self.assertIn("0 of 12 files", self.ok("check"))
+
+    def test_the_state_file_stays_short(self):
+        (self.root / "STATE.md").write_text(
+            STATE.format(next="Step 1.", asks="Nothing.") + "- an old note\n" * 130)
+        self.no("check", says="lines; the limit is 120")
+
+
+class ResourcesAreWatched(ThreadCase):
+    def test_a_filling_disk_is_cleaned_before_any_other_work(self):
+        loom.disk = lambda path: (85, 10 * 2 ** 30)
+        brief = self.ok("brief")
+        self.assertIn("This cycle: clean up", brief)
+        self.assertIn("The disk is 85% full", brief)
+        self.plan()
+        self.no("done", "principle", "Ran the next experiment anyway.", says="85% full")
+        self.ok("done", "cleanup", "Deleted old checkpoints from scratch.")
+        # asked once per level: work goes on until the disk is fuller than it was
+        self.assertIn("This cycle: one step of work", self.ok("brief"))
+        loom.disk = lambda path: (88, 8 * 2 ** 30)
+        self.assertIn("This cycle: clean up", self.ok("brief"))
+
+    def test_a_full_disk_stops_the_run_before_the_agent_starts(self):
+        loom.disk = lambda path: (95, 2 ** 30)
+        code, output = self.run_loom("run", "--pause", "0", "--", sys.executable, "-c",
+                                     "open('started', 'w')")
+        self.assertEqual(code, 1, output)
+        self.assertIn("the disk is 95% full", output)
+        self.assertFalse((self.root / "started").exists())
+
+    def test_an_idle_gpu_is_called_out(self):
+        loom.gpus = lambda: [{"index": "0", "busy": 0, "used": 0, "total": 24 * 2 ** 30},
+                             {"index": "1", "busy": 97, "used": 20 * 2 ** 30, "total": 24 * 2 ** 30}]
+        status = self.ok("status")
+        self.assertIn("GPU 0  idle. Start the next experiment on it.", status)
+        self.assertIn("GPU 1  97% busy", status)
+        self.assertIn("GPU 0  idle", self.ok("brief"))
+
+    def test_status_shows_where_the_space_went(self):
+        (self.root / "scratch" / "dump.bin").write_bytes(b"0" * 4096)
+        status = self.ok("status")
+        self.assertIn("Disk   40% full", status)
+        self.assertRegex(status, r"4 KB\s+scratch  \(temporary: delete freely\)")
+
+
+class TheWorkNeverStops(ThreadCase):
+    # the stand-in agent calls loom in a subprocess, which sees the real disk
+    limits = "[resources]\ndisk_clean_at = 101\ndisk_stop_at = 101\n"
+
+    def run_agent(self, mode, *options):
+        agent = self.root.parent / f"agent_{self.root.name}.py"
+        agent.write_text(AGENT)
+        self.addCleanup(agent.unlink)
+        return self.run_loom("run", "--pause", "0", *options, "--",
+                             sys.executable, str(agent), str(SCRIPT), mode)
+
+    def test_a_cycle_must_leave_the_next_step_behind(self):
+        self.no("done", "principle", "Ran the first experiment.", says="is the same as before")
+        self.cycle("principle")
+        self.no("done", "principle", "Ran the second experiment.", says="is the same as before")
+
+    def test_waiting_needs_a_question_for_the_researcher(self):
+        self.plan()
+        self.no("done", "waiting", "Cannot go on without the dataset.",
+                says="Waiting on the researcher")
+        self.plan(asks="Which split of the dataset is the test set?")
+        self.ok("done", "waiting", "Cannot go on without the dataset.")
+
+    def test_run_starts_the_agent_again_and_again(self):
+        code, output = self.run_agent("work", "--max-cycles", "6")
+        self.assertEqual(code, 0, output)
+        kinds = [cycle["kind"] for cycle in loom.Thread(str(self.root)).cycles()]
+        self.assertEqual(kinds, ["principle"] * 4 + ["stepback", "principle"])
+        self.assertIn("stopped: 6 cycles run", output)
+        self.assertIn("brief", (self.root / "prompt.txt").read_text())
+
+    def test_run_stops_when_the_thread_is_finished(self):
+        code, output = self.run_agent("finish", "--max-cycles", "10")
+        self.assertEqual(code, 0, output)
+        self.assertEqual(len(loom.Thread(str(self.root)).cycles()), 3)
+        self.assertIn('"Done when" is met', output)
+
+    def test_run_gives_up_on_an_agent_that_never_closes_a_cycle(self):
+        code, output = self.run_agent("silent", "--max-cycles", "10")
+        self.assertEqual(code, 1, output)
+        self.assertIn("three times without closing a cycle", output)
+
+    def test_run_needs_a_sealed_charter(self):
+        with open(self.root / "CHARTER.md", "a") as handle:
+            handle.write("\nA new goal.\n")
+        code, output = self.run_loom("run", "--", "true")
+        self.assertEqual(code, 2, output)
+        self.assertIn("changed after it was sealed", output)
+
+    def test_threads_shows_every_thread_and_what_it_asks(self):
+        self.plan(asks="Which split of the dataset is the test set?")
+        self.ok("done", "principle", "Trained the baseline on the first split.")
+        self.ok("init", "sibling")
+        listing = self.ok("threads", str(self.root))
+        self.assertIn(f"{self.root.name}: cycle 1", listing)
+        self.assertIn("last  Trained the baseline on the first split.", listing)
+        self.assertIn("asks  Which split of the dataset is the test set?", listing)
+        self.assertIn("sibling: not started", listing)
+        self.assertIn("CHARTER.md is not sealed", listing)
 
 
 if __name__ == "__main__":

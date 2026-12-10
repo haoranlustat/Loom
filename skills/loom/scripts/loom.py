@@ -1,14 +1,27 @@
 #!/usr/bin/env python3
-"""Loom: a result is a claim, the checker is blind, the researcher reads the delta.
+"""Loom: keep research agents on the goal, simple, within resources, and working.
 
-One file, standard library only, Python 3.11+.
+One file, standard library only, Python 3.11+. A thread is a folder with a CHARTER.md.
 
-  loom init                 create a .loom/ store here
-  loom assert  claim.toml   type-check a claim, freeze its evidence, file it
-  loom blind   [ID]         print the blind packet for a claim (no ID: list what is waiting)
-  loom verdict verdict.toml type-check and file a falsifier's verdict
-  loom delta   [--html F] [--thread T] [--all]
-  loom ack                  mark the delta as read
+The researcher runs:
+  loom init [FOLDER]         start a thread: CHARTER.md, STATE.md, loom.toml, scratch/
+  loom seal                  freeze the charter and the budget
+  loom run -- AGENT ...      run cycle after cycle with a headless agent command
+  loom threads [FOLDER ...]  one short block per thread: where it is, what it asks
+  loom status                disk, GPU, CPU and the largest folders
+
+An agent runs, every cycle:
+  loom brief                 what this cycle must be, with the charter and the state
+  loom done KIND "NOTE"      close the cycle: principle, detail, cleanup, stepback,
+                             finished or waiting
+  loom check                 the seal, the budget and the disk, as an exit code
+
+Optional, for a result that has to be trusted:
+  loom assert claim.toml     type-check a claim, freeze its evidence, file it
+  loom blind [ID]            print the blind packet for a claim (no ID: list what is waiting)
+  loom verdict verdict.toml  type-check and file a falsifier's verdict
+  loom delta [--html F] [--thread T] [--all]
+  loom ack                   mark the delta as read
 """
 from __future__ import annotations
 
@@ -21,13 +34,16 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
 import statistics
+import subprocess
 import sys
+import time
 import tomllib
 from pathlib import Path
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 STORE = ".loom"
 MIN_ATTACKS = 3        # failed attacks a claim needs on record before it may survive
@@ -62,6 +78,604 @@ def load_toml(path: Path) -> dict:
     except tomllib.TOMLDecodeError as exc:
         raise LoomError(f"{path} is not valid TOML: {exc}")
 
+
+# ---------------------------------------------------------------------------
+# the thread: one folder with a charter, a state file and a budget
+# ---------------------------------------------------------------------------
+
+CHARTER, STATE, CONFIG = "CHARTER.md", "STATE.md", "loom.toml"
+WORK = ("principle", "detail")
+KINDS = {
+    "principle": "changed the method or the experiment, or ran an experiment that decides something",
+    "detail": "anything else that adds: options, logging, plots, polish, refactoring",
+    "cleanup": "deleted or merged files, freed disk, shortened STATE.md",
+    "stepback": "wrote no code; re-read the charter and re-planned",
+    "finished": "the charter's \"Done when\" is met",
+    "waiting": "nothing can move until the researcher answers",
+}
+DEFAULTS = {
+    "budget": {"files": 12, "depth": 2, "state_lines": 120},
+    "cycle": {"step_back_every": 5, "detail_streak": 3},
+    "resources": {"disk_clean_at": 80, "disk_stop_at": 90, "scratch": "scratch"},
+    "ignore": ["data", "results", "checkpoints", "wandb", "venv", "node_modules"],
+}
+CHARTER_SECTIONS = ("goal", "question", "done when", "not doing")
+
+CHARTER_TEMPLATE = """# Charter
+
+Only the researcher edits this file. After every edit, run `loom seal`.
+
+## Goal
+<What this thread is for, in one or two sentences.>
+
+## Question
+<The one question the work must answer.>
+
+## Done when
+<What you would need to see to call it finished.>
+
+## Not doing
+<What is out of scope, however tempting.>
+"""
+
+STATE_TEMPLATE = """# State
+
+The only memory this thread keeps. Rewrite it each cycle; never append to it.
+
+## Big picture
+Nothing has been done yet.
+
+## Next
+Read the charter and decide the first step.
+
+## Waiting on the researcher
+Nothing.
+"""
+
+CONFIG_TEMPLATE = """# Loom budget for this thread. Only the researcher edits it; then run `loom seal`.
+
+[budget]
+files = 12          # files the project may hold (loom's own files and ignored folders excluded)
+depth = 2           # folder levels below the project root
+state_lines = 120   # STATE.md is the thread's only memory, and it stays short
+
+[cycle]
+step_back_every = 5 # every fifth cycle is a step back: no code, only the big picture
+detail_streak = 3   # three detail cycles in a row also force a step back
+
+[resources]
+disk_clean_at = 80  # percent full: the next cycle may only clean up
+disk_stop_at = 90   # percent full: `loom run` stops
+scratch = "scratch" # temporary files go here and may be deleted at any time
+
+# Folders that hold data and outputs, not code. They are not counted against the budget.
+ignore = ["data", "results", "checkpoints", "wandb", "venv", "node_modules"]
+"""
+
+STEPBACK_TEXT = """Write no code and run no experiments in this cycle.
+
+1. Read the charter again, slowly.
+2. Look at the whole project: every file, and the last cycles listed below.
+3. Rewrite "Big picture" in STATE.md so that it answers three questions:
+   - What is the biggest unknown between here and "Done when"?
+   - Were the last cycles aimed at it? If not, say what to drop.
+   - What in this project can be deleted or merged?
+4. Set "Next" to the one step that attacks the biggest unknown.
+
+Close the cycle with
+    {loom} done stepback "<what changed in the plan>"
+If "Done when" is already met, close with
+    {loom} done finished "<what shows it>\""""
+
+CLEANUP_TEXT = """Do nothing else until these are fixed. Delete and merge; do not add.
+
+{problems}
+
+Close the cycle with
+    {loom} done cleanup "<what you removed>\""""
+
+WORK_TEXT = """Do the step under "Next" in STATE.md. One step, the smallest that moves toward
+"Done when".
+
+Before you write anything, decide which kind of step it is:
+- principle: it changes the method or the experiment, or runs an experiment that
+  decides something.
+- detail: anything else that adds (options, logging, plots, polish, refactoring).
+If it is a detail, ask whether the goal needs it. Most of the time it does not.
+
+While you work:
+- Edit an existing file before you create a new one. One notebook or one script is
+  the right size for most projects.
+- Temporary files go in {scratch}/ and nowhere else.
+- If a GPU is idle and an experiment is ready, start it first.
+- If you need the researcher, write the question under "Waiting on the researcher"
+  in STATE.md and take the next step you can do without them. Do not stop to ask.
+
+When the step is done, rewrite STATE.md (the new "Next"; "Big picture" if it
+changed), then close the cycle with
+    {loom} done principle "<one sentence: how this moved toward the goal>"
+or  {loom} done detail "<the same>\""""
+
+RUN_PROMPT = ("You are working on one research thread managed by Loom. In this folder, run "
+              "`{loom} brief` and do exactly what it says for this cycle: one cycle, then "
+              "stop. Close the cycle with `{loom} done` as the brief describes. Nobody is "
+              "watching, so do not ask questions; the brief says what to do when you need "
+              "the researcher.")
+
+
+def me() -> str:
+    """How to call this script from a shell, whatever name it was installed under."""
+    return f"{shlex.quote(sys.executable)} {shlex.quote(str(Path(__file__).resolve()))}"
+
+
+def sections(text: str) -> dict[str, str]:
+    found, name = {}, None
+    for line in text.splitlines():
+        if line.startswith("## "):
+            name = line[3:].strip().lower()
+            found[name] = []
+        elif name is not None:
+            found[name].append(line)
+    return {key: "\n".join(body).strip() for key, body in found.items()}
+
+
+def blank(body: str | None) -> bool:
+    text = flat(body or "").strip(".").lower()
+    return text in ("", "nothing", "none", "-", "n/a") or text.startswith("<")
+
+
+def first_line(body: str | None) -> str:
+    """The first sentence-sized piece of a section: its first list item or paragraph."""
+    paragraph = []
+    for line in (body or "").strip().splitlines():
+        if not line.strip() or (paragraph and line.lstrip()[:2] in ("- ", "* ")):
+            break
+        paragraph.append(line.strip(" -*"))
+    return clip(" ".join(paragraph), 110)
+
+
+def human(size: float) -> str:
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1024:
+            return f"{size:.0f} {unit}" if unit in ("B", "KB") else f"{size:.1f} {unit}"
+        size /= 1024
+    return f"{size:.1f} TB"
+
+
+def ago(stamp: str) -> str:
+    try:
+        then = _dt.datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ")
+        minutes = int((_dt.datetime.strptime(now(), "%Y-%m-%dT%H:%M:%SZ") - then).total_seconds() // 60)
+    except ValueError:
+        return stamp
+    if minutes < 1:
+        return "just now"
+    if minutes < 90:
+        return f"{minutes} min ago"
+    return f"{minutes // 60} h ago" if minutes < 48 * 60 else f"{minutes // 1440} days ago"
+
+
+# The machine. Each probe is a plain function so a test can replace it.
+
+def disk(path: Path) -> tuple[int, int]:
+    """Percent of the disk in use, and bytes free."""
+    usage = shutil.disk_usage(path)
+    return round(100 * (usage.total - usage.free) / usage.total), usage.free
+
+
+def gpus() -> list[dict]:
+    tool = shutil.which("nvidia-smi")
+    if not tool:
+        return []
+    try:
+        table = subprocess.run(
+            [tool, "--query-gpu=index,utilization.gpu,memory.used,memory.total",
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=15).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    found = []
+    for line in table.splitlines():
+        cells = [cell.strip() for cell in line.split(",")]
+        try:
+            found.append({"index": cells[0], "busy": int(float(cells[1])),
+                          "used": float(cells[2]) * 2 ** 20, "total": float(cells[3]) * 2 ** 20})
+        except (ValueError, IndexError):
+            continue
+    return found
+
+
+def folder_size(path: Path) -> int:
+    total = 0
+    for folder, _dirs, names in os.walk(path, onerror=lambda _error: None):
+        for name in names:
+            try:
+                total += os.lstat(os.path.join(folder, name)).st_size
+            except OSError:
+                pass
+    return total
+
+
+def gpu_lines(found: list[dict]) -> list[str]:
+    lines = []
+    for gpu in found:
+        if gpu["busy"] < 10:
+            lines.append(f"GPU {gpu['index']}  idle. Start the next experiment on it.")
+        else:
+            lines.append(f"GPU {gpu['index']}  {gpu['busy']}% busy, "
+                         f"{human(gpu['used'])} of {human(gpu['total'])} memory")
+    return lines
+
+
+class Thread:
+    def __init__(self, start: str | None = None):
+        here = Path(start).expanduser().resolve() if start else Path.cwd().resolve()
+        for folder in ([here] if start else [here, *here.parents]):
+            if (folder / CHARTER).is_file():
+                self.root, self.store = folder, folder / STORE
+                return
+        raise LoomError(f"no {CHARTER} here; run `loom init` to start a thread")
+
+    def text(self, name: str) -> str:
+        path = self.root / name
+        return path.read_text(encoding="utf-8") if path.is_file() else ""
+
+    def config(self) -> dict:
+        merged = {key: dict(value) if isinstance(value, dict) else list(value)
+                  for key, value in DEFAULTS.items()}
+        given = load_toml(self.root / CONFIG) if (self.root / CONFIG).is_file() else {}
+        for key, value in given.items():
+            if isinstance(merged.get(key), dict) and isinstance(value, dict):
+                merged[key].update(value)
+            else:
+                merged[key] = value
+        return merged
+
+    def cycles(self) -> list[dict]:
+        path = self.store / "cycles.jsonl"
+        if not path.is_file():
+            return []
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()
+                if line.strip()]
+
+    def fingerprint(self) -> str:
+        return hashlib.sha256((self.text(CHARTER) + "\0" + self.text(CONFIG)).encode()).hexdigest()
+
+    def seal(self) -> str:
+        path = self.store / "seal.json"
+        if not path.is_file():
+            return "unsealed"
+        return "sealed" if json.loads(path.read_text())["sha"] == self.fingerprint() else "changed"
+
+    def files(self) -> list[Path]:
+        """Every file that counts against the budget, relative to the thread's root."""
+        config = self.config()
+        skipped = set(config["ignore"]) | {config["resources"]["scratch"]}
+        found = []
+        for folder, dirs, names in os.walk(self.root):
+            inside = Path(folder).relative_to(self.root)
+            dirs[:] = sorted(d for d in dirs if not d.startswith((".", "__"))
+                             and (inside / d).as_posix() not in skipped
+                             and not (Path(folder) / d / CHARTER).is_file())  # another thread
+            for name in sorted(names):
+                if name.startswith(".") or (inside == Path(".") and name in (CHARTER, STATE, CONFIG)):
+                    continue
+                found.append(inside / name)
+        return found
+
+
+def inspect(thread: Thread) -> dict:
+    """What can be checked without judgment: the seal, the budget, the state file, the disk."""
+    config = thread.config()
+    budget, scratch = config["budget"], config["resources"]["scratch"]
+    sealed, blocking, untidy = thread.seal(), [], []
+    if sealed == "unsealed":
+        blocking.append(f"{CHARTER} is not sealed. The researcher fills it in and runs `loom seal`.")
+    elif sealed == "changed":
+        blocking.append(f"{CHARTER} or {CONFIG} changed after it was sealed. Only the researcher "
+                        "edits them: put the change back, or the researcher runs `loom seal`.")
+    files = thread.files()
+    depth = max((len(path.parts) - 1 for path in files), default=0)
+    if len(files) > budget["files"]:
+        untidy.append(f"{len(files)} files; the budget is {budget['files']}. "
+                      "Delete or merge files before adding anything.")
+    if depth > budget["depth"]:
+        deepest = max(files, key=lambda path: len(path.parts)).as_posix()
+        untidy.append(f"Folders go {depth} levels deep ({deepest}); the budget is "
+                      f"{budget['depth']}. Flatten them.")
+    state = thread.text(STATE)
+    lines = len(state.splitlines())
+    if not state.strip():
+        blocking.append(f"{STATE} is missing. Write it: Big picture, Next, Waiting on the researcher.")
+    elif blank(sections(state).get("next")):
+        blocking.append(f'{STATE} has nothing under "## Next". Write the one next step.')
+    if lines > budget["state_lines"]:
+        untidy.append(f"{STATE} is {lines} lines; the limit is {budget['state_lines']}. Rewrite it "
+                      "shorter: keep what the next cycle needs, drop the history.")
+    used, free = disk(thread.root)
+    cleaned_at = max((c.get("disk", 0) for c in thread.cycles() if c["kind"] == "cleanup"),
+                     default=-1)  # a clean-up is asked for again only once the disk is fuller
+    if used >= config["resources"]["disk_stop_at"]:
+        untidy.append(f"The disk is {used}% full. Stop writing. Free space now, starting "
+                      f"with {scratch}/.")
+    elif used >= config["resources"]["disk_clean_at"] and used > cleaned_at:
+        untidy.append(f"The disk is {used}% full. Free space before any other work, starting "
+                      f"with {scratch}/.")
+    facts = (f"{len(files)} of {budget['files']} files, {depth} of {budget['depth']} folder "
+             f"levels, {STATE} {lines} of {budget['state_lines']} lines, disk {used}% full "
+             f"({human(free)} free)")
+    return {"sealed": sealed, "blocking": blocking, "untidy": untidy, "facts": facts,
+            "disk": used, "stop_at": config["resources"]["disk_stop_at"]}
+
+
+def next_step(thread: Thread) -> str:
+    """A fingerprint of the "Next" section, to tell whether a cycle moved it."""
+    body = flat(sections(thread.text(STATE)).get("next", ""))
+    return hashlib.sha256(body.encode()).hexdigest()[:12]
+
+
+def step_back_due(thread: Thread) -> str | None:
+    rule = thread.config()["cycle"]
+    since = streak = 0
+    for cycle in thread.cycles():
+        if cycle["kind"] == "stepback":
+            since = streak = 0
+        elif cycle["kind"] in WORK:
+            since += 1
+            streak = streak + 1 if cycle["kind"] == "detail" else 0
+    if streak >= rule["detail_streak"]:
+        return f"{streak} detail cycles in a row"
+    if since >= rule["step_back_every"] - 1:
+        return f"{since} cycles of work since the last step back"
+    return None
+
+
+def render_brief(thread: Thread) -> str:
+    report, cycles, due = inspect(thread), thread.cycles(), step_back_due(thread)
+    scratch = thread.config()["resources"]["scratch"]
+    out = [f"# Loom brief: cycle {len(cycles) + 1}", ""]
+    if report["sealed"] != "sealed":
+        return "\n".join(out + ["## Stop", "", report["blocking"][0],
+                                "Do no work on this thread until that is done.", ""])
+    problems = report["blocking"] + report["untidy"]
+    if problems:
+        out += ["## This cycle: clean up", "",
+                CLEANUP_TEXT.format(loom=me(), problems="\n".join(f"- {p}" for p in problems))]
+    elif due:
+        out += ["## This cycle: step back", "", f"A step back is due: {due}.", "",
+                STEPBACK_TEXT.format(loom=me())]
+    else:
+        out += ["## This cycle: one step of work", "", WORK_TEXT.format(loom=me(), scratch=scratch)]
+    out += ["", "## Charter (fixed; you do not edit it)", ""]
+    for name in CHARTER_SECTIONS:
+        out += [f"**{name.capitalize()}.** {flat(sections(thread.text(CHARTER)).get(name, ''))}", ""]
+    state = thread.text(STATE)
+    state = state[state.find("## "):] if "## " in state else state  # drop the file's own title
+    out += ["## State", "", state.strip().replace("\n## ", "\n### ").replace("## ", "### ", 1),
+            "", "## Where things stand", "",
+            f"- {report['facts']}"]
+    out += [f"- {line}" for line in gpu_lines(gpus())]
+    for cycle in cycles[-5:]:
+        out.append(f"- cycle {cycle['n']}, {cycle['kind']}: {cycle['note']}")
+    return "\n".join(out) + "\n"
+
+
+def cmd_brief(args) -> int:
+    sys.stdout.write(render_brief(Thread(args.home)))
+    return 0
+
+
+def cmd_check(args) -> int:
+    thread = Thread(args.home)
+    report, due = inspect(thread), step_back_due(thread)
+    problems = report["blocking"] + report["untidy"]
+    print(report["facts"])
+    for problem in problems:
+        print(f"- {problem}")
+    if due and not problems:
+        print(f"The next cycle is a step back: {due}.")
+    if not problems:
+        print("Within budget.")
+    return 1 if problems else 0
+
+
+def cmd_seal(args) -> int:
+    thread = Thread(args.home)
+    charter = sections(thread.text(CHARTER))
+    empty = [name for name in CHARTER_SECTIONS if blank(charter.get(name))]
+    if empty:
+        print(f"Not sealed. {CHARTER} still needs: " + ", ".join(n.capitalize() for n in empty) + ".")
+        return 1
+    thread.config()  # a broken loom.toml should fail here, not in the middle of a run
+    thread.store.mkdir(exist_ok=True)
+    (thread.store / "seal.json").write_text(
+        json.dumps({"ts": now(), "sha": thread.fingerprint()}) + "\n")
+    print(f"Sealed. Agents can read {CHARTER} and {CONFIG}; a change to either now shows up "
+          "in `loom check`.")
+    return 0
+
+
+def cmd_done(args) -> int:
+    thread = Thread(args.home)
+    kind, note = args.kind, flat(args.note)
+    report, due = inspect(thread), step_back_due(thread)
+    refusal = []
+    if len(note.split()) < 3:
+        refusal.append("Say in one sentence how this cycle moved toward the goal.")
+    refusal += report["blocking"]
+    if kind in WORK:
+        refusal += report["untidy"]
+        if due:
+            refusal.append(f"This cycle had to be a step back ({due}). Do the step back now and "
+                           "close it with `loom done stepback`.")
+    cycles = thread.cycles()
+    previous = cycles[-1].get("next") if cycles else \
+        hashlib.sha256(flat(sections(STATE_TEMPLATE)["next"]).encode()).hexdigest()[:12]
+    if kind in (*WORK, "stepback") and next_step(thread) == previous:
+        refusal.append(f'"## Next" in {STATE} is the same as before this cycle. Write the step '
+                       "that comes after this one, so the next cycle can start without you.")
+    if kind == "waiting" and blank(sections(thread.text(STATE)).get("waiting on the researcher")):
+        refusal.append(f'Write the question under "## Waiting on the researcher" in {STATE} first.')
+    if refusal:
+        print("Not recorded.")
+        for line in refusal:
+            print(f"- {line}")
+        return 1
+    number = len(cycles) + 1
+    with open(thread.store / "cycles.jsonl", "a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"n": number, "ts": now(), "kind": kind, "note": note,
+                                 "disk": report["disk"], "next": next_step(thread)}) + "\n")
+    print(f"Cycle {number} recorded ({kind}).")
+    upcoming = step_back_due(thread)
+    if upcoming and kind not in ("finished", "waiting"):
+        print(f"The next cycle is a step back: {upcoming}.")
+    return 0
+
+
+def cmd_status(args) -> int:
+    try:
+        root = Thread(args.home).root
+    except LoomError:
+        root = Path(args.home or ".").expanduser().resolve()
+    config = Thread(str(root)).config() if (root / CHARTER).is_file() else DEFAULTS
+    limits = config["resources"]
+    used, free = disk(root)
+    note = "stop writing" if used >= limits["disk_stop_at"] else \
+        "clean up first" if used >= limits["disk_clean_at"] else "fine"
+    print(f"Disk   {used}% full, {human(free)} free: {note} "
+          f"(clean at {limits['disk_clean_at']}%, stop at {limits['disk_stop_at']}%)")
+    found = gpus()
+    for line in gpu_lines(found) or ["GPU    none found"]:
+        print(line)
+    try:
+        print(f"CPU    load {os.getloadavg()[0]:.1f} on {os.cpu_count()} cores")
+    except (AttributeError, OSError):
+        pass
+    sizes = sorted(((folder_size(child), child.name) for child in root.iterdir()
+                    if child.is_dir() and not child.is_symlink()), reverse=True)[:6]
+    if sizes:
+        print(f"Largest folders in {root}")
+        for size, name in sizes:
+            mark = "  (temporary: delete freely)" if name == limits["scratch"] else ""
+            print(f"  {human(size):>10}  {name}{mark}")
+    return 0
+
+
+def describe(thread: Thread) -> list[str]:
+    cycles, report = thread.cycles(), inspect(thread)
+    state, charter = sections(thread.text(STATE)), sections(thread.text(CHARTER))
+    last = cycles[-1] if cycles else None
+    head = f"{thread.root.name}: " + (f"cycle {last['n']}, {ago(last['ts'])}, {last['kind']}"
+                                      if last else "not started")
+    out = [head, f"  goal  {first_line(charter.get('goal'))}"]
+    if last:
+        out.append(f"  last  {clip(last['note'], 110)}")
+    out.append(f"  next  {first_line(state.get('next'))}")
+    asks = state.get("waiting on the researcher")
+    if not blank(asks):
+        out += [f"  asks  {line.strip(' -*')}" for line in asks.splitlines() if line.strip(" -*")]
+    out += [f"  !     {problem}" for problem in report["blocking"] + report["untidy"]]
+    return out
+
+
+def cmd_threads(args) -> int:
+    folders = [Path(folder).expanduser().resolve() for folder in (args.folders or ["."])]
+    roots = []
+    for folder in folders:
+        candidates = [folder, *sorted(p for p in folder.iterdir() if p.is_dir())] \
+            if folder.is_dir() else []
+        roots += [c for c in candidates if (c / CHARTER).is_file() and c not in roots]
+    if not roots:
+        print("No threads here. A thread is a folder with a CHARTER.md; `loom init NAME` makes one.")
+        return 1
+    for root in roots:
+        print("\n".join(describe(Thread(str(root)))) + "\n")
+    used, free = disk(roots[0])
+    print(f"Disk {used}% full, {human(free)} free.")
+    for line in gpu_lines(gpus()):
+        print(line)
+    return 0
+
+
+def cmd_run(args) -> int:
+    thread = Thread(args.home)
+    command = [part for part in args.agent if part != "--"] if args.agent else []
+    if not command:
+        raise LoomError("give the agent's headless command after --, for example: "
+                        "loom run -- claude -p")
+    if thread.seal() != "sealed":
+        raise LoomError(inspect(thread)["blocking"][0])
+    prompt = RUN_PROMPT.format(loom=me())
+    if any("{prompt}" in part for part in command):
+        command = [part.replace("{prompt}", prompt) for part in command]
+    else:
+        command = command + [prompt]
+    stop_file, started, unclosed = thread.store / "STOP", time.monotonic(), 0
+    stop_file.unlink(missing_ok=True)
+
+    def say(text: str) -> None:
+        print(f"[loom] {text}", flush=True)
+
+    for _ in range(args.max_cycles):
+        report = inspect(thread)
+        if stop_file.exists():
+            say("stopped: .loom/STOP is present.")
+            return 0
+        if report["sealed"] != "sealed":
+            say("stopped: " + report["blocking"][0])
+            return 1
+        if report["disk"] >= report["stop_at"]:
+            say(f"stopped: the disk is {report['disk']}% full. Free space, then run again.")
+            return 1
+        if args.hours and time.monotonic() - started > args.hours * 3600:
+            say(f"stopped: {args.hours:g} hours are up.")
+            return 0
+        before = len(thread.cycles())
+        say(f"cycle {before + 1}: starting {command[0]}")
+        try:
+            subprocess.run(command, cwd=thread.root)
+        except FileNotFoundError:
+            raise LoomError(f"cannot run {command[0]}: not found")
+        except KeyboardInterrupt:
+            say("stopped by you.")
+            return 0
+        cycles = thread.cycles()
+        if len(cycles) == before:
+            unclosed += 1
+            if unclosed >= 3:
+                say("stopped: the agent ended three times without closing a cycle. "
+                    "Run `loom brief` yourself to see what it was asked to do.")
+                return 1
+        else:
+            unclosed = 0
+            last = cycles[-1]
+            say(f"cycle {last['n']} closed ({last['kind']}): {last['note']}")
+            if last["kind"] == "finished":
+                say("stopped: the thread reports the charter's \"Done when\" is met.")
+                return 0
+            if last["kind"] == "waiting":
+                say(f"stopped: the thread is waiting on you. See {STATE}.")
+                return 0
+        time.sleep(args.pause)
+    say(f"stopped: {args.max_cycles} cycles run. Run again to continue.")
+    return 0
+
+
+def start_thread(root: Path) -> list[str]:
+    root.mkdir(parents=True, exist_ok=True)
+    made = []
+    for name, body in ((CHARTER, CHARTER_TEMPLATE), (STATE, STATE_TEMPLATE), (CONFIG, CONFIG_TEMPLATE)):
+        if not (root / name).exists():
+            (root / name).write_text(body, encoding="utf-8")
+            made.append(name)
+    (root / DEFAULTS["resources"]["scratch"]).mkdir(exist_ok=True)
+    return made
+
+
+# ---------------------------------------------------------------------------
+# Optional from here on: claims, for a result that has to be trusted.
+# A result is a claim; the checker is blind; the researcher reads what survived.
+# ---------------------------------------------------------------------------
 
 # ---------------------------------------------------------------------------
 # numbers: every measured figure in an assertion must come from the evidence
@@ -173,7 +787,7 @@ class Loom:
 
 
 # ---------------------------------------------------------------------------
-# principle 1: a result is a claim
+# claims: a result is a claim, not a report
 # ---------------------------------------------------------------------------
 
 def read_slice(item: dict, tag: str, problems: list[str]) -> dict | None:
@@ -331,7 +945,7 @@ def cmd_assert(args) -> int:
 
 
 # ---------------------------------------------------------------------------
-# principle 2: the checker is blind
+# verdicts: the checker is blind
 # ---------------------------------------------------------------------------
 
 PACKET_HEAD = """# Blind falsification packet · {ident}
@@ -462,7 +1076,7 @@ def cmd_verdict(args) -> int:
 
 
 # ---------------------------------------------------------------------------
-# principle 3: the researcher reads the delta
+# the delta: the researcher reads only what survived
 # ---------------------------------------------------------------------------
 
 def build_view(loom: Loom, show_all: bool) -> dict:
@@ -667,24 +1281,54 @@ def cmd_ack(args) -> int:
 
 
 def cmd_init(args) -> int:
-    store = Path(args.home or os.environ.get("LOOM_HOME") or ".").expanduser().resolve() / STORE
+    root = Path(args.folder or args.home or ".").expanduser().resolve()
+    made = start_thread(root)
     for folder in ("claims", "verdicts", "evidence"):
-        (store / folder).mkdir(parents=True, exist_ok=True)
-    (store / "log.jsonl").touch()
-    print(f"Loom store ready at {store}")
-    print(f"Point every thread at it:  export LOOM_HOME={store.parent}")
+        (root / STORE / folder).mkdir(parents=True, exist_ok=True)
+    (root / STORE / "log.jsonl").touch()
+    print(f"Thread ready at {root}" + (f" (new: {', '.join(made)})" if made else ""))
+    print(f"  1. Fill in {CHARTER}: the goal, the question, when it is done, what is out of scope.")
+    print("  2. loom seal")
+    print("  3. loom run -- claude -p        (or: codex exec, grok -p, agy -p)")
     return 0
 
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
-        prog="loom", description="A result is a claim. The checker is blind. "
-                                 "The researcher reads the delta.")
+        prog="loom", description="Keep research agents on the goal, simple, within "
+                                 "resources, and working.")
     parser.add_argument("--version", action="version", version=f"loom {__version__}")
-    parser.add_argument("--home", help="folder that holds .loom/ (default: $LOOM_HOME, "
-                                       "or search upward from here)")
+    parser.add_argument("--home", help="the thread's folder (default: here, or the nearest "
+                                       "folder above with a CHARTER.md). For claims: the "
+                                       "folder that holds .loom/ (default: $LOOM_HOME)")
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("init", help="create a .loom/ store here").set_defaults(func=cmd_init)
+    command = sub.add_parser("init", help="start a thread here, or in FOLDER")
+    command.add_argument("folder", nargs="?")
+    command.set_defaults(func=cmd_init)
+    sub.add_parser("seal", help="freeze the charter and the budget").set_defaults(func=cmd_seal)
+    sub.add_parser("brief", help="what this cycle must be").set_defaults(func=cmd_brief)
+    command = sub.add_parser("done", help="close a cycle")
+    command.add_argument("kind", choices=list(KINDS), metavar="KIND",
+                         help="; ".join(f"{kind}: {meaning}" for kind, meaning in KINDS.items()))
+    command.add_argument("note", help="one sentence: how this cycle moved toward the goal")
+    command.set_defaults(func=cmd_done)
+    sub.add_parser("check", help="the seal, the budget and the disk; exit 1 if any is broken") \
+        .set_defaults(func=cmd_check)
+    sub.add_parser("status", help="disk, GPU, CPU and the largest folders") \
+        .set_defaults(func=cmd_status)
+    command = sub.add_parser("threads", help="one short block per thread")
+    command.add_argument("folders", nargs="*", help="threads, or folders that contain threads")
+    command.set_defaults(func=cmd_threads)
+    command = sub.add_parser("run", help="run cycle after cycle with a headless agent command")
+    command.add_argument("--max-cycles", type=int, default=20, metavar="N",
+                         help="stop after N agent runs (default 20)")
+    command.add_argument("--hours", type=float, metavar="H", help="stop after H hours")
+    command.add_argument("--pause", type=float, default=5, metavar="S",
+                         help="seconds between cycles (default 5)")
+    command.add_argument("agent", nargs=argparse.REMAINDER,
+                         help="after --, the agent's headless command; the prompt is added "
+                              "as its last argument, or replaces {prompt}")
+    command.set_defaults(func=cmd_run)
     command = sub.add_parser("assert", help="type-check a claim, freeze its evidence, file it")
     command.add_argument("draft")
     command.set_defaults(func=cmd_assert)

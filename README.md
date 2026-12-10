@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/loom-hero.png" alt="Loom: ten coloured threads hang from a beam. At the blind check three are cut; the seven that pass are woven into cloth." width="100%">
+  <img src="assets/loom-hero.png" alt="Loom: ten coloured threads on a loom. The warp is the fixed goal, the shuttle is the work that never stops, the cloth is a simple project, and the frame is the watched resources." width="100%">
 </p>
 
 # Loom: One Researcher, Ten Agent Research Threads
@@ -7,64 +7,74 @@
 [![CI](https://github.com/haoranlustat/loom/actions/workflows/ci.yml/badge.svg)](https://github.com/haoranlustat/loom/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-1a1a1a.svg)](LICENSE)
 
-**Loom lets one researcher supervise many AI research agents. Every result an agent
-reports is checked by an independent, blind agent before it reaches you.**
+**Loom keeps AI research agents on the goal, simple, within your resources, and
+working without you, so that one researcher can run ten of them.**
 
 It is an [agent skill](skills/loom/SKILL.md) for **Claude Code, Codex, Antigravity
-and Grok Build**: one page of instructions your agents follow, and one small tool
-that keeps the records.
+and Grok Build**: one page of principles your agents follow, and one small tool that
+enforces the part of them a script can check.
 
 ## What Loom is for
 
-Starting ten agents on ten research questions is easy. By evening you have ten
-reports. Each is fluent and confident, and you cannot tell which are right without
-redoing the work yourself.
-
-Loom changes what reaches you. Instead of ten reports to verify, you get one page of
-results that have already survived an attempt to break them.
+Give a coding agent a research project and leave it alone for a day. The same things
+go wrong every time, whatever the project.
 
 <p align="center">
-  <img src="assets/fig-problem.png" alt="Without Loom, ten agents send ten reports to one researcher. With Loom, the same ten threads pass a blind check; three are stopped, and the rest arrive as one page." width="100%">
+  <img src="assets/fig-problem.png" alt="Seven habits of an agent left alone: it circles in one corner, drifts from the goal, piles on details, scatters code across a hundred files, fills the disk, leaves the GPU idle, and stops after every step. Loom answers them with four principles." width="100%">
 </p>
+
+None of these is a lack of ability. They are habits, and reminding an agent in a
+prompt does not break them for long. Loom turns each one into something that is
+checked every cycle.
 
 ## The idea
 
-Loom does not run your experiments or manage your agents. It decides one thing: what
-a result must look like before you are asked to believe it.
+On a loom the warp is fixed and the shuttle keeps moving. A research thread works the
+same way: the goal stays where the researcher put it, and the work goes on, one
+small step at a time.
+
+### 1. The goal is fixed
+
+Each thread has a one-page charter: the goal, the question, what counts as done, and
+what is out of scope. You write it and seal it. An agent reads it at the start of
+every cycle and cannot change it. Every fifth cycle the agent stops writing code and
+looks at the whole picture instead.
 
 <p align="center">
-  <img src="assets/fig-loop.png" alt="Agents produce a claim. A blind check either refutes it, sending it back to its thread with the reason, or lets it through to the delta, which the researcher reads." width="100%">
+  <img src="assets/fig-goal.png" alt="The charter has four parts: goal, question, done when, not doing. Every cycle starts from it. Cycles 5 and 10 are step backs with no code and three questions: what is the biggest unknown, is the recent work aimed at it, and what can be deleted." width="100%">
 </p>
 
-Three principles make up the whole method.
+### 2. Keep only what is needed
 
-### 1. A result is a claim, not a report
-
-A report explains itself, and a good explanation is hard to check. A claim is built
-to be checked. It has four parts, and all four are required.
+A project has a budget of files and folder levels. An agent that goes over it may
+only delete and merge until it is back under. Every step is also named for what it
+is, a change of *principle* or a *detail*, and three details in a row force a step
+back.
 
 <p align="center">
-  <img src="assets/fig-claim.png" alt="A report is a page of fluent text. A claim has four parts: an assertion, the evidence, the scope, and its weakest point." width="100%">
+  <img src="assets/fig-budget.png" alt="Left: what an agent builds, 43 files in folders six levels deep. Right: what the budget allows, a notebook, a data file and a README, 3 of 12 files." width="100%">
 </p>
 
-### 2. The checker is blind
+### 3. Resources are watched
 
-A reviewer who reads the author's reasoning ends up judging the argument. Loom's
-checker never sees it. It gets the claim and the raw evidence, and one job: try to
-break the claim. A claim passes only if the attempts that failed are written down.
+A full disk stops every agent on the machine, and an idle GPU is money spent on
+nothing. Loom checks both every cycle. It also keeps each thread's memory to one
+short file that is rewritten, not appended to, and sends temporary files to one
+folder that can be emptied at any time.
 
 <p align="center">
-  <img src="assets/fig-blind.png" alt="The author has reasoning, notes, the claim, the evidence, the project and their name. Only the claim and the evidence pass through to the checker." width="100%">
+  <img src="assets/fig-resources.png" alt="Three meters. Disk: 62% full, with marks at 80% (clean up first) and 90% (stop). GPU: one busy, one idle. Memory: STATE.md at 48 of 120 lines." width="100%">
 </p>
 
-### 3. You read only what survived
+### 4. The work never stops
 
-Claims that fail go back to the agent that made them, with the reason. You are not
-interrupted. What you read is the *delta*: one page of what has survived since you
-last looked, each result with its evidence and the attacks it withstood.
+Every cycle ends by writing down the next step, so a fresh agent with no memory can
+carry on. `loom run` starts that fresh agent, again and again. A question for you is
+written down and the agent moves to something it can do without the answer. You look
+in when you like.
 
 <p align="center">
-  <img src="assets/delta-view.png" alt="A Loom delta page: one surviving claim, where it holds, its weakest point, and the four attacks that failed to break it." width="680">
+  <img src="assets/fig-loop.png" alt="The cycle: brief, one step, done. Loom run starts a fresh agent for the next cycle. Every fifth cycle is a step back. The researcher looks in with loom threads." width="100%">
 </p>
 
 ## How to use it
@@ -86,36 +96,50 @@ git clone https://github.com/haoranlustat/loom && cd loom
 | Antigravity | `~/.gemini/config/skills/loom` |
 | Grok Build | `~/.grok/skills/loom` |
 
-To install it for a single project instead, copy [`skills/loom`](skills/loom) to
-`.agents/skills/loom` in that project (read by Codex, Antigravity and Grok Build) or
-to `.claude/skills/loom` (Claude Code). Claude Code users can also install it as a
-plugin: `claude plugin marketplace add haoranlustat/loom`, then
+The installer prints an `alias` line that gives the tool the short name `loom`.
+Claude Code users can also install it as a plugin:
+`claude plugin marketplace add haoranlustat/loom`, then
 `claude plugin install loom@loomlab`.
 
-**2. Create one shared store** in the folder your research lives in. The installer
-prints an `alias` line that gives the tool a short name; with that in place:
+**2. Start a thread** and say what it is for.
 
 ```bash
-loom init
+loom init sparse-attention     # makes CHARTER.md, STATE.md, loom.toml, scratch/
+cd sparse-attention
+# write the goal, the question, "done when" and "not doing" into CHARTER.md
+loom seal
 ```
 
-**3. Tell your agents**, once, in their standing instructions:
-
-> Report every result through Loom. Until a claim has survived a blind check, do not
-> call it a finding.
-
-From here the agents do the work themselves: they write claims, hand them to a fresh
-agent for the blind check, and revise what gets refuted.
-
-**4. Read the delta** whenever you like.
+**3. Let it run.** Give `loom run` the headless command of your agent, with the
+permission flags it needs to work unattended.
 
 ```bash
-loom delta        # what survived since you last looked
-loom ack          # mark it as read
+loom run -- claude -p          # Claude Code
+loom run -- codex exec         # Codex
+loom run -- agy -p             # Antigravity
+loom run -- grok -p            # Grok Build
 ```
 
-To watch one claim go through the whole process, run the
-[worked example](examples/quickstart). The full method, as your agents read it, is
-in [`SKILL.md`](skills/loom/SKILL.md).
+It stops by itself after 20 cycles (`--max-cycles`, `--hours`), when the thread is
+finished or needs you, when the disk is nearly full, or when you create
+`.loom/STOP`. Ten threads are ten folders and ten of these commands.
+
+**4. Look in** whenever you like.
+
+```bash
+loom threads ~/research        # every thread: its goal, last cycle, next step, questions for you
+loom status                    # disk, GPUs, CPU, largest folders
+```
+
+To watch a whole thread run in one second, with a stand-in for the agent, try the
+[walkthrough](examples/thread). The full method, as your agents read it, is in
+[`SKILL.md`](skills/loom/SKILL.md).
+
+## When a result has to be trusted
+
+Optional. For a number you will build on, an agent can file the result as a *claim*
+with its evidence, and a second agent that sees nothing else tries to break it. You
+read only what survived. See the last section of [`SKILL.md`](skills/loom/SKILL.md)
+and the [claims walkthrough](examples/quickstart).
 
 [MIT](LICENSE)

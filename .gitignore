@@ -6,3 +6,8 @@ build/
 dist/
 .venv/
 .DS_Store
+examples/thread/demo/
+examples/quickstart/CHARTER.md
+examples/quickstart/STATE.md
+examples/quickstart/loom.toml
+examples/quickstart/scratch/

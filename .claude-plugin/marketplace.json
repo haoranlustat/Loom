@@ -1,6 +1,6 @@
 {
   "name": "loomlab",
-  "description": "Loom: a method for multi-agent research built on typed claims and blind falsification.",
+  "description": "Loom: keeps research agents on the goal, simple, within resources, and working.",
   "owner": {
     "name": "Haoran Lu"
   },
@@ -8,7 +8,7 @@
     {
       "name": "loom",
       "source": "./",
-      "description": "Report results as claims, have a blind falsifier try to break them, and read one delta of what survived."
+      "description": "A sealed charter, a budget of files, watched disk and GPUs, and a loop that keeps a headless agent working cycle after cycle."
     }
   ]
 }
