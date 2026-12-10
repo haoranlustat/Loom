@@ -11,9 +11,7 @@ weakest_point = "run.log prints four decimals while metrics.json drops trailing 
 
 [[evidence]]
 path = "results/run.log"
-label = "training log"
 
 [[evidence]]
 path = "results/metrics.json"
 lines = "15-41"
-label = "per-seed accuracies"

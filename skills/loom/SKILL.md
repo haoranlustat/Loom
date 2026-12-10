@@ -1,224 +1,119 @@
 ---
 name: loom
-description: Loom is a protocol for multi-agent research in which agents report results as typed, evidence-anchored claims, a blind falsifier tries to break each claim before a human sees it, and the researcher reads one delta view of what survived. Use this skill whenever you are about to report an experimental or analytical result to a researcher or to other agents, are asked to check, verify, review or falsify a result, need to summarise what several agents or research threads have established, or the user mentions Loom, claims, verdicts, a falsifier, blind review of results, a delta view, research threads, or asks "what did my agents find". Use it even if the user only says "report your results" or "double-check that number" in a project that has a .loom folder or a LOOM_HOME variable.
+description: Loom is a method for multi-agent research built on three principles. A result is a claim, not a report; the checker is blind; the researcher reads only the delta. Use this skill whenever you are about to report an experimental or analytical result to a researcher or to other agents, are asked to check, verify, review or falsify a result, need to tell a researcher what several agents or research threads have established, or the user mentions Loom, claims, verdicts, a falsifier, a delta, research threads, or asks "what did my agents find". Use it even if the user only says "report your results" or "double-check that number" in a project that has a .loom folder or a LOOM_HOME variable.
 ---
 
 # Loom
 
-Loom is a small language that research agents speak to each other and to the one
-researcher supervising them. It does not run experiments, schedule jobs, or care how
-any agent does its work. It governs one thing: what a result has to look like before
-it is allowed to reach a human.
+One researcher cannot read ten agents. Every agent ends with a confident paragraph,
+and checking a paragraph costs as much as redoing the work. Loom does not manage how
+agents work. It fixes what a result must look like before a human is asked to
+believe it.
 
-Three operations make up the whole protocol:
+## Three principles
 
-1. **Assert.** A result is written as a *claim*: one falsifiable sentence, the raw
-   evidence it rests on, the conditions it holds under, and the most likely way it is
-   wrong. A tool type-checks the claim and refuses it if a slot is missing, a quote is
-   not in the evidence, or a number does not add up.
-2. **Falsify.** A second agent receives a *blind packet*: the assertion and the frozen
-   evidence, and nothing else. No author, no project, no reasoning. Its only job is to
-   break the claim. The claim becomes `refuted` (with counter-evidence) or `survived`
-   (with a record of the attacks that failed).
-3. **Read the delta.** The researcher sees only what survived since they last looked,
-   plus anything that genuinely needs a decision. Refuted claims go back to their
-   thread, not to the researcher.
+**1. A result is a claim, not a report.**
+A claim is one sentence that could be proven wrong, plus three things that make it
+checkable: the raw *evidence* under it, the *scope* it was observed in, and its
+*weakest point*, the most likely way it is wrong. Leave one out and it is not a weak
+claim; it is not a claim.
 
-Why it is built this way: agents that review each other in conversation tend to agree
-with each other. The author's explanation is persuasive, the reviewer is polite, and
-a wrong number travels upward wrapped in two layers of confident prose. Loom removes
-the conversation. The falsifier cannot be persuaded by reasoning it never sees, and
-it cannot pass a claim without writing down what it tried.
+**2. The checker is blind.**
+Whoever tests a claim sees the claim and its evidence, and nothing else: not the
+author, not the project, not the reasoning. An explanation is persuasive, and a
+checker who has read it is judging an argument instead of the evidence. The checker
+has one job, to break the claim, and a claim survives only when the attempts that
+failed are written down.
 
-## Setup
+**3. The researcher reads only the delta.**
+What reaches the human is what survived since they last looked, each statement tied
+to its evidence. Refuted claims go back to the thread that made them. Nobody
+summarises in between; every paraphrase is a chance to change what was claimed.
 
-The tool is `scripts/loom.py` in this skill's folder (the folder that holds this
-file). It needs Python 3.11 or newer and nothing else. Define a shorthand once per
-shell and use it for every command below:
+When a situation is not covered below, decide from these three.
 
-```bash
-loom() { python3 "/absolute/path/to/this/skill/scripts/loom.py" "$@"; }
+## The loop
+
+`scripts/loom.py` (in this skill's folder; Python 3.11+, no dependencies) holds the
+records and enforces what can be enforced mechanically. All threads share one store:
+run `loom init` once in the research root and set `LOOM_HOME` to that folder.
+
+```
+loom assert claim.toml    →    loom blind C-0001    →    loom verdict verdict.toml    →    loom delta
+     author                    fresh context               the falsifier                the researcher
 ```
 
-All threads share one store, a `.loom/` folder. Look for it before creating one:
-check `$LOOM_HOME`, then the current directory and its parents. If there is none, ask
-the researcher where it should live, then:
+### Assert
 
-```bash
-cd /path/to/shared/research/root && loom init
-export LOOM_HOME=/path/to/shared/research/root   # every thread needs this
+```toml
+thread = "sparse-attn"
+assertion = "The fine-tuned model reaches 84.12% accuracy, 0.30 points above the base model (83.82%)."
+scope = "Dev split, 3 seeds, default learning rate."
+weakest_point = "Three seeds may not separate a 0.30 point gap from seed noise."
+narrative = "Optional. Anything else you want on record. The falsifier never sees it."
+
+[[evidence]]                 # files the experiment wrote, not notes you wrote about them
+path = "runs/eval.json"
+lines = "3-9"                # optional: the part that matters
+quote = '"accuracy": 0.8412' # optional: text that must be there
+
+[[derived]]                  # any number you computed rather than read
+value = "0.30"
+from = "84.12 - 83.82"
 ```
 
-## Which operation are you doing?
+`loom assert` refuses the claim if a slot is missing, a quote is not in the evidence,
+a decimal or percentage in the assertion appears in no evidence, or the arithmetic is
+wrong. When it refuses, fix the claim or the citation; do not reword until it passes.
+On success the evidence is frozen and the claim is *asserted*. Say exactly that. It
+is not a result yet.
 
-| Situation | Do this |
-|---|---|
-| You have a result to report | [Assert a claim](#assert-a-claim) |
-| You were asked to check, verify, or falsify; or `loom pending` lists claims | [Falsify](#falsify-a-claim) |
-| You were handed a "Blind falsification packet" | You are the falsifier. Go to [Inside the packet](#inside-the-packet) |
-| One of your claims was refuted | [Revise](#revise-after-a-refutation) |
-| The researcher asks what is new, or what their agents found | [Show the delta](#show-the-delta) |
-| You need a decision only the researcher can make | `loom flag <thread> "the decision, in one sentence"` |
+Keep the assertion inside the scope. "Robust", "general" and "across tasks" are
+claims too, and need runs behind them.
 
-## Assert a claim
+### Falsify
 
-A claim is the report. Do not also summarise the result in chat as if it were
-established; until it survives, it is only asserted.
+`loom blind C-0001` prints the packet: assertion, scope, weakest point, frozen
+evidence. Give it to a context that has seen nothing else about the work, such as a
+new subagent or session whose entire prompt is the packet. Add no background. If you
+wrote the claim or have read its thread, you are not blind: do not judge it, and say
+that it still needs a falsifier.
 
-1. Copy `assets/claim.toml` next to your results and fill it in. Evidence paths are
-   relative to the directory you run `loom` from. Keep the `[[evidence]]` and
-   `[[derived]]` tables at the end of the file; in TOML, a plain key written below a
-   table belongs to that table.
-2. Run `loom check draft.toml`. Fix what it rejects. The codes are listed in
-   `references/protocol.md`.
-3. Run `loom assert draft.toml --by <your-name>`. The tool freezes a copy of every
-   evidence slice, so later edits to your files cannot change what was claimed.
-4. Tell the researcher the claim id and that it is awaiting falsification. Do not
-   call it a finding yet.
+If you are the one holding a packet: recompute every number, attack the declared
+weakest point first, then compare the assertion with what the evidence shows was
+actually run. Return one of two verdicts.
 
-What each slot is for:
+```toml
+claim = "C-0001"
+outcome = "refuted"
 
-- **`assertion`**: one sentence a stranger could prove wrong. Put the numbers in it.
-  One claim per file; if you wrote "and", consider whether it is two claims.
-- **`[[evidence]]`**: files the experiment actually produced: logs, metric dumps,
-  tables. Point at the lines that matter with `lines = "a-b"` and pin the key value
-  with `quote`. Never paste numbers into a new file just to cite it; that is
-  transcription, and transcription is where errors enter.
-- **`[[derived]]`**: any number in the assertion that you computed (a difference, a
-  ratio, a mean) goes here with its arithmetic, for example `value = "0.30"`,
-  `from = "84.12 - 83.82"`. The tool recomputes it. Every decimal or percentage in the
-  assertion must appear in the evidence or be derived this way.
-- **`scope`**: the conditions under which you saw this: data, seeds, settings. A claim
-  is refuted as overreach when its assertion is wider than its scope, so write the
-  scope honestly and keep the assertion inside it.
-- **`weakest_point`**: the most likely way you are wrong. This is not a confession; it
-  is the first thing the falsifier will test, and a claim that survives an attack on
-  its declared weak point is worth more than one that was never pressed there.
-  "None" is rejected.
-- **`narrative`** (optional): anything else you want on record. The researcher can
-  read it. The falsifier never does.
-
-When a rejection feels unfair, resist the urge to reword the claim until it passes.
-A rejected figure usually means the figure is not in the evidence you cited: cite the
-file that has it, or drop the figure. `references/writing-claims.md` has worked
-examples, including null results and qualitative claims.
-
-## Falsify a claim
-
-Falsification only means something if the falsifier is blind. That is a property of
-the context, not of your intentions: if you have seen the author's reasoning, you
-cannot unsee it.
-
-```bash
-loom pending                 # claims waiting for a falsifier
-loom blind C-0007 -o packet.md
+[[counter]]
+cites = "E1"
+quote = '"seeds": [0]'
+argument = "The assertion says three seeds. The configuration in E1 lists one."
 ```
 
-Then hand `packet.md` to a context that has seen nothing else about this work:
+```toml
+claim = "C-0001"
+outcome = "survived"
 
-- **With subagents:** start a fresh subagent whose entire prompt is the packet text.
-  Add nothing: no project background, no "the author thinks", no hint about the
-  expected outcome.
-- **Without subagents:** start a separate session, for example
-  `claude -p "$(cat packet.md)"`, or ask the researcher to open one.
-- **If you wrote the claim, or have read its thread's notes,** you are not eligible.
-  Do not self-certify. Leave the claim `asserted` and say that it needs a falsifier.
-
-The falsifier returns a verdict as TOML. File it with
-`loom verdict verdict.toml --by <falsifier-name>`. If the tool rejects the verdict,
-give the rejection text back to the same falsifier and let it fix its own verdict;
-do not edit a verdict on its behalf.
-
-### Inside the packet
-
-If you are the one holding a packet, your objective is narrow: find a concrete reason
-the claim is false, unsupported by this evidence, or broader than this evidence
-allows. Work from the evidence outward.
-
-1. Recompute every number in the assertion from the evidence slices.
-2. Go after the declared weakest point first. At least one of your attacks must set
-   `target = "weakest_point"`.
-3. Compare the assertion with the scope and with any configuration in the evidence.
-   Anything the assertion says that the runs did not cover is `overreach`.
-4. Look for what is missing: a baseline run under different settings, one seed
-   reported as if it were many, a metric that changed name between files.
-
-Then write the verdict (`assets/verdict.toml` is the template):
-
-- **Refuted:** one or more `[[counter]]` entries. Each names a `kind`, quotes the
-  evidence it rests on (`cites = "E2"`, `quote = "..."`), and states the
-  contradiction plainly. You may bring new evidence with `path`.
-- **Survived:** at least three `[[attack]]` entries with distinct angles, each saying
-  what you tried and what you found, with numbers. Surviving is not a compliment; it
-  is a record that specific attacks failed.
-
-Do not repair the claim, suggest follow-ups, or soften a contradiction. If you found
-one, the outcome is `refuted`, even if the fix looks trivial. The author will fix it.
-`references/falsifying.md` is a catalogue of attack angles with examples.
-
-## Revise after a refutation
-
-```bash
-loom inbox <thread>          # refutations of this thread's claims, plus directives
+[[attack]]                   # at least three; the first aimed at the weakest point
+tried = "Compared the gap with the per-seed spread in E2."
+found = "Per-seed gaps are 0.28, 0.31 and 0.31 points; all have the same sign."
 ```
 
-A refutation is information, not an argument to win. Either fix the work or narrow
-the claim until it says only what the evidence shows, then assert a new claim with
-`supersedes = "C-0007"`. The next falsifier is shown the earlier refutation and will
-check that you answered it. Do not reply to the falsifier in `narrative`; it will
-never be read by one.
+One quoted contradiction refutes. Do not repair the claim, and do not soften what you
+found; a trivial error is still an error. Surviving takes three attacks on record,
+each with what you saw. "Looks consistent" is not a finding.
 
-After three refutations in one line of work, Loom reports the thread as *stuck* and
-the researcher decides whether to continue. That is the system working: three failed
-revisions usually mean the question is wrong, not the wording.
+A refuted claim returns to its author (`loom delta --thread NAME` shows why). The
+honest responses are to fix the work or to narrow the claim, then assert again. Three
+refutations in a row and the thread is shown to the researcher as stuck, which
+usually means the question is wrong, not the wording.
 
-## Show the delta
+### Delta
 
-```bash
-loom delta                   # Markdown, for the terminal or a chat reply
-loom delta --html delta.html # a self-contained page with evidence drill-down
-```
-
-Give the researcher the delta as it is. Do not rewrite it into your own summary:
-every layer of paraphrase between the evidence and the reader is a chance to change
-what was claimed, and the delta already links each statement to its frozen evidence.
-You may add one or two sentences pointing at what needs their attention first.
-
-The delta has three parts: **Survived** (new since the last ack), **Needs you**
-(conflicts between surviving claims, stuck threads, flags), and **In flight** (counts
-only). Run `loom ack` only after the researcher says they have read it; acking moves
-the cursor, and the next delta starts from there.
-
-When the researcher responds, record it rather than relaying it by hand:
-
-```bash
-loom direct <thread> "Drop the imbalance question; sweep separation instead."
-loom direct <thread> "Stop at 1.5." --closes F-0003     # answers a flag
-loom resolve C-0012 --uphold        # or --retract, to settle a conflict
-loom resolve C-0009 --continue      # or --retract, to settle a stuck thread
-```
-
-`loom show <id>` prints one claim's full record, including the narrative and the
-verdict, for when the researcher wants to see exactly what happened.
-
-## Things that defeat the protocol
-
-- **Adding context to a blind packet.** Even a friendly "this is from the attention
-  project" gives the falsifier a story to agree with.
-- **Reporting an asserted claim as a result.** Say "asserted, awaiting falsification".
-- **Editing evidence files after asserting.** The frozen copy is what counts; changing
-  the source only makes your own files disagree with the record.
-- **Falsifying your own claim,** or a claim whose thread you have been reading.
-- **Rubber-stamp survival.** Three attacks that each say "looks right" will pass the
-  type-check and fail the researcher. Attacks need numbers.
-
-## Reference files
-
-- `references/protocol.md`: the full grammar of claims and verdicts, every state and
-  transition, every rejection code, the store layout, and configuration. Read it when
-  a rejection is unclear or you need a field not covered above.
-- `references/writing-claims.md`: how to write claims that are worth falsifying, with
-  good and bad examples. Read it before your first claim in a project.
-- `references/falsifying.md`: the falsifier's catalogue of attack angles. Read it
-  whenever you hold a packet.
-- `assets/claim.toml`, `assets/verdict.toml`: templates to copy.
+`loom delta` (or `loom delta --html delta.html`) shows what survived since the last
+`loom ack`, and any stuck thread. Hand it to the researcher as it is. You may point
+at what matters first; do not retell it. Run `loom ack` only when they say they have
+read it.

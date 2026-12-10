@@ -19,13 +19,11 @@ this paragraph. It only sees the assertion and the evidence.)
 [[evidence]]
 path = "results/metrics.json"
 lines = "42-46"
-label = "summary block"
 quote = '"centroid_mean": 0.8425'
 
 [[evidence]]
 path = "results/metrics.json"
 lines = "2-14"
-label = "run configuration"
 
 [[derived]]
 value = "33.80"

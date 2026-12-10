@@ -2,7 +2,6 @@ claim = "C-0001"
 outcome = "refuted"
 
 [[counter]]
-kind = "overreach"
 cites = "E2"
 quote = '"class_balance": 0.5'
 argument = """

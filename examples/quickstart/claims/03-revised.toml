@@ -1,6 +1,5 @@
 # The revision: same numbers, a claim no wider than its evidence.
 thread = "centroid-baseline"
-supersedes = "C-0001"
 
 assertion = """
 On class-balanced data, nearest-centroid reaches 84.25% mean test accuracy over 5 seeds,
@@ -21,18 +20,15 @@ margin misleading.
 [[evidence]]
 path = "results/metrics.json"
 lines = "42-46"
-label = "summary block"
 quote = '"centroid_mean": 0.8425'
 
 [[evidence]]
 path = "results/metrics.json"
 lines = "2-14"
-label = "run configuration"
 
 [[evidence]]
 path = "results/metrics.json"
 lines = "15-41"
-label = "per-seed accuracies"
 
 [[derived]]
 value = "33.80"

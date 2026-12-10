@@ -13,7 +13,6 @@ weakest_point = "Only one separation was tried; the margin could shrink when the
 [[evidence]]
 path = "results/metrics.json"
 lines = "42-46"
-label = "summary block"
 quote = '"centroid_mean": 0.8425'
 
 [[derived]]
