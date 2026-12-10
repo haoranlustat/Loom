@@ -1,19 +1,18 @@
 <!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Loom delta</title><style>
-:root{--paper:#fff;--ink:#1b2444;--mid:#4d5b96;--soft:#69728f;--rule:#dfe3f0;--wash:#f1f3fa;
---madder:#c2412d}
-@media (prefers-color-scheme:dark){:root{--paper:#151c38;--ink:#e8ebf7;--mid:#a8b4ea;
---soft:#9aa3c4;--rule:#2c365f;--wash:#1d2647;--madder:#f0866f}}
+:root{--paper:#fff;--ink:#14193a;--rule:#c9cfe4;--wash:#eef1fa;--madder:#c2412d}
+@media (prefers-color-scheme:dark){:root{--paper:#151c38;--ink:#f2f4fc;--rule:#3a4577;
+--wash:#1d2647;--madder:#f0866f}}
 *{box-sizing:border-box}
 body{margin:0;background:var(--paper);color:var(--ink);
-font:16px/1.65 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+font:17px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
 main{max-width:740px;margin:0 auto;padding:56px 24px 80px}
 h1,.claim{font-family:Charter,"Bitstream Charter","Iowan Old Style","Palatino Linotype",Georgia,serif}
 header{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;
 gap:4px 24px;padding-bottom:22px;border-bottom:2px solid var(--ink)}
 h1{font-size:36px;line-height:1.1;font-weight:700;margin:0;letter-spacing:-.01em}
-.when{margin:0;color:var(--soft);font-size:15px}
+.when{margin:0;font-weight:500}
 .lede{flex-basis:100%;margin:14px 0 0;font-size:18px;line-height:1.55}
 .entry{display:grid;grid-template-columns:28px 1fr;column-gap:22px;padding:34px 0 30px;
 border-bottom:1px solid var(--rule)}
@@ -23,20 +22,20 @@ background:var(--thread);z-index:1}
 .warp i{display:block;position:relative;height:4px;border-radius:2px;background:var(--ink);
 margin-bottom:8px;z-index:0}
 .warp i:nth-child(odd){z-index:2}
-.origin{margin:0 0 8px;color:var(--mid);font-size:15px}
+.origin{margin:0 0 8px;font-weight:600}
 .claim{margin:0 0 20px;font-size:23px;line-height:1.42;font-variant-numeric:lining-nums}
-dl{display:grid;grid-template-columns:118px 1fr;gap:8px 18px;margin:0}
-dt{color:var(--soft)}dd{margin:0}
+dl{display:grid;grid-template-columns:132px 1fr;gap:8px 18px;margin:0}
+dt{font-weight:600}dd{margin:0}
 details{margin-top:16px}
-summary{cursor:pointer;color:var(--mid);font-weight:600}
-summary:focus-visible{outline:2px solid var(--mid);outline-offset:3px}
+summary{cursor:pointer;font-weight:600}
+summary:focus-visible{outline:2px solid var(--ink);outline-offset:3px}
 ol{margin:12px 0 0;padding-left:22px}li{margin:0 0 14px;padding-left:4px}
-li em{font-style:normal;color:var(--soft)}
-.source{margin:14px 0 6px;color:var(--soft);font-size:14.5px}
+li em{font-style:normal;font-weight:600}
+.source{margin:14px 0 6px;font-weight:600}
 pre{margin:0;background:var(--wash);border-radius:6px;padding:12px 14px;overflow:auto;
-font:13px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
-code{font:14px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
-.foot{margin:28px 0 0;color:var(--soft);font-size:15px}
+font:14.5px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+code{font:15px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.foot{margin:28px 0 0;font-weight:500}
 @media (max-width:560px){dl{grid-template-columns:1fr;gap:2px 0}dd{margin-bottom:8px}
 .claim{font-size:20px}h1{font-size:30px}}
 </style></head><body><main>
