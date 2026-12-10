@@ -53,10 +53,9 @@ them.
    `codex exec`, `agy -p` and `grok -p`, find the permission flags each needs to work
    unattended, and put the exact commands in the README. This is the most important
    open item: the brief's wording has never been read by a model in a loop.
-2. **GitHub "About" and topics are stale.** They still describe the blind-check
-   method. Changing them is the owner's call and needs his approval first. Suggested
-   description: "Loom keeps AI research agents on the goal, simple, within your
-   resources, and working, so one researcher can run ten of them."
+2. **The GitHub topics are stale.** The "About" description was updated for 0.2.0,
+   but the topics still include `verification`. Changing repository settings is the
+   owner's call and needs his approval first.
 3. **`examples/quickstart` should be renamed `examples/claims`** (and CI and the two
    README links updated). The rename was blocked in the previous session's sandbox.
 4. **The tests were not mutation-checked.** They pass, but nobody has yet broken a
