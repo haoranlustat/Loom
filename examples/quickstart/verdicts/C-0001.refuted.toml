@@ -1,0 +1,12 @@
+claim = "C-0001"
+outcome = "refuted"
+
+[[counter]]
+kind = "overreach"
+cites = "E2"
+quote = '"class_balance": 0.5'
+argument = """
+The assertion says the margin is robust to class imbalance, but the run configuration
+shows a single class balance of 0.5. No imbalanced condition was run, so the evidence
+cannot support that clause either way.
+"""

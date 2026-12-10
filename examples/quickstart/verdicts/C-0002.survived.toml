@@ -1,0 +1,47 @@
+claim = "C-0002"
+outcome = "survived"
+
+[[attack]]
+angle = "recompute the means"
+tried = """
+Averaged the five per-seed values in E3 for each classifier and compared them with
+the summary block in E1 and the figures in the assertion.
+"""
+found = """
+Centroid: (0.8475 + 0.8475 + 0.83 + 0.84 + 0.8475) / 5 = 0.8425. Majority:
+(0.465 + 0.505 + 0.5125 + 0.505 + 0.535) / 5 = 0.5045. Difference 0.3380. All three
+match the assertion.
+"""
+
+[[attack]]
+angle = "one unlucky seed"
+target = "weakest_point"
+tried = """
+Looked for any single seed where the centroid classifier comes close to the baseline,
+which would make the mean margin misleading.
+"""
+found = """
+The smallest per-seed margin is 0.3125 (seed 4: 0.8475 against 0.535). No seed is
+near the baseline, so the mean is not hiding a failure.
+"""
+
+[[attack]]
+angle = "recompute the spread"
+tried = """
+Recomputed the sample standard deviation of the five centroid accuracies in E3.
+"""
+found = """
+Squared deviations from 0.8425 sum to 0.0002375; dividing by 4 and taking the root
+gives 0.0077, which is the 0.77 points stated.
+"""
+
+[[attack]]
+angle = "scope against configuration"
+tried = """
+Compared every condition named in the assertion with the configuration in E2, looking
+for a clause the runs do not cover.
+"""
+found = """
+Balanced classes, five seeds, 400 test points: each is in E2 (class_balance 0.5,
+seeds 0 to 4, n_test 400). The assertion claims nothing beyond them.
+"""

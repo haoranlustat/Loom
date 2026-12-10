@@ -1,0 +1,14 @@
+{
+  "name": "loomlab",
+  "description": "Loom: a typed-claim, blind-falsification protocol for multi-agent research.",
+  "owner": {
+    "name": "Haoran Lu"
+  },
+  "plugins": [
+    {
+      "name": "loom",
+      "source": "./",
+      "description": "Report research results as typed claims, have a blind falsifier try to break them, and read one delta view of what survived."
+    }
+  ]
+}

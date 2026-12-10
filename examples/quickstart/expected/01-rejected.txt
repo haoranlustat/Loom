@@ -1,0 +1,4 @@
+claims/01-wrong-arithmetic.toml: REJECTED as a claim (2 problems)
+  L008  derived #1: 35.8 = 84.25 - 50.45 is wrong; it evaluates to 33.80
+  L007  ungrounded figure: 35.8 is in the assertion but in no evidence slice and no [[derived]] entry
+Nothing was filed. Fix the draft and try again.

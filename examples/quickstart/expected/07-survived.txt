@@ -1,0 +1,1 @@
+C-0002 survived 4 attacks. It will appear in the next delta.

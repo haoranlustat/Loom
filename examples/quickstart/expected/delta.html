@@ -1,0 +1,123 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Loom delta · 2026-12-10T10:30:00Z</title><style>
+:root{--bg:#f7f5f0;--card:#fffdf8;--ink:#1c1a17;--soft:#6b655c;--line:#e4ddd0;--ok:#1f7a5a;
+--okbg:#e4f3ec;--warn:#a2590a;--warnbg:#fbeedb;--bad:#a3322c;--badbg:#fae6e4;--accent:#3d5a80}
+@media (prefers-color-scheme:dark){:root{--bg:#14130f;--card:#1c1a16;--ink:#ece7dc;
+--soft:#a39b8d;--line:#322e27;--ok:#6fd3a8;--okbg:#17332a;--warn:#f0b35e;--warnbg:#3a2a12;
+--bad:#f08f88;--badbg:#3d1c1a;--accent:#9fbfe6}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);
+font:16px/1.6 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+main{max-width:920px;margin:0 auto;padding:40px 20px 80px}
+h1{font-size:28px;margin:0 0 4px;letter-spacing:-.01em}h2{font-size:15px;text-transform:uppercase;
+letter-spacing:.08em;color:var(--soft);margin:40px 0 12px;font-weight:600}
+.sub{color:var(--soft);margin:0 0 24px}.tiles{display:grid;grid-template-columns:repeat(4,1fr);
+gap:12px}.tile{background:var(--card);border:1px solid var(--line);border-radius:10px;
+padding:14px 16px}.tile b{display:block;font-size:26px;line-height:1.2}
+.tile span{color:var(--soft);font-size:13px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:18px 20px;
+margin:0 0 14px}.card.ok{border-left:4px solid var(--ok)}.card.warn{border-left:4px solid var(--warn)}
+.card.bad{border-left:4px solid var(--bad)}
+.tag{display:inline-block;font-size:12px;font-weight:600;padding:2px 9px;border-radius:999px;
+margin-right:6px}.tag.ok{background:var(--okbg);color:var(--ok)}
+.tag.warn{background:var(--warnbg);color:var(--warn)}.tag.bad{background:var(--badbg);color:var(--bad)}
+.tag.plain{background:transparent;border:1px solid var(--line);color:var(--soft)}
+.claim{font-size:18px;line-height:1.5;margin:10px 0 12px}
+dl{display:grid;grid-template-columns:150px 1fr;gap:6px 14px;margin:0;font-size:14.5px}
+dt{color:var(--soft)}dd{margin:0}
+details{margin-top:12px;border-top:1px solid var(--line);padding-top:10px}
+summary{cursor:pointer;color:var(--accent);font-size:14px;font-weight:600}
+pre{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px 12px;
+overflow:auto;font:12.5px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;margin:8px 0}
+code{font:13px ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--bg);
+border:1px solid var(--line);border-radius:5px;padding:1px 5px}
+ul{margin:6px 0;padding-left:20px}li{margin:3px 0}.muted{color:var(--soft)}
+table{border-collapse:collapse;width:100%;font-size:14.5px}th,td{text-align:left;padding:7px 10px;
+border-bottom:1px solid var(--line)}th{color:var(--soft);font-weight:600}
+td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}
+@media (max-width:640px){.tiles{grid-template-columns:repeat(2,1fr)}dl{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<h1>Loom delta</h1>
+<p class="sub">2026-12-10T10:30:00Z · showing everything so far</p>
+<div class="tiles">
+<div class="tile"><b>2</b><span>threads</span></div>
+<div class="tile"><b>1</b><span>newly survived</span></div>
+<div class="tile"><b>1</b><span>waiting on you</span></div>
+<div class="tile"><b>1</b><span>in flight</span></div>
+</div>
+<h2>Survived (1)</h2>
+<div class="card ok">
+<span class="tag ok">survived</span><span class="tag plain">C-0002</span><span class="tag plain">centroid-baseline</span>
+<p class="claim">On class-balanced data, nearest-centroid reaches 84.25% mean test accuracy over 5 seeds, 33.80 points above the majority-class baseline (50.45%), with a between-seed standard deviation of 0.77 points.</p><dl>
+<dt>Holds for</dt><dd>Two Gaussian blobs in 2D, separation 1.5, class balance 0.5, 400 train and 400 test points, seeds 0-4. Nothing is claimed about imbalanced data or other separations.</dd>
+<dt>Declared weak point</dt><dd>Five seeds is a small sample: one unlucky seed near the baseline would make the mean margin misleading.</dd>
+<dt>Attacks that failed</dt><dd>4</dd></dl>
+<details><summary>How the falsifier tried to break it</summary><ul>
+<li><b>recompute the means</b><br><span class="muted">Tried:</span> Averaged the five per-seed values in E3 for each classifier and compared them with the summary block in E1 and the figures in the assertion.<br><span class="muted">Found:</span> Centroid: (0.8475 + 0.8475 + 0.83 + 0.84 + 0.8475) / 5 = 0.8425. Majority: (0.465 + 0.505 + 0.5125 + 0.505 + 0.535) / 5 = 0.5045. Difference 0.3380. All three match the assertion.</li>
+<li><b>one unlucky seed</b> <span class="tag warn">weakest point</span><br><span class="muted">Tried:</span> Looked for any single seed where the centroid classifier comes close to the baseline, which would make the mean margin misleading.<br><span class="muted">Found:</span> The smallest per-seed margin is 0.3125 (seed 4: 0.8475 against 0.535). No seed is near the baseline, so the mean is not hiding a failure.</li>
+<li><b>recompute the spread</b><br><span class="muted">Tried:</span> Recomputed the sample standard deviation of the five centroid accuracies in E3.<br><span class="muted">Found:</span> Squared deviations from 0.8425 sum to 0.0002375; dividing by 4 and taking the root gives 0.0077, which is the 0.77 points stated.</li>
+<li><b>scope against configuration</b><br><span class="muted">Tried:</span> Compared every condition named in the assertion with the configuration in E2, looking for a clause the runs do not cover.<br><span class="muted">Found:</span> Balanced classes, five seeds, 400 test points: each is in E2 (class_balance 0.5, seeds 0 to 4, n_test 400). The assertion claims nothing beyond them.</li>
+</ul></details>
+<details><summary>Raw evidence, as frozen</summary>
+<p><b>E1</b> <code>results/metrics.json lines 42-46</code> <span class="muted">sha256 4485316f8891</span></p>
+<pre>  &quot;summary&quot;: {
+    &quot;centroid_mean&quot;: 0.8425,
+    &quot;centroid_stdev&quot;: 0.0077,
+    &quot;majority_mean&quot;: 0.5045
+  }</pre>
+<p><b>E2</b> <code>results/metrics.json lines 2-14</code> <span class="muted">sha256 4485316f8891</span></p>
+<pre>  &quot;config&quot;: {
+    &quot;n_train&quot;: 400,
+    &quot;n_test&quot;: 400,
+    &quot;class_balance&quot;: 0.5,
+    &quot;separation&quot;: 1.5,
+    &quot;seeds&quot;: [
+      0,
+      1,
+      2,
+      3,
+      4
+    ]
+  },</pre>
+<p><b>E3</b> <code>results/metrics.json lines 15-41</code> <span class="muted">sha256 4485316f8891</span></p>
+<pre>  &quot;per_seed&quot;: [
+    {
+      &quot;seed&quot;: 0,
+      &quot;centroid_acc&quot;: 0.8475,
+      &quot;majority_acc&quot;: 0.465
+    },
+    {
+      &quot;seed&quot;: 1,
+      &quot;centroid_acc&quot;: 0.8475,
+      &quot;majority_acc&quot;: 0.505
+    },
+    {
+      &quot;seed&quot;: 2,
+      &quot;centroid_acc&quot;: 0.83,
+      &quot;majority_acc&quot;: 0.5125
+    },
+    {
+      &quot;seed&quot;: 3,
+      &quot;centroid_acc&quot;: 0.84,
+      &quot;majority_acc&quot;: 0.505
+    },
+    {
+      &quot;seed&quot;: 4,
+      &quot;centroid_acc&quot;: 0.8475,
+      &quot;majority_acc&quot;: 0.535
+    }
+  ],</pre>
+<p class="muted">derived: 33.80 = 84.25 - 50.45</p>
+<p class="muted">derived: 0.77 = 0.0077 * 100</p>
+</details></div>
+<h2>Needs you (1)</h2>
+<div class="card warn"><span class="tag warn">flag</span><span class="tag plain">separation-sweep</span><p class="claim">Sweep separation over 0.5, 1.0 and 2.0 (15 more runs), or stop at 1.5?</p><p class="muted">Answer with <code>loom direct separation-sweep "..." --closes F-0001</code>.</p></div>
+<h2>In flight</h2><div class="card"><dl>
+<dt>Awaiting falsification</dt><dd>C-0003</dd>
+<dt>Refuted, awaiting revision</dt><dd>none</dd></dl></div>
+<h2>Threads</h2><div class="card"><table><tr><th>thread</th><th class="n">survived</th><th class="n">refuted</th><th class="n">asserted</th><th class="n">conflict</th></tr>
+<tr><td>centroid-baseline</td><td class="n">1</td><td class="n">1</td><td class="n">0</td><td class="n">0</td></tr>
+<tr><td>log-audit</td><td class="n">0</td><td class="n">0</td><td class="n">1</td><td class="n">0</td></tr>
+</table></div>
+<p class="muted">Run <code>loom ack</code> once you have read this; the next delta starts from here.</p></main></body></html>

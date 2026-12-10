@@ -1,0 +1,47 @@
+{
+  "config": {
+    "n_train": 400,
+    "n_test": 400,
+    "class_balance": 0.5,
+    "separation": 1.5,
+    "seeds": [
+      0,
+      1,
+      2,
+      3,
+      4
+    ]
+  },
+  "per_seed": [
+    {
+      "seed": 0,
+      "centroid_acc": 0.8475,
+      "majority_acc": 0.465
+    },
+    {
+      "seed": 1,
+      "centroid_acc": 0.8475,
+      "majority_acc": 0.505
+    },
+    {
+      "seed": 2,
+      "centroid_acc": 0.83,
+      "majority_acc": 0.5125
+    },
+    {
+      "seed": 3,
+      "centroid_acc": 0.84,
+      "majority_acc": 0.505
+    },
+    {
+      "seed": 4,
+      "centroid_acc": 0.8475,
+      "majority_acc": 0.535
+    }
+  ],
+  "summary": {
+    "centroid_mean": 0.8425,
+    "centroid_stdev": 0.0077,
+    "majority_mean": 0.5045
+  }
+}

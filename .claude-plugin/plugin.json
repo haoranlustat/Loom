@@ -1,0 +1,13 @@
+{
+  "name": "loom",
+  "description": "Typed claims, blind falsification and delta views for multi-agent research. One researcher, ten agent research threads.",
+  "version": "0.1.0",
+  "author": {
+    "name": "Haoran Lu",
+    "url": "https://github.com/haoranlustat"
+  },
+  "homepage": "https://github.com/haoranlustat/loom",
+  "repository": "https://github.com/haoranlustat/loom",
+  "license": "MIT",
+  "keywords": ["research", "multi-agent", "verification", "falsification", "skill"]
+}

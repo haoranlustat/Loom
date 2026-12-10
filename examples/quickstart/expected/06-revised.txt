@@ -1,0 +1,2 @@
+C-0002 asserted on thread centroid-baseline (3 evidence slices frozen).
+It now waits for a blind falsifier:  loom blind C-0002

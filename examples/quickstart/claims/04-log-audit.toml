@@ -1,0 +1,19 @@
+# A second thread. This one is still waiting for a falsifier when the walkthrough ends.
+thread = "log-audit"
+
+assertion = """
+The per-seed centroid accuracies in run.log match metrics.json for all five seeds.
+"""
+
+scope = "The single run recorded in results/run.log and results/metrics.json."
+
+weakest_point = "run.log prints four decimals while metrics.json drops trailing zeros, so 0.83 and 0.8300 must be compared as numbers."
+
+[[evidence]]
+path = "results/run.log"
+label = "training log"
+
+[[evidence]]
+path = "results/metrics.json"
+lines = "15-41"
+label = "per-seed accuracies"
