@@ -804,6 +804,63 @@ class LongHorizonGuardrails(ThreadCase):
         self.assertIn('"Done when" is met', output)
         self.assertIn("Within budget.", self.ok("check"))
 
+    def test_finished_thread_reopen_stepback_check_and_idempotent_run(self):
+        # 4 principle cycles make a step back due; finishing on cycle 5 must not leave a stale
+        # step-back notice in `loom check`.
+        for _ in range(4):
+            self.cycle("principle")
+        (self.root / "STATE.md").write_text(STATE.format(next="None.", asks="Nothing."))
+        self.ok("done", "finished", "All Done when criteria met on cycle 5.")
+        post_check = self.ok("check")
+        self.assertIn("Within budget.", post_check)
+        self.assertNotIn("step back", post_check)
+
+        # Re-running `loom run` on an already-finished thread stops cleanly without launching the agent.
+        marker = self.root / "scratch" / "should_not_run.txt"
+        cmd = (sys.executable, "-c", f"import pathlib; pathlib.Path({str(marker)!r}).write_text('ran')")
+        code, out = self.run_loom("run", "--pause", "0", "--max-cycles", "2", "--", *cmd)
+        self.assertEqual(code, 0, out)
+        self.assertIn("already finished", out)
+        self.assertFalse(marker.exists())
+
+        # Changing blank "## Next" from "None." to "Nothing." still counts as finished for `loom run`.
+        (self.root / "STATE.md").write_text(STATE.format(next="Nothing.", asks="Nothing."))
+        code2, out2 = self.run_loom("run", "--pause", "0", "--max-cycles", "1", "--", *cmd)
+        self.assertEqual(code2, 0, out2)
+        self.assertIn("already finished", out2)
+        self.assertFalse(marker.exists())
+
+        # Editing loom.toml alone and re-sealing preserves finished status.
+        (self.root / "loom.toml").write_text(self.limits + "thread_gb = 10\n")
+        self.ok("seal")
+        self.assertIn("Within budget.", self.ok("check"))
+
+        # Editing CHARTER.md and re-sealing reopens the thread, requiring a real "## Next".
+        orig_charter = (self.root / "CHARTER.md").read_text()
+        (self.root / "CHARTER.md").write_text(orig_charter + "\nAlso verify criterion B.\n")
+        self.ok("seal")
+        self.no("check", says='has nothing under "## Next"')
+        self.assertIn("This cycle: clean up", self.ok("brief"))
+        self.assertIn('!     STATE.md has nothing under "## Next"', self.ok("threads", str(self.root)))
+
+        # Restoring charter & finishing with omitted Next, then deleting STATE.md must not emit
+        # a spurious "same as before" refusal alongside "STATE.md is missing".
+        (self.root / "CHARTER.md").write_text(orig_charter)
+        self.ok("seal")
+        (self.root / "STATE.md").write_text("# State\n\n## Big picture\nDone.\n")
+        self.ok("done", "finished", "Confirmed finished without Next section.")
+        # Setting a new concrete "## Next" reopens `loom run` even without editing CHARTER.md.
+        (self.root / "STATE.md").write_text(STATE.format(next="Run extra verification.", asks="Nothing."))
+        self.run_loom("run", "--pause", "0", "--max-cycles", "1", "--", *cmd)
+        self.assertTrue(marker.exists())
+
+        # Re-finish with omitted Next, then delete STATE.md.
+        (self.root / "STATE.md").write_text("# State\n\n## Big picture\nDone again.\n")
+        self.ok("done", "finished", "Finished cleanly again without Next section.")
+        (self.root / "STATE.md").unlink()
+        refusal = self.no("done", "principle", "Tried without state file.", says="STATE.md is missing")
+        self.assertNotIn("same as before", refusal)
+
 
 class MultiThreadIsolation(ThreadCase):
     limits = "[resources]\ndisk_clean_at = 101\ndisk_stop_at = 101\n"
@@ -1028,7 +1085,7 @@ class MultiThreadIsolation(ThreadCase):
         self.assertIn("# thread_gb =", loom.CONFIG_TEMPLATE)
         self.assertEqual(loom.Thread(str(self.root)).config()["resources"]["thread_gb"], 0)
 
-        for bad in ("-1", "-0.5", "true", "false", '"10"', "nan", "inf", "-inf"):
+        for bad in ("-1", "-0.5", "true", "false", '"10"', "nan", "inf", "-inf", "1" + "0" * 400):
             (self.root / "loom.toml").write_text(f"[resources]\nthread_gb = {bad}\n")
             code, output = self.run_loom("seal")
             self.assertEqual(code, 2, f"expected rejection for thread_gb={bad}, got {code}: {output}")
@@ -1168,6 +1225,46 @@ class MultiThreadIsolation(ThreadCase):
         self.assertFalse(junk.exists())
         self.assertTrue(keep.exists())
         self.assertEqual(loom.Thread(str(self.root)).cycles()[-1]["kind"], "principle")
+
+    def test_thread_gb_skips_nested_child_threads_hardlinks_and_external_symlinks(self):
+        # Parent thread with ~15 KB quota; nested child thread holds 30 KB and must not bill parent.
+        limit_15kb = 15360 / (2 ** 30)
+        (self.root / "loom.toml").write_text(
+            f"[resources]\ndisk_clean_at = 101\ndisk_stop_at = 101\nthread_gb = {limit_15kb:.12f}\n"
+        )
+        self.ok("seal")
+        child = self.make_sibling("nested_child")
+        (child / "scratch" / "big.bin").write_bytes(b"C" * 30000)
+
+        # Hardlinked 10 KB file must be counted once (~10 KB), not twice (~20 KB > 15 KB).
+        (self.root / "data").mkdir(exist_ok=True)
+        a = self.root / "data" / "a.bin"
+        b = self.root / "data" / "b.bin"
+        a.write_bytes(b"H" * 10000)
+        os.link(a, b)
+
+        # Symlinks to large external dirs/files and dangling links must not inflate thread size.
+        ext_dir = self.root.parent / f"ext_{self.root.name}"
+        ext_dir.mkdir(exist_ok=True)
+        self.addCleanup(loom.shutil.rmtree, ext_dir, True)
+        (ext_dir / "huge.bin").write_bytes(b"E" * 50000)
+        os.symlink(ext_dir, self.root / "ext_dir_link")
+        os.symlink(ext_dir / "huge.bin", self.root / "ext_file_link")
+        os.symlink("/nonexistent/loom/target", self.root / "broken_link")
+
+        self.assertIn("Within budget.", self.ok("check"))
+        self.assertIn("This cycle: one step of work", self.ok("brief"))
+        status_out = self.ok("status")
+        self.assertRegex(status_out, r"Thread .+ GB: fine")
+
+        # On a non-thread workspace folder, folder_size() still includes threads inside it.
+        non_thread_parent = self.root.parent / f"ws_{self.root.name}"
+        non_thread_parent.mkdir()
+        self.addCleanup(loom.shutil.rmtree, non_thread_parent, True)
+        ws_thread = non_thread_parent / "exp1"
+        self.ok("init", str(ws_thread))
+        (ws_thread / "scratch" / "blob.bin").write_bytes(b"W" * 20000)
+        self.assertGreaterEqual(loom.folder_size(non_thread_parent), 20000)
 
 
 class HeterogeneousAgentsAndSwitching(ThreadCase):

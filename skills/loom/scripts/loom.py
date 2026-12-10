@@ -363,12 +363,24 @@ def gpus() -> list[dict]:
 
 def folder_size(path: Path) -> int:
     total = 0
-    for folder, _dirs, names in os.walk(path, onerror=lambda _error: None):
+    seen: set[tuple[int, int]] = set()
+    skip_nested = (path / CHARTER).is_file()
+    for folder, dirs, names in os.walk(path, onerror=lambda _error: None):
+        if skip_nested:
+            dirs[:] = [d for d in dirs
+                       if os.path.islink(os.path.join(folder, d))
+                       or not (Path(folder) / d / CHARTER).is_file()]
         for name in names:
             try:
-                total += os.lstat(os.path.join(folder, name)).st_size
+                st = os.lstat(os.path.join(folder, name))
             except OSError:
-                pass
+                continue
+            if st.st_nlink > 1:
+                key = (st.st_dev, st.st_ino)
+                if key in seen:
+                    continue
+                seen.add(key)
+            total += st.st_size
     return total
 
 
@@ -441,6 +453,9 @@ class Thread:
         except (OSError, json.JSONDecodeError) as exc:
             raise LoomError(f"{path} is corrupted: {exc}")
 
+    def charter_hash(self) -> str:
+        return hashlib.sha256(self.text(CHARTER).encode()).hexdigest()[:16]
+
     def fingerprint(self) -> str:
         return hashlib.sha256((self.text(CHARTER) + "\0" + self.text(CONFIG)).encode()).hexdigest()
 
@@ -478,10 +493,15 @@ def _req_int(section: str, name: str, value, minimum: int) -> int:
 
 
 def _req_num(section: str, name: str, value, minimum: float) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) \
-            or not math.isfinite(value) or value < minimum:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise LoomError(f"{CONFIG}: {section}.{name} must be a number >= {minimum:g}")
-    return float(value)
+    try:
+        num = float(value)
+    except OverflowError:
+        raise LoomError(f"{CONFIG}: {section}.{name} must be a number >= {minimum:g}")
+    if not math.isfinite(num) or num < minimum:
+        raise LoomError(f"{CONFIG}: {section}.{name} must be a number >= {minimum:g}")
+    return num
 
 
 def _validate_config(config: dict) -> None:
@@ -659,7 +679,11 @@ def inspect(thread: Thread) -> dict:
     budget, scratch = config["budget"], config["resources"]["scratch"]
     sealed = thread.seal()
     cycles = thread.cycles()
-    is_finished = bool(cycles and cycles[-1].get("kind") == "finished")
+    last = cycles[-1] if cycles else None
+    is_finished = bool(
+        last and last.get("kind") == "finished"
+        and (not last.get("charter") or last.get("charter") == thread.charter_hash())
+    )
     blocking, budget_problems, disk_problems = [], [], []
     if sealed == "unsealed":
         blocking.append(f"{CHARTER} is not sealed. The researcher fills it in and runs `loom seal`.")
@@ -715,6 +739,8 @@ def inspect(thread: Thread) -> dict:
         facts += f", thread {human(thread_bytes)} of {thread_gb:g} GB"
     return {
         "sealed": sealed,
+        "finished": is_finished,
+        "has_state": bool(state.strip()),
         "blocking": blocking,
         "next_problem": next_problem,
         "budget_problems": budget_problems,
@@ -822,7 +848,7 @@ def cmd_check(args) -> int:
     print(report["facts"])
     for problem in problems:
         print(f"- {problem}")
-    if due and not problems:
+    if due and not problems and not report["finished"]:
         print(f"The next cycle is a step back: {due}.")
     if not problems:
         print("Within budget.")
@@ -871,7 +897,8 @@ def cmd_done(args) -> int:
     cycles = thread.cycles()
     previous = cycles[-1].get("next") if cycles else \
         hashlib.sha256(flat(sections(STATE_TEMPLATE)["next"]).encode()).hexdigest()[:12]
-    if kind in (*WORK, "stepback") and not report["next_problem"] and next_step(thread) == previous:
+    if kind in (*WORK, "stepback") and report["has_state"] and not report["next_problem"] \
+            and next_step(thread) == previous:
         refusal.append(f'"## Next" in {STATE} is the same as before this cycle. Write the step '
                        "that comes after this one, so the next cycle can start without you.")
     if kind == "waiting" and blank(sections(thread.text(STATE)).get("waiting on the researcher")):
@@ -884,6 +911,8 @@ def cmd_done(args) -> int:
     number = len(cycles) + 1
     entry = {"n": number, "ts": now(), "kind": kind, "note": note,
              "disk": report["disk"], "next": next_step(thread)}
+    if kind == "finished":
+        entry["charter"] = thread.charter_hash()
     agent_label = os.environ.get("LOOM_CYCLE_AGENT", "").strip()
     if agent_label:
         entry["agent"] = agent_label
@@ -961,7 +990,7 @@ def describe(thread: Thread, live: dict | None = None) -> list[str]:
         via = f" [{last['agent']}]" if last.get("agent") else ""
         out.append(f"  last  {clip(last['note'], 110)}{via}")
     next_line = first_line(state.get("next"))
-    if next_line or not (last and last["kind"] == "finished"):
+    if next_line or not report["finished"]:
         out.append(f"  next  {next_line}")
     asks = state.get("waiting on the researcher")
     if not blank(asks):
@@ -1167,6 +1196,12 @@ def cmd_run(args) -> int:
             if report["sealed"] != "sealed":
                 say("stopped: " + report["blocking"][0])
                 return 1
+            cycles = thread.cycles()
+            if report["finished"] and cycles \
+                    and (report["next_problem"] or next_step(thread) == cycles[-1].get("next")):
+                say('stopped: the thread is already finished. Edit CHARTER.md and run `loom seal`, '
+                    'or set a new "## Next" in STATE.md, to continue.')
+                return 0
             if report["disk"] >= report["stop_at"]:
                 scratch_dir = thread.root / config["resources"]["scratch"]
                 if config["resources"].get("auto_clean_scratch") and scratch_dir.is_dir():
