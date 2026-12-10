@@ -2,7 +2,8 @@
 
 It does what a real agent is asked to do each cycle: read the brief, do what the
 brief says, write the next step into STATE.md, close the cycle. A real agent is
-started the same way: `loom run -- claude -p`, `codex exec`, `agy -p` or `grok -p`.
+started the same way: `loom run --agent claude`, `codex`, `agy`, `grok`, `dsh`,
+`deepseek`, `xai`, `openai`, `gemini`, `anthropic`, or `app`.
 """
 import subprocess
 import sys

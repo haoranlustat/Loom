@@ -7,7 +7,7 @@ dist/
 .venv/
 .DS_Store
 examples/thread/demo/
-examples/quickstart/CHARTER.md
-examples/quickstart/STATE.md
-examples/quickstart/loom.toml
-examples/quickstart/scratch/
+examples/claims/CHARTER.md
+examples/claims/STATE.md
+examples/claims/loom.toml
+examples/claims/scratch/

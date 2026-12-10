@@ -2,13 +2,19 @@
 import contextlib
 import importlib.util
 import io
+import json
 import os
 import re
+import signal
+import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
+import urllib.error
 from pathlib import Path
+from unittest import mock
 
 SCRIPT = Path(__file__).resolve().parents[1] / "skills" / "loom" / "scripts" / "loom.py"
 spec = importlib.util.spec_from_file_location("loom", SCRIPT)
@@ -465,6 +471,581 @@ class TheWorkNeverStops(ThreadCase):
         self.assertIn("asks  Which split of the dataset is the test set?", listing)
         self.assertIn("sibling: not started", listing)
         self.assertIn("CHARTER.md is not sealed", listing)
+
+
+# ---------------------------------------------------------------------------
+# long-horizon guardrails, multi-thread isolation, heterogeneous agents
+# ---------------------------------------------------------------------------
+
+SMART_AGENT = r"""
+import os, pathlib, subprocess, sys, time
+loom, mode = sys.argv[1], sys.argv[2]
+prompt = sys.argv[-1]
+attempts = pathlib.Path("scratch/attempts.log")
+attempts.parent.mkdir(exist_ok=True)
+count = len(attempts.read_text().splitlines()) if attempts.exists() else 0
+with attempts.open("a") as h:
+    h.write(f"{mode}|{os.environ.get('LOOM_CYCLE_AGENT','')}|{os.environ.get('CUDA_VISIBLE_DEVICES','')}\n")
+pathlib.Path(f"scratch/prompt_{count}.txt").write_text(prompt)
+
+if mode == "fail":
+    sys.exit(1)
+if mode == "sleep":
+    time.sleep(5)
+    sys.exit(0)
+if mode == "nudge_once" and count == 0:
+    sys.exit(0)
+if mode == "slow_step":
+    time.sleep(0.25)
+
+log = pathlib.Path(".loom/cycles.jsonl")
+done = len(log.read_text().splitlines()) if log.exists() else 0
+brief = subprocess.run([sys.executable, loom, "brief"], capture_output=True, text=True).stdout
+kind = "stepback" if "This cycle: step back" in brief else "principle"
+pathlib.Path("STATE.md").write_text(
+    "# State\n\n## Big picture\nOn track.\n\n## Next\nStep %d after %s.\n\n"
+    "## Waiting on the researcher\nNothing.\n" % (done + 2, mode))
+subprocess.run([sys.executable, loom, "done", kind, f"Completed step {done + 1} via {mode}."],
+               check=True, capture_output=True)
+"""
+
+
+def _fake_http_response(payload: dict):
+    raw = json.dumps(payload).encode("utf-8")
+
+    class _Resp:
+        def read(self):
+            return raw
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+    return _Resp()
+
+
+class LongHorizonGuardrails(ThreadCase):
+    limits = "[resources]\ndisk_clean_at = 101\ndisk_stop_at = 101\n"
+
+    def make_agent(self):
+        agent = self.root.parent / f"smart_{self.root.name}.py"
+        agent.write_text(SMART_AGENT)
+        self.addCleanup(agent.unlink, missing_ok=True)
+        return agent
+
+    def test_cleanup_stepback_and_finished_refused_while_over_code_budget(self):
+        for i in range(13):
+            (self.root / f"m_{i}.py").write_text("x = 1\n")
+        self.plan()
+        self.no("done", "cleanup", "Claimed cleanup without removing files.", says="13 files")
+        self.no("done", "stepback", "Tried to step back while over budget.", says="13 files")
+        self.no("done", "finished", "Tried to finish while over budget.", says="13 files")
+        (self.root / "m_0.py").unlink()
+        self.ok("done", "cleanup", "Removed the extra module to get under budget.")
+
+    def test_invalid_config_rejected_on_seal(self):
+        bad_configs = [
+            "[budget]\nfiles = 0\n",
+            "[cycle]\nstep_back_every = 1\n",
+            "[resources]\ndisk_clean_at = 90\ndisk_stop_at = 80\n",
+            '[resources]\nscratch = "../outside"\n',
+        ]
+        for cfg in bad_configs:
+            (self.root / "loom.toml").write_text(cfg)
+            code, output = self.run_loom("seal")
+            self.assertEqual(code, 2, f"expected failure for {cfg!r}, got: {output}")
+
+    def test_auto_nudge_is_injected_after_unclosed_attempt(self):
+        agent = self.make_agent()
+        code, output = self.run_loom(
+            "run", "--pause", "0", "--max-cycles", "2", "--",
+            sys.executable, str(agent), str(SCRIPT), "nudge_once",
+        )
+        self.assertEqual(code, 0, output)
+        self.assertNotIn("The previous attempt ended without closing",
+                         (self.root / "scratch/prompt_0.txt").read_text())
+        self.assertIn("The previous attempt ended without closing",
+                      (self.root / "scratch/prompt_1.txt").read_text())
+        self.assertEqual(len(loom.Thread(str(self.root)).cycles()), 1)
+
+    def test_cycle_timeout_kills_hung_agent_quickly(self):
+        agent = self.make_agent()
+        t0 = time.monotonic()
+        code, output = self.run_loom(
+            "run", "--pause", "0", "--max-cycles", "3", "--timeout", "0.3", "--",
+            sys.executable, str(agent), str(SCRIPT), "sleep",
+        )
+        elapsed = time.monotonic() - t0
+        self.assertEqual(code, 1, output)
+        self.assertIn("three times without closing a cycle", output)
+        self.assertLess(elapsed, 4.0)
+
+    def test_auto_clean_scratch_frees_space_and_continues(self):
+        (self.root / "loom.toml").write_text(
+            "[resources]\ndisk_clean_at = 80\ndisk_stop_at = 90\nauto_clean_scratch = true\n"
+        )
+        self.ok("seal")
+        keep = self.root / "model.py"
+        keep.write_text("x = 1\n")
+        junk = self.root / "scratch" / "big.tmp"
+        junk.write_bytes(b"x" * 2048)
+        loom.disk = lambda path: (95, 2 ** 30) if junk.exists() else (55, 100 * 2 ** 30)
+        # Note: child subprocess sees real disk unless disk_stop_at is high; test with a
+        # tiny inline agent that closes cycle using direct check-free write? No, we want real
+        # loom.py cmd_run auto_clean_scratch path, so verify scratch is emptied & agent runs!
+        marker = self.root / "scratch" / "ran.txt"
+        code, output = self.run_loom(
+            "run", "--pause", "0", "--max-cycles", "1", "--",
+            sys.executable, "-c",
+            f"import pathlib; pathlib.Path({str(marker)!r}).write_text('ok')",
+        )
+        self.assertIn("auto-cleaned scratch/", output)
+        self.assertFalse(junk.exists())
+        self.assertTrue(keep.exists())
+        self.assertTrue(marker.exists())
+        self.assertEqual(code, 1, output)  # marker script didn't close the cycle
+
+    def test_leading_double_dash_only_stripped_once(self):
+        seen_file = self.root / "scratch" / "argv.json"
+        code, output = self.run_loom(
+            "run", "--pause", "0", "--max-cycles", "1", "--",
+            sys.executable, "-c",
+            f"import json, pathlib, sys; pathlib.Path({str(seen_file)!r}).write_text(json.dumps(sys.argv[1:]))",
+            "--", "keep-me",
+        )
+        self.assertEqual(code, 1, output)
+        argv = json.loads(seen_file.read_text())
+        self.assertEqual(argv[0], "--")
+        self.assertEqual(argv[1], "keep-me")
+
+
+class MultiThreadIsolation(ThreadCase):
+    limits = "[resources]\ndisk_clean_at = 101\ndisk_stop_at = 101\n"
+
+    def make_agent(self):
+        agent = self.root.parent / f"iso_{self.root.name}.py"
+        agent.write_text(SMART_AGENT)
+        self.addCleanup(agent.unlink, missing_ok=True)
+        return agent
+
+    def make_sibling(self, name: str) -> Path:
+        folder = self.root / name
+        self.ok("init", str(folder))
+        charter = re.sub(r"<[^>]+>", f"Charter for {name}.", loom.CHARTER_TEMPLATE)
+        (folder / "CHARTER.md").write_text(charter)
+        (folder / "loom.toml").write_text(self.limits)
+        self.ok("--home", str(folder), "seal")
+        return folder
+
+    def test_concurrent_run_in_same_thread_is_blocked_by_lock(self):
+        thread = loom.Thread(str(self.root))
+        lock = loom.ThreadLock(thread)
+        lock.acquire({"pid": 999999, "agent": "codex", "cycle": 2, "gpu": "0"})
+        self.addCleanup(lock.release)
+        code, output = self.run_loom("run", "--", "true")
+        self.assertEqual(code, 2, output)
+        self.assertIn("already running", output)
+        self.assertIn("codex", output)
+
+    def test_lock_releases_automatically_after_sigkill(self):
+        with subprocess.Popen(
+            [sys.executable, "-c",
+             "import fcntl, json, os, time; "
+             "f = open('.loom/run.lock', 'a+'); "
+             "fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB); "
+             "f.seek(0); f.truncate(0); f.write(json.dumps({'pid': os.getpid(), 'agent': 'codex'})); "
+             "f.flush(); print('LOCKED', flush=True); time.sleep(30)"],
+            cwd=self.root, stdout=subprocess.PIPE, text=True,
+        ) as holder:
+            self.assertEqual(holder.stdout.readline().strip(), "LOCKED")
+            info = loom.running_info(loom.Thread(str(self.root)))
+            self.assertIsNotNone(info)
+            self.assertEqual(info["agent"], "codex")
+            os.kill(holder.pid, signal.SIGKILL)
+            holder.wait(timeout=5)
+        self.assertIsNone(loom.running_info(loom.Thread(str(self.root))))
+
+    def test_gpu_pinning_sets_cuda_visible_devices_and_filters_brief(self):
+        loom.gpus = lambda: [
+            {"index": "0", "busy": 0, "used": 0, "total": 24 * 2 ** 30},
+            {"index": "1", "busy": 0, "used": 0, "total": 24 * 2 ** 30},
+        ]
+        (self.root / "loom.toml").write_text(
+            '[resources]\ndisk_clean_at = 101\ndisk_stop_at = 101\ngpu = "1"\n'
+        )
+        self.ok("seal")
+        brief = self.ok("brief")
+        self.assertIn("Assigned GPU: 1", brief)
+        self.assertIn("GPU 1  idle", brief)
+        self.assertNotIn("GPU 0", brief)
+
+        agent = self.make_agent()
+        code, output = self.run_loom(
+            "run", "--pause", "0", "--max-cycles", "1", "--gpu", "1", "--",
+            sys.executable, str(agent), str(SCRIPT), "work",
+        )
+        self.assertEqual(code, 0, output)
+        logged = (self.root / "scratch/attempts.log").read_text().strip()
+        self.assertTrue(logged.endswith("|1"), logged)
+
+        # CPU-only pinning hides all GPUs
+        (self.root / "loom.toml").write_text(
+            '[resources]\ndisk_clean_at = 101\ndisk_stop_at = 101\ngpu = "none"\n'
+        )
+        self.ok("seal")
+        brief_none = self.ok("brief")
+        self.assertIn("Assigned GPU: none", brief_none)
+        self.assertNotIn("GPU 0", brief_none)
+        self.assertNotIn("GPU 1", brief_none)
+
+    def test_threads_reports_live_runners_and_gpu_conflicts(self):
+        t1 = self.make_sibling("thread_a")
+        t2 = self.make_sibling("thread_b")
+        l1 = loom.ThreadLock(loom.Thread(str(t1)))
+        l2 = loom.ThreadLock(loom.Thread(str(t2)))
+        l1.acquire({"pid": 1111, "agent": "claude", "cycle": 1, "gpu": "0"})
+        l2.acquire({"pid": 2222, "agent": "codex", "cycle": 3, "gpu": "0"})
+        self.addCleanup(l1.release)
+        self.addCleanup(l2.release)
+        listing = self.ok("threads", str(self.root))
+        self.assertIn("thread_a: RUNNING (claude, pid 1111, gpu 0, cycle 1)", listing)
+        self.assertIn("thread_b: RUNNING (codex, pid 2222, gpu 0, cycle 3)", listing)
+        self.assertIn("! GPU conflict: GPU 0 is assigned to thread_a, thread_b.", listing)
+
+    def test_two_threads_run_in_parallel_via_bg_and_stop(self):
+        agent = self.make_agent()
+        t1 = self.make_sibling("alpha")
+        t2 = self.make_sibling("beta")
+
+        # Launch both in parallel in the background on different GPUs
+        out1 = self.ok(
+            "--home", str(t1), "run", "--bg", "--pause", "0", "--max-cycles", "2", "--gpu", "0",
+            "--", sys.executable, str(agent), str(SCRIPT), "slow_step",
+        )
+        out2 = self.ok(
+            "--home", str(t2), "run", "--bg", "--pause", "0", "--max-cycles", "2", "--gpu", "1",
+            "--", sys.executable, str(agent), str(SCRIPT), "slow_step",
+        )
+        self.assertTrue("Started alpha in background" in out1 or "stopped: 2 cycles run" in out1, out1)
+        self.assertTrue("Started beta in background" in out2 or "stopped: 2 cycles run" in out2, out2)
+
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            c1 = len(loom.Thread(str(t1)).cycles())
+            c2 = len(loom.Thread(str(t2)).cycles())
+            if c1 == 2 and c2 == 2 and loom.running_info(loom.Thread(str(t1))) is None \
+                    and loom.running_info(loom.Thread(str(t2))) is None:
+                break
+            time.sleep(0.1)
+        self.assertEqual(len(loom.Thread(str(t1)).cycles()), 2)
+        self.assertEqual(len(loom.Thread(str(t2)).cycles()), 2)
+        self.assertTrue((t1 / "scratch/attempts.log").read_text().splitlines()[0].endswith("|0"))
+        self.assertTrue((t2 / "scratch/attempts.log").read_text().splitlines()[0].endswith("|1"))
+
+        # Launch a longer run and stop it cleanly with `loom stop`
+        t3 = self.make_sibling("gamma")
+        self.ok(
+            "--home", str(t3), "run", "--bg", "--pause", "0.1", "--max-cycles", "20",
+            "--", sys.executable, str(agent), str(SCRIPT), "slow_step",
+        )
+        stop_out = self.ok("stop", str(t3))
+        self.assertIn("gamma: wrote .loom/STOP", stop_out)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and loom.running_info(loom.Thread(str(t3))) is not None:
+            time.sleep(0.1)
+        self.assertIsNone(loom.running_info(loom.Thread(str(t3))))
+        self.assertLess(len(loom.Thread(str(t3)).cycles()), 20)
+
+
+class HeterogeneousAgentsAndSwitching(ThreadCase):
+    limits = "[resources]\ndisk_clean_at = 101\ndisk_stop_at = 101\n"
+
+    def setUp(self):
+        super().setUp()
+        self._env_backup = dict(os.environ)
+
+    def tearDown(self):
+        os.environ.clear()
+        os.environ.update(self._env_backup)
+        super().tearDown()
+
+    def make_agent(self):
+        agent = self.root.parent / f"het_{self.root.name}.py"
+        agent.write_text(SMART_AGENT)
+        self.addCleanup(agent.unlink, missing_ok=True)
+        return agent
+
+    def test_preset_resolution_clis_models_apis_and_validation(self):
+        agents = loom._agents
+        c = agents.resolve_specs("sonnet@claude", user_aliases={})[0]
+        self.assertEqual(c.kind, "cli")
+        self.assertEqual(c.prompt_mode, "stdin")
+        self.assertIn("--no-session-persistence", c.cmd)
+        self.assertIn("--model", c.cmd)
+        self.assertIn("sonnet", c.cmd)
+
+        x = agents.resolve_specs("o3@codex", user_aliases={})[0]
+        self.assertEqual(x.cmd[:2], ["codex", "exec"])
+        self.assertEqual(x.prompt_mode, "stdin_dash")
+        self.assertEqual(x.add_cd_flag, "-C")
+        self.assertIn("o3", x.cmd)
+
+        for name, binary in (("agy", "agy"), ("antigravity", "agy"), ("grok", "grok"), ("dsh", "dsh")):
+            spec = agents.resolve_specs(name, user_aliases={})[0]
+            self.assertEqual(spec.cmd[0], binary)
+
+        ds = agents.resolve_specs("deepseek-reasoner@deepseek", user_aliases={})[0]
+        self.assertEqual(ds.kind, "api")
+        self.assertEqual(ds.api_model, "deepseek-reasoner")
+        self.assertEqual(ds.api_key_env, "DEEPSEEK_API_KEY")
+        self.assertEqual(ds.api_style, "openai")
+
+        ant = agents.resolve_specs("claude-opus-4-6@anthropic", user_aliases={})[0]
+        self.assertEqual(ant.kind, "api")
+        self.assertEqual(ant.api_style, "anthropic")
+        self.assertEqual(ant.api_key_env, "ANTHROPIC_API_KEY")
+
+        app = agents.resolve_specs("app", user_aliases={})[0]
+        self.assertEqual(app.kind, "app")
+
+        for bad in ("", " , ", "@claude", "sonnet@", "no-such-agent"):
+            with self.assertRaises(agents.AgentError):
+                agents.resolve_specs(bad, user_aliases={})
+
+        with self.assertRaises(agents.AgentError):
+            agents.resolve_specs("a", user_aliases={"a": "b", "b": "a"})
+
+        with self.assertRaises(agents.AgentError):
+            agents.resolve_specs("m@custom", user_aliases={"custom": {"cmd": ["echo"]}})
+
+    def test_role_switching_uses_different_agent_for_stepback(self):
+        agent = self.make_agent()
+        agents_file = self.root.parent / f"agents_{self.root.name}.toml"
+        agents_file.write_text(
+            f'[fast]\ncmd = [{json.dumps(sys.executable)}, {json.dumps(str(agent))}, '
+            f'{json.dumps(str(SCRIPT))}, "fast"]\n\n'
+            f'[thinker]\ncmd = [{json.dumps(sys.executable)}, {json.dumps(str(agent))}, '
+            f'{json.dumps(str(SCRIPT))}, "thinker"]\n'
+        )
+        self.addCleanup(agents_file.unlink, missing_ok=True)
+        os.environ["LOOM_AGENTS_FILE"] = str(agents_file)
+
+        code, output = self.run_loom(
+            "run", "--pause", "0", "--max-cycles", "6",
+            "--agent", "fast", "--stepback-agent", "thinker",
+        )
+        self.assertEqual(code, 0, output)
+        cycles = loom.Thread(str(self.root)).cycles()
+        self.assertEqual([c["kind"] for c in cycles], ["principle"] * 4 + ["stepback", "principle"])
+        self.assertEqual([c["agent"] for c in cycles], ["fast"] * 4 + ["thinker", "fast"])
+        self.assertIn("[thinker]", self.ok("brief"))
+
+    def test_fallback_chain_rotates_on_missing_and_failing_agents(self):
+        agent = self.make_agent()
+        agents_file = self.root.parent / f"fb_{self.root.name}.toml"
+        agents_file.write_text(
+            '[missing]\ncmd = ["definitely-not-a-real-binary-xyz"]\n\n'
+            f'[broken]\ncmd = [{json.dumps(sys.executable)}, {json.dumps(str(agent))}, '
+            f'{json.dumps(str(SCRIPT))}, "fail"]\n\n'
+            f'[good]\ncmd = [{json.dumps(sys.executable)}, {json.dumps(str(agent))}, '
+            f'{json.dumps(str(SCRIPT))}, "good"]\n'
+        )
+        self.addCleanup(agents_file.unlink, missing_ok=True)
+        os.environ["LOOM_AGENTS_FILE"] = str(agents_file)
+
+        code, output = self.run_loom(
+            "run", "--pause", "0", "--max-cycles", "1",
+            "--agent", "missing,broken,good",
+        )
+        self.assertEqual(code, 0, output)
+        self.assertIn("trying broken", output)
+        self.assertIn("trying good", output)
+        cycles = loom.Thread(str(self.root)).cycles()
+        self.assertEqual(len(cycles), 1)
+        self.assertEqual(cycles[0]["agent"], "good")
+
+        # When every agent in the chain is unavailable, fail fast with exit code 2
+        os.environ.pop("DEEPSEEK_API_KEY", None)
+        code2, output2 = self.run_loom("run", "--pause", "0", "--max-cycles", "5",
+                                       "--agent", "missing,deepseek")
+        self.assertEqual(code2, 2, output2)
+        self.assertIn("DEEPSEEK_API_KEY", output2)
+
+    def test_direct_openai_api_agent_runs_full_cycle_and_blocks_escapes(self):
+        turns = {"n": 0, "tool_outputs": [], "urls": [], "headers": []}
+        loom_cmd = f"{sys.executable} {SCRIPT}"
+
+        def fake_post(url, payload, headers, timeout):
+            turns["n"] += 1
+            turns["urls"].append(url)
+            turns["headers"].append(headers)
+            turns["tool_outputs"] = [
+                m.get("content", "") for m in payload.get("messages", []) if m.get("role") == "tool"
+            ]
+            if turns["n"] == 1:
+                msg = {
+                    "role": "assistant", "content": None,
+                    "tool_calls": [
+                        {"id": "t1", "type": "function",
+                         "function": {"name": "read_file",
+                                      "arguments": json.dumps({"path": "CHARTER.md"})}},
+                        {"id": "t2", "type": "function",
+                         "function": {"name": "write_file",
+                                      "arguments": json.dumps({"path": "../escape.txt", "content": "bad"})}},
+                        {"id": "t3", "type": "function",
+                         "function": {"name": "write_file",
+                                      "arguments": json.dumps({"path": "CHARTER.md", "content": "hack"})}},
+                        {"id": "t3b", "type": "function",
+                         "function": {"name": "write_file",
+                                      "arguments": json.dumps({"path": ".loom/seal.json", "content": "{}"})}},
+                    ],
+                }
+            elif turns["n"] == 2:
+                state_body = ("# State\n\n## Big picture\nAPI experiment running.\n\n"
+                              "## Next\nEvaluate seed 1.\n\n## Waiting on the researcher\nNothing.\n")
+                msg = {
+                    "role": "assistant", "content": None,
+                    "tool_calls": [
+                        {"id": "t4", "type": "function",
+                         "function": {"name": "write_file",
+                                      "arguments": json.dumps({"path": "exp.py", "content": "print('ok')\n"})}},
+                        {"id": "t5", "type": "function",
+                         "function": {"name": "write_file",
+                                      "arguments": json.dumps({"path": "STATE.md", "content": state_body})}},
+                    ],
+                }
+            else:
+                msg = {
+                    "role": "assistant", "content": None,
+                    "tool_calls": [
+                        {"id": "t6", "type": "function",
+                         "function": {"name": "run_shell",
+                                      "arguments": json.dumps({
+                                          "command": f'{loom_cmd} done principle "Created exp.py via direct API agent."'
+                                      })}},
+                    ],
+                }
+            return {"choices": [{"message": msg}]}
+
+        os.environ["DEEPSEEK_API_KEY"] = "sk-mock"
+        with mock.patch.object(loom._agents, "_http_post_json", side_effect=fake_post):
+            code, output = self.run_loom(
+                "run", "--pause", "0", "--max-cycles", "1", "--agent", "deepseek-reasoner@deepseek"
+            )
+        self.assertEqual(code, 0, output)
+        self.assertEqual(turns["n"], 3)  # stopped immediately once loom done succeeded
+        self.assertEqual(turns["urls"][0], "https://api.deepseek.com/v1/chat/completions")
+        self.assertEqual(turns["headers"][0]["Authorization"], "Bearer sk-mock")
+        self.assertTrue((self.root / "exp.py").is_file())
+        self.assertFalse((self.root.parent / "escape.txt").exists())
+        self.assertTrue(any("escapes thread folder" in t for t in turns["tool_outputs"]))
+        self.assertEqual(sum(1 for t in turns["tool_outputs"] if "protected by Loom" in t), 2)
+        cycles = loom.Thread(str(self.root)).cycles()
+        self.assertEqual(len(cycles), 1)
+        self.assertEqual(cycles[0]["agent"], "deepseek-reasoner@deepseek")
+
+    def test_direct_anthropic_api_agent_runs_full_cycle(self):
+        turns = {"n": 0, "urls": [], "headers": []}
+        loom_cmd = f"{sys.executable} {SCRIPT}"
+
+        def fake_post(url, payload, headers, timeout):
+            turns["n"] += 1
+            turns["urls"].append(url)
+            turns["headers"].append(headers)
+            if turns["n"] == 1:
+                state_body = ("# State\n\n## Big picture\nAnthropic API turn.\n\n"
+                              "## Next\nRun ablation.\n\n## Waiting on the researcher\nNothing.\n")
+                blocks = [
+                    {"type": "tool_use", "id": "u1", "name": "write_file",
+                     "input": {"path": "STATE.md", "content": state_body}},
+                ]
+            else:
+                blocks = [
+                    {"type": "tool_use", "id": "u2", "name": "run_shell",
+                     "input": {"command": f'{loom_cmd} done principle "Ran Anthropic API tool cycle."'}},
+                ]
+            return {"content": blocks}
+
+        os.environ["ANTHROPIC_API_KEY"] = "ant-mock"
+        with mock.patch.object(loom._agents, "_http_post_json", side_effect=fake_post):
+            code, output = self.run_loom("run", "--pause", "0", "--max-cycles", "1", "--agent", "anthropic")
+        self.assertEqual(code, 0, output)
+        self.assertEqual(turns["n"], 2)
+        self.assertEqual(turns["urls"][0], "https://api.anthropic.com/v1/messages")
+        self.assertEqual(turns["headers"][0]["x-api-key"], "ant-mock")
+        self.assertEqual(loom.Thread(str(self.root)).cycles()[0]["agent"], "anthropic")
+
+    def test_http_transport_error_parsing_and_429_fallback(self):
+        # Verify real HTTPError (429) parsing and localhost proxy bypass in _http_post_json
+        err_429 = urllib.error.HTTPError(
+            "https://api.deepseek.com/v1/chat/completions", 429, "Too Many Requests", {},
+            io.BytesIO(b'{"error":"rate_limit_exceeded"}'),
+        )
+        fake_opener = mock.MagicMock()
+        fake_opener.open.side_effect = err_429
+        with mock.patch("urllib.request.build_opener", return_value=fake_opener) as build_mock:
+            with self.assertRaises(loom._agents.AgentError) as ctx:
+                loom._agents._http_post_json(
+                    "https://api.deepseek.com/v1/chat/completions", {}, {}, 10.0
+                )
+            self.assertIn("HTTP 429", str(ctx.exception))
+            self.assertIn("rate_limit_exceeded", str(ctx.exception))
+            self.assertEqual(build_mock.call_args.args, ())  # remote URL uses default proxy opener
+
+        ok_opener = mock.MagicMock()
+        ok_opener.open.return_value = _fake_http_response({"ok": True})
+        with mock.patch("urllib.request.build_opener", return_value=ok_opener) as build_mock:
+            res = loom._agents._http_post_json("http://127.0.0.1:11434/v1/chat/completions", {}, {}, 10.0)
+            self.assertEqual(res, {"ok": True})
+            self.assertEqual(len(build_mock.call_args.args), 1)  # loopback bypasses HTTP_PROXY
+
+        # Verify HTTP 429 automatically rotates to the fallback agent in loom run
+        agent = self.make_agent()
+        agents_file = self.root.parent / f"rl_{self.root.name}.toml"
+        agents_file.write_text(
+            f'[backup]\ncmd = [{json.dumps(sys.executable)}, {json.dumps(str(agent))}, '
+            f'{json.dumps(str(SCRIPT))}, "backup"]\n'
+        )
+        self.addCleanup(agents_file.unlink, missing_ok=True)
+        os.environ["LOOM_AGENTS_FILE"] = str(agents_file)
+        os.environ["DEEPSEEK_API_KEY"] = "sk-mock"
+        with mock.patch.object(
+            loom._agents, "_http_post_json",
+            side_effect=loom._agents.AgentError("HTTP 429: rate_limit_exceeded"),
+        ):
+            code, output = self.run_loom(
+                "run", "--pause", "0", "--max-cycles", "1", "--agent", "deepseek,backup"
+            )
+        self.assertEqual(code, 0, output)
+        self.assertIn("HTTP 429", output)
+        self.assertIn("trying backup", output)
+        self.assertEqual(loom.Thread(str(self.root)).cycles()[0]["agent"], "backup")
+
+    def test_gui_app_handoff_and_bg_rejection(self):
+        # --bg cannot run interactive GUI handoff
+        code_bg, out_bg = self.run_loom("run", "--bg", "--agent", "app")
+        self.assertEqual(code_bg, 2, out_bg)
+        self.assertIn("cannot be run with `--bg`", out_bg)
+
+        # Typing 'q' stops cleanly after printing the copy-paste brief
+        old_stdin = sys.stdin
+        try:
+            sys.stdin = io.StringIO("q\n")
+            code, output = self.run_loom("run", "--pause", "0", "--max-cycles", "2", "--agent", "app")
+        finally:
+            sys.stdin = old_stdin
+        self.assertEqual(code, 0, output)
+        self.assertIn("COPY THIS BRIEF INTO CLAUDE CODE APP", output)
+        self.assertIn("stopped: stopped by you", output)
+
+    def test_status_lists_ready_agents(self):
+        os.environ["DEEPSEEK_API_KEY"] = "sk-test"
+        status = self.ok("status")
+        self.assertIn("Agents ", status)
+        self.assertIn("deepseek(api)", status)
+        self.assertIn("app", status)
 
 
 if __name__ == "__main__":

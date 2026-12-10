@@ -25,5 +25,5 @@ jobs:
         run: ./examples/thread/run.sh
       - name: Replay the claims walkthrough and check it still matches
         run: |
-          ./examples/quickstart/run.sh
-          git diff --exit-code -- examples/quickstart/expected
+          ./examples/claims/run.sh
+          git diff --exit-code -- examples/claims/expected

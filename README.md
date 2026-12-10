@@ -11,8 +11,9 @@
 working without you, so that one researcher can run ten of them.**
 
 It is an [agent skill](skills/loom/SKILL.md) for **Claude Code, Codex, Antigravity
-and Grok Build**: one page of principles your agents follow, and one small tool that
-enforces the part of them a script can check.
+and Grok Build** (plus DeepSeek Harness, direct model APIs, and GUI apps): one page
+of principles your agents follow, and one small tool that enforces the part of them
+a script can check.
 
 ## What Loom is for
 
@@ -110,25 +111,44 @@ cd sparse-attention
 loom seal
 ```
 
-**3. Let it run.** Give `loom run` the headless command of your agent, with the
-permission flags it needs to work unattended.
+**3. Let it run** with whichever CLI, model, API, or app has the tokens you want to spend.
 
 ```bash
-loom run -- claude -p          # Claude Code
-loom run -- codex exec         # Codex
-loom run -- agy -p             # Antigravity
-loom run -- grok -p            # Grok Build
+loom run --agent claude          # Claude Code CLI (or sonnet@claude, opus@claude)
+loom run --agent codex           # Codex CLI (or o3@codex)
+loom run --agent agy             # Antigravity CLI
+loom run --agent grok            # Grok Build CLI
+loom run --agent dsh             # DeepSeek Harness CLI
+loom run --agent deepseek        # direct API (also: xai, openai, gemini, anthropic, api)
+loom run --agent app             # interactive handoff for Claude Code App / Antigravity / Web
 ```
 
-It stops by itself after 20 cycles (`--max-cycles`, `--hours`), when the thread is
-finished or needs you, when the disk is nearly full, or when you create
-`.loom/STOP`. Ten threads are ten folders and ten of these commands.
+Switch models by role, fall back across providers when one hits a quota limit, or pass
+any custom command after `--`:
+
+```bash
+loom run --agent sonnet@claude,codex,deepseek --stepback-agent opus@claude
+loom run -- claude -p --dangerously-skip-permissions   # custom headless command
+```
+
+Each thread holds its own lock (`.loom/run.lock`), its own `scratch/`, and optionally
+its own GPU (`--gpu` sets `CUDA_VISIBLE_DEVICES`), so ten threads never step on each other:
+
+```bash
+loom run --home ~/research/t1 --gpu 0 --agent claude --bg
+loom run --home ~/research/t2 --gpu 1 --agent codex --bg
+```
+
+Every run stops by itself after 20 cycles (`--max-cycles`, `--hours`, `--timeout`),
+when the thread is finished or waiting on you, when the disk reaches its stop mark,
+or when you run `loom stop`.
 
 **4. Look in** whenever you like.
 
 ```bash
-loom threads ~/research        # every thread: its goal, last cycle, next step, questions for you
-loom status                    # disk, GPUs, CPU, largest folders
+loom threads ~/research        # live status, goal, last cycle, next step, questions for you
+loom status                    # disk, GPUs, CPU, ready agents, largest folders
+loom stop ~/research           # stop running threads cleanly after their current cycle
 ```
 
 To watch a whole thread run in one second, with a stand-in for the agent, try the
@@ -140,6 +160,6 @@ To watch a whole thread run in one second, with a stand-in for the agent, try th
 Optional. For a number you will build on, an agent can file the result as a *claim*
 with its evidence, and a second agent that sees nothing else tries to break it. You
 read only what survived. See the last section of [`SKILL.md`](skills/loom/SKILL.md)
-and the [claims walkthrough](examples/quickstart).
+and the [claims walkthrough](examples/claims).
 
 [MIT](LICENSE)

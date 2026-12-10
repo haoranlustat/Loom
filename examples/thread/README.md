@@ -24,5 +24,6 @@ The thread it builds is left in `demo/` so you can look at `CHARTER.md`, `STATE.
 and `loom.toml`. To run a real agent on it:
 
 ```bash
-cd demo && python3 ../../../skills/loom/scripts/loom.py run -- claude -p
+cd demo && python3 ../../../skills/loom/scripts/loom.py run --agent claude
+# or: --agent codex, --agent deepseek, --agent claude,codex, --agent app
 ```

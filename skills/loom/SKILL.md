@@ -1,6 +1,6 @@
 ---
 name: loom
-description: Loom keeps a research agent on the goal, simple, within resources, and working, so one researcher can run many agents. Use this skill whenever you work in a research or experiment project that has a CHARTER.md, a STATE.md, a loom.toml or a .loom folder; whenever you are asked to run research agents unattended or continuously, to keep a project small and readable, to stop an agent drifting from its goal or over-engineering, to manage disk space, temporary files or idle GPUs on a shared or rented server, or to report where several agents' threads stand; and whenever the user mentions Loom, a charter, a cycle, a step back, a research thread, or asks "what are my agents doing". Also use it when a result must be verified before the researcher relies on it (claim, blind check, verdict, delta).
+description: Loom keeps AI research agents on the goal, simple, within resources, isolated across parallel threads, and working unattended across any model, CLI, API, or app. Use this skill whenever you work in a research or experiment project that has a CHARTER.md, a STATE.md, a loom.toml, or a .loom folder; whenever you are asked to run long-horizon research agents unattended or continuously, run several research threads in parallel without interference (locks, GPU pinning), switch between Claude Code, Codex, Antigravity, Grok Build, DeepSeek Harness, or direct APIs, keep a project small and readable, stop an agent drifting from its goal or over-engineering, manage disk space, scratch files, or idle GPUs, or report where several agents' threads stand; and whenever the user mentions Loom, a charter, a cycle, a step back, a research thread, or asks "what are my agents doing". Also use it when a result must be verified before the researcher relies on it (claim, blind check, verdict, delta).
 ---
 
 # Loom
@@ -81,14 +81,15 @@ Close the cycle with `loom done` and the kind that is true:
 The sentence after the kind says how the cycle moved toward the goal. If you cannot
 write that sentence, the cycle did not, and that is worth noticing.
 
-`loom done` refuses a cycle when the charter was edited, the project is over budget,
-a step back was due, or "Next" is unchanged. Fix the cause. Do not look for a kind
-that gets accepted, do not edit `CHARTER.md` or `loom.toml`, and do not move code
-into an ignored folder to hide it from the count. If the budget is truly too small
-for the goal, say so under "Waiting on the researcher"; raising it is their call.
+`loom done` refuses a cycle when the charter was edited, the project is over budget
+(even for `cleanup`, `stepback`, or `finished`), a step back was due, or "Next" is
+unchanged. Fix the cause. Do not look for a kind that gets accepted, do not edit
+`CHARTER.md` or `loom.toml`, and do not move code into an ignored folder to hide it
+from the count. If the budget is truly too small for the goal, say so under "Waiting
+on the researcher"; raising it is their call.
 
 `loom check` gives the same checks as an exit code, and `loom status` shows the disk,
-the GPUs and the largest folders.
+the GPUs, ready agents, and the largest folders.
 
 ## Setting a thread up
 
@@ -100,26 +101,41 @@ loom init sparse-attention     # CHARTER.md, STATE.md, loom.toml, scratch/
 loom seal                      # from here on, a change to either file is flagged
 ```
 
-To keep an agent working without anyone prompting it, `loom run` starts the agent's
-headless command once per cycle, each time with a fresh context and the same
-instruction: read the brief, do the cycle, close it.
+To keep an agent working without anyone prompting it, `loom run` starts a fresh
+context once per cycle with the rendered brief and the instruction to do one cycle and
+close it with `loom done`. Any CLI harness, direct model API, GUI app, fallback chain,
+or raw command works:
 
 ```bash
-loom run -- claude -p          # Claude Code
-loom run -- codex exec         # Codex
-loom run -- agy -p             # Antigravity
-loom run -- grok -p            # Grok Build
+loom run --agent claude          # Claude Code CLI (or sonnet@claude, opus@claude)
+loom run --agent codex           # Codex CLI (or o3@codex)
+loom run --agent agy             # Antigravity CLI
+loom run --agent grok            # Grok Build CLI
+loom run --agent dsh             # DeepSeek Harness CLI
+loom run --agent deepseek        # direct API (also: xai, openai, gemini, anthropic, api)
+loom run --agent app             # copy-paste handoff for Claude Code App / Antigravity / Web
+loom run -- claude -p --dangerously-skip-permissions   # any custom command
 ```
 
-Add the permission flags that agent needs to work unattended. `loom run` stops after
-`--max-cycles` (default 20) or `--hours`, when the thread is `finished` or `waiting`,
-when the disk reaches its stop mark, when `.loom/STOP` exists, or when the agent ends
-three times without closing a cycle. A loop with no end spends money without limit,
-so every one of these exits is deliberate.
+To spread work across providers or roles, pass a comma-separated fallback chain and
+optional role overrides (or set `[agents]` in `loom.toml` / aliases in `~/.loom/agents.toml`):
 
-`loom threads FOLDER` prints a few lines per thread: the goal, the last cycle, the
-next step, what it is asking the researcher, and anything over budget. Hand that to
-the researcher as it is.
+```bash
+loom run --agent sonnet@claude,codex,deepseek --stepback-agent opus@claude
+```
+
+To run several threads without interference, each thread acquires an exclusive lock
+(`.loom/run.lock`), isolates its own `scratch/`, and can be pinned to a GPU and run in
+the background (`--gpu 0 --bg` sets `CUDA_VISIBLE_DEVICES=0` and logs to `.loom/run.log`).
+
+`loom run` stops after `--max-cycles` (default 20), `--hours`, or per-cycle `--timeout`,
+when the thread is `finished` or `waiting`, when the disk reaches its stop mark, when
+`loom stop` writes `.loom/STOP`, or when the agent ends three times without closing a
+cycle (with an automatic nudge on retry).
+
+`loom threads FOLDER` prints a few lines per thread: live running status, the goal,
+the last cycle, the next step, what it is asking the researcher, GPU conflicts, and
+anything over budget. Hand that to the researcher as it is.
 
 ## When a result has to be trusted
 
