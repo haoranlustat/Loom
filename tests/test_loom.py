@@ -696,6 +696,114 @@ class LongHorizonGuardrails(ThreadCase):
         self.assertEqual(code, 1, output)
         self.assertEqual(json.loads(seen.read_text())[:2], ["--home", "child-flag"])
 
+    def test_work_brief_lists_finished_and_waiting_kinds(self):
+        brief = self.ok("brief")
+        self.assertIn("This cycle: one step of work", brief)
+        self.assertIn('done principle "', brief)
+        self.assertIn('done detail "', brief)
+        self.assertIn('done finished "<what shows it>"', brief)
+        self.assertIn('done waiting "<what you need>"', brief)
+        self.assertIn("Do not stop to ask.", brief)
+        self.assertIn("Only if nothing at all can move", brief)
+        prompt = loom.build_run_prompt(loom.Thread(str(self.root)))
+        self.assertIn('done finished "<what shows it>"', prompt)
+        self.assertIn('done waiting "<what you need>"', prompt)
+
+    def test_done_finished_allows_blank_next_while_keeping_other_guards_strict(self):
+        # Active thread with "## Next\nNone.\n": strict for check, brief, and non-finished done kinds.
+        (self.root / "STATE.md").write_text(STATE.format(next="None.", asks="Need input?"))
+        self.no("check", says='has nothing under "## Next"')
+        self.assertIn("This cycle: clean up", self.ok("brief"))
+        for kind in ("principle", "detail", "stepback", "cleanup", "waiting"):
+            self.no("done", kind, f"Attempted {kind} with blank next.",
+                    says='has nothing under "## Next"')
+
+        # Even for `finished`, missing STATE.md, broken seal, code budget, state lines, and disk are enforced.
+        (self.root / "STATE.md").write_text("   \n")
+        self.no("done", "finished", "Claimed finished with empty state.", says="STATE.md is missing")
+
+        (self.root / "STATE.md").write_text(STATE.format(next="None.", asks="Nothing."))
+        orig_charter = (self.root / "CHARTER.md").read_text()
+        (self.root / "CHARTER.md").write_text(orig_charter + "\nDrifted.\n")
+        self.no("done", "finished", "Claimed finished after charter edit.", says="changed after it was sealed")
+        (self.root / "CHARTER.md").write_text(orig_charter)
+
+        for i in range(13):
+            (self.root / f"extra_{i}.py").write_text("x = 1\n")
+        self.no("done", "finished", "Claimed finished while over file budget.", says="13 files")
+        for i in range(13):
+            (self.root / f"extra_{i}.py").unlink()
+
+        (self.root / "STATE.md").write_text(
+            STATE.format(next="None.", asks="Nothing.") + "- long line\n" * 130
+        )
+        self.no("done", "finished", "Claimed finished with long state file.", says="lines; the limit is 120")
+
+        (self.root / "STATE.md").write_text(STATE.format(next="None.", asks="Nothing."))
+        (self.root / "loom.toml").write_text("[resources]\ndisk_clean_at = 80\ndisk_stop_at = 90\n")
+        self.ok("seal")
+        loom.disk = lambda path: (85, 10 * 2 ** 30)
+        self.no("done", "finished", "Claimed finished while disk needs cleanup.", says="85% full")
+        loom.disk = lambda path: (40, 500 * 2 ** 30)
+        (self.root / "loom.toml").write_text(self.limits)
+        self.ok("seal")
+
+        # When seal, STATE.md, budget, and disk are clean, `done finished` accepts "## Next: None."
+        self.ok("done", "finished", "All Done when criteria are satisfied and verified.")
+        self.assertIn("Within budget.", self.ok("check"))
+        listing = self.ok("threads", str(self.root))
+        self.assertIn("finished", listing)
+        self.assertNotIn('has nothing under "## Next"', listing)
+
+        # Reopening a finished thread with a non-finished kind still requires a non-blank "## Next".
+        self.no("done", "principle", "Tried to continue without setting next.",
+                says='has nothing under "## Next"')
+
+        # Finished thread still fails check if STATE.md is deleted or CHARTER.md changes.
+        (self.root / "STATE.md").unlink()
+        self.no("check", says="STATE.md is missing")
+
+    def test_done_finished_with_nothing_omitted_next_and_single_cycle_run(self):
+        # Test "Nothing." and omitted "## Next" section, plus end-to-end single-cycle finish in `loom run`.
+        for name, state_body in (
+            ("nothing_case", STATE.format(next="Nothing.", asks="Nothing.")),
+            ("omitted_next", "# State\n\n## Big picture\nCompleted every requirement.\n\n"
+                             "## Waiting on the researcher\nNothing.\n"),
+        ):
+            folder = self.root / name
+            self.ok("init", str(folder))
+            charter = re.sub(r"<[^>]+>", f"Goal for {name}.", loom.CHARTER_TEMPLATE)
+            (folder / "CHARTER.md").write_text(charter)
+            (folder / "loom.toml").write_text(self.limits)
+            self.ok("seal", "--home", str(folder))
+            (folder / "STATE.md").write_text(state_body)
+            self.ok("done", "--home", str(folder), "finished", "Verified every Done when criterion cleanly.")
+            self.assertIn("Within budget.", self.ok("check", "--home", str(folder)))
+            listing = self.ok("threads", str(folder))
+            self.assertNotIn('has nothing under "## Next"', listing)
+            if name == "omitted_next":
+                self.assertNotIn("  next  ", listing)
+
+        # End-to-end `loom run`: agent finishes on cycle 1 with "## Next: None." and stops immediately.
+        finisher = self.root.parent / f"finisher_{self.root.name}.py"
+        finisher.write_text(
+            "import pathlib, subprocess, sys\n"
+            "pathlib.Path('STATE.md').write_text('# State\\n\\n## Big picture\\nMean is 2.0.\\n\\n"
+            "## Next\\nNone.\\n\\n## Waiting on the researcher\\nNothing.\\n')\n"
+            "subprocess.run([sys.executable, sys.argv[1], 'done', 'finished', "
+            "'Verified mean=2.0 and met Done when.'], check=True, capture_output=True)\n"
+        )
+        self.addCleanup(finisher.unlink, missing_ok=True)
+        code, output = self.run_loom(
+            "run", "--pause", "0", "--max-cycles", "3", "--",
+            sys.executable, str(finisher), str(SCRIPT),
+        )
+        self.assertEqual(code, 0, output)
+        cycles = loom.Thread(str(self.root)).cycles()
+        self.assertEqual([c["kind"] for c in cycles], ["finished"])
+        self.assertIn('"Done when" is met', output)
+        self.assertIn("Within budget.", self.ok("check"))
+
 
 class MultiThreadIsolation(ThreadCase):
     limits = "[resources]\ndisk_clean_at = 101\ndisk_stop_at = 101\n"
@@ -915,6 +1023,151 @@ class MultiThreadIsolation(ThreadCase):
                 self.assertIsNone(loom.running_info(loom.Thread(str(self.root))))
             finally:
                 fcntl.flock(reader.fileno(), fcntl.LOCK_UN)
+
+    def test_thread_gb_validation_and_zero_overhead_when_disabled(self):
+        self.assertIn("# thread_gb =", loom.CONFIG_TEMPLATE)
+        self.assertEqual(loom.Thread(str(self.root)).config()["resources"]["thread_gb"], 0)
+
+        for bad in ("-1", "-0.5", "true", "false", '"10"', "nan", "inf", "-inf"):
+            (self.root / "loom.toml").write_text(f"[resources]\nthread_gb = {bad}\n")
+            code, output = self.run_loom("seal")
+            self.assertEqual(code, 2, f"expected rejection for thread_gb={bad}, got {code}: {output}")
+            self.assertIn("resources.thread_gb", output)
+
+        for good in ("0", "0.0", "0.5", "25"):
+            (self.root / "loom.toml").write_text(
+                f"[resources]\ndisk_clean_at = 101\ndisk_stop_at = 101\nthread_gb = {good}\n"
+            )
+            self.ok("seal")
+
+        # When thread_gb = 0 (unlimited), inspect() must not walk the folder via folder_size().
+        (self.root / "loom.toml").write_text(self.limits + "thread_gb = 0\n")
+        self.ok("seal")
+        with mock.patch.object(loom, "folder_size", side_effect=AssertionError("should not be called")):
+            self.assertIn("Within budget.", self.ok("check"))
+
+    def test_thread_gb_isolates_runaway_thread_without_affecting_siblings(self):
+        runaway = self.make_sibling("runaway")
+        healthy = self.make_sibling("healthy")
+        quota_cfg = "[resources]\ndisk_clean_at = 101\ndisk_stop_at = 101\nthread_gb = 10\n"
+        for folder in (runaway, healthy):
+            (folder / "loom.toml").write_text(quota_cfg)
+            self.ok("seal", "--home", str(folder))
+
+        sizes = {runaway.resolve(): 10 * 2 ** 30, healthy.resolve(): 1 * 2 ** 30}
+
+        def fake_size(path: Path) -> int:
+            return sizes.get(path.resolve(), 0)
+
+        with mock.patch.object(loom, "folder_size", side_effect=fake_size):
+            # Exact boundary (10.0 GB == 10 GB) is still within budget.
+            self.assertIn("Within budget.", self.ok("check", "--home", str(runaway)))
+
+            # Exceeding the limit hits ONLY runaway, leaving healthy completely unaffected.
+            sizes[runaway.resolve()] = 12 * 2 ** 30
+            self.no("check", "--home", str(runaway), says="This thread uses 12.0 GB; the limit is 10 GB")
+            self.assertIn("This cycle: clean up", self.ok("brief", "--home", str(runaway)))
+            self.assertIn("Thread 12.0 GB of 10 GB: over limit", self.ok("status", "--home", str(runaway)))
+
+            healthy_check = self.ok("check", "--home", str(healthy))
+            self.assertIn("Within budget.", healthy_check)
+            self.assertIn("thread 1.0 GB of 10 GB", healthy_check)
+            self.assertIn("This cycle: one step of work", self.ok("brief", "--home", str(healthy)))
+            self.assertIn("Thread 1.0 GB of 10 GB: fine", self.ok("status", "--home", str(healthy)))
+            (healthy / "STATE.md").write_text(STATE.format(next="Step 2 on healthy.", asks="Nothing."))
+            self.ok("done", "--home", str(healthy), "principle", "Healthy thread progresses normally.")
+
+            listing = self.ok("threads", str(runaway), str(healthy))
+            runaway_block, healthy_block = listing.split("healthy:", 1)
+            self.assertIn("This thread uses 12.0 GB; the limit is 10 GB", runaway_block)
+            self.assertNotIn("the limit is 10 GB", healthy_block)
+
+            # On runaway, principle/detail/stepback/finished AND no-op cleanup are all refused.
+            (runaway / "STATE.md").write_text(
+                STATE.format(next="Step 2 on runaway.", asks="Dataset is 12 GB; can we raise thread_gb?")
+            )
+            for kind in ("principle", "detail", "stepback", "finished", "cleanup"):
+                self.no("done", "--home", str(runaway), kind, f"Attempted {kind} while over quota.",
+                        says="the limit is 10 GB")
+
+            # A thread that truly cannot shrink below thread_gb can still pause via `waiting`.
+            self.ok("done", "--home", str(runaway), "waiting", "Need higher thread_gb quota for dataset.")
+
+            # Once space is actually freed under 10 GB, `done cleanup` succeeds and work resumes.
+            sizes[runaway.resolve()] = 8 * 2 ** 30
+            self.ok("done", "--home", str(runaway), "cleanup", "Deleted old checkpoints to get under 10 GB.")
+            self.assertIn("Within budget.", self.ok("check", "--home", str(runaway)))
+            self.assertIn("This cycle: one step of work", self.ok("brief", "--home", str(runaway)))
+
+    def test_thread_gb_real_files_stops_noncompliant_run_and_supports_auto_clean_scratch(self):
+        # Fractional thread_gb (~10 KB) lets real subprocesses test quota enforcement with tiny files.
+        tiny_gb = 10240 / (2 ** 30)
+        (self.root / "loom.toml").write_text(
+            f"[resources]\ndisk_clean_at = 101\ndisk_stop_at = 101\nthread_gb = {tiny_gb:.12f}\n"
+        )
+        self.ok("seal")
+        keep = self.root / "model.py"
+        keep.write_text("x = 1\n")
+        junk = self.root / "scratch" / "big.tmp"
+        junk.write_bytes(b"0" * 24576)
+
+        # Without auto_clean_scratch, a non-compliant agent cannot close cleanup/principle -> run stops.
+        stubborn = self.root.parent / f"stubborn_{self.root.name}.py"
+        stubborn.write_text(
+            "import pathlib, subprocess, sys\n"
+            "pathlib.Path('STATE.md').write_text('# State\\n\\n## Big picture\\nOk.\\n\\n"
+            "## Next\\nStep 2.\\n\\n## Waiting on the researcher\\nNothing.\\n')\n"
+            "r1 = subprocess.run([sys.executable, sys.argv[1], 'done', 'principle', 'Ignored quota limit.'], "
+            "capture_output=True)\n"
+            "r2 = subprocess.run([sys.executable, sys.argv[1], 'done', 'cleanup', 'Fake cleanup attempt.'], "
+            "capture_output=True)\n"
+            "assert r1.returncode == 1 and r2.returncode == 1\n"
+        )
+        self.addCleanup(stubborn.unlink, missing_ok=True)
+        code, output = self.run_loom(
+            "run", "--pause", "0", "--max-cycles", "3", "--",
+            sys.executable, str(stubborn), str(SCRIPT),
+        )
+        self.assertEqual(code, 1, output)
+        self.assertIn("three times without closing a cycle", output)
+        self.assertTrue(junk.exists())
+
+        # A compliant agent sees the cleanup brief, removes scratch/big.tmp, and closes cleanup.
+        cleaner = self.root.parent / f"cleaner_{self.root.name}.py"
+        cleaner.write_text(
+            "import pathlib, subprocess, sys\n"
+            "brief = subprocess.run([sys.executable, sys.argv[1], 'brief'], capture_output=True, text=True).stdout\n"
+            "assert 'This cycle: clean up' in brief and 'the limit is' in brief, brief\n"
+            "pathlib.Path('scratch/big.tmp').unlink()\n"
+            "subprocess.run([sys.executable, sys.argv[1], 'done', 'cleanup', 'Deleted big temp file in scratch.'], "
+            "check=True, capture_output=True)\n"
+        )
+        self.addCleanup(cleaner.unlink, missing_ok=True)
+        code_clean, out_clean = self.run_loom(
+            "run", "--pause", "0", "--max-cycles", "1", "--",
+            sys.executable, str(cleaner), str(SCRIPT),
+        )
+        self.assertEqual(code_clean, 0, out_clean)
+        self.assertFalse(junk.exists())
+        self.assertEqual(loom.Thread(str(self.root)).cycles()[-1]["kind"], "cleanup")
+
+        # With auto_clean_scratch = true, loom run empties scratch/, drops under thread_gb, and works.
+        junk.write_bytes(b"0" * 24576)
+        (self.root / "loom.toml").write_text(
+            f"[resources]\ndisk_clean_at = 101\ndisk_stop_at = 101\n"
+            f"thread_gb = {tiny_gb:.12f}\nauto_clean_scratch = true\n"
+        )
+        self.ok("seal")
+        agent = self.make_agent()
+        code2, output2 = self.run_loom(
+            "run", "--pause", "0", "--max-cycles", "1", "--",
+            sys.executable, str(agent), str(SCRIPT), "work",
+        )
+        self.assertEqual(code2, 0, output2)
+        self.assertIn("auto-cleaned scratch/", output2)
+        self.assertFalse(junk.exists())
+        self.assertTrue(keep.exists())
+        self.assertEqual(loom.Thread(str(self.root)).cycles()[-1]["kind"], "principle")
 
 
 class HeterogeneousAgentsAndSwitching(ThreadCase):

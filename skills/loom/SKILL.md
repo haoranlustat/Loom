@@ -125,8 +125,9 @@ loom run --agent sonnet@claude,codex,deepseek --stepback-agent opus@claude
 ```
 
 To run several threads without interference, each thread acquires an exclusive lock
-(`.loom/run.lock`), isolates its own `scratch/`, and can be pinned to a GPU and run in
-the background (`--gpu 0 --bg` sets `CUDA_VISIBLE_DEVICES=0` and logs to `.loom/run.log`).
+(`.loom/run.lock`), isolates its own `scratch/` (with optional `thread_gb` disk limit),
+and can be pinned to a GPU and run in the background (`--gpu 0 --bg` sets
+`CUDA_VISIBLE_DEVICES=0` and logs to `.loom/run.log`).
 
 `loom run` stops after `--max-cycles` (default 20), `--hours`, or per-cycle `--timeout`,
 when the thread is `finished` or `waiting`, when the disk reaches its stop mark, when

@@ -143,6 +143,7 @@ DEFAULTS = {
     "resources": {
         "disk_clean_at": 80,
         "disk_stop_at": 90,
+        "thread_gb": 0,
         "scratch": "scratch",
         "gpu": "",
         "auto_clean_scratch": False,
@@ -199,8 +200,9 @@ timeout_seconds = 1800  # kill a hung cycle after 30 minutes (0 = no limit)
 disk_clean_at = 80  # percent full: the next cycle may only clean up
 disk_stop_at = 90   # percent full: `loom run` stops
 scratch = "scratch" # temporary files go here and may be deleted at any time
+# thread_gb = 50    # optional: per-thread folder size limit in GB (0 = unlimited)
 # gpu = "0"         # optional: pin this thread to GPU 0 (sets CUDA_VISIBLE_DEVICES)
-# auto_clean_scratch = false  # set true to auto-empty scratch/ if disk hits disk_stop_at
+# auto_clean_scratch = false  # set true to auto-empty scratch/ if disk or thread_gb hits limit
 
 # Optional per-role agent defaults (always overridable by CLI `--agent`).
 # [agents]
@@ -254,7 +256,12 @@ While you work:
 When the step is done, rewrite STATE.md (the new "Next"; "Big picture" if it
 changed), then close the cycle with
     {loom} done principle "<one sentence: how this moved toward the goal>"
-or  {loom} done detail "<the same>\""""
+or  {loom} done detail "<the same>"
+If the charter's "Done when" is now met, close with
+    {loom} done finished "<what shows it>"
+Only if nothing at all can move until the researcher answers, write the question
+under "Waiting on the researcher" in STATE.md and close with
+    {loom} done waiting "<what you need>\""""
 
 RUN_PROMPT = (
     "You are working on one research thread managed by Loom. In this folder, do the "
@@ -494,6 +501,7 @@ def _validate_config(config: dict) -> None:
     stop_at = _req_int("resources", "disk_stop_at", resources.get("disk_stop_at"), 1)
     if stop_at < clean_at:
         raise LoomError(f"{CONFIG}: resources.disk_stop_at must be >= resources.disk_clean_at")
+    _req_num("resources", "thread_gb", resources.get("thread_gb"), 0)
     if not isinstance(resources.get("auto_clean_scratch"), bool):
         raise LoomError(f"{CONFIG}: resources.auto_clean_scratch must be true or false")
     gpu_val = resources.get("gpu", "")
@@ -650,6 +658,8 @@ def inspect(thread: Thread) -> dict:
     config = thread.config()
     budget, scratch = config["budget"], config["resources"]["scratch"]
     sealed = thread.seal()
+    cycles = thread.cycles()
+    is_finished = bool(cycles and cycles[-1].get("kind") == "finished")
     blocking, budget_problems, disk_problems = [], [], []
     if sealed == "unsealed":
         blocking.append(f"{CHARTER} is not sealed. The researcher fills it in and runs `loom seal`.")
@@ -667,15 +677,18 @@ def inspect(thread: Thread) -> dict:
                                f"{budget['depth']}. Flatten them.")
     state = thread.text(STATE)
     lines = len(state.splitlines())
+    next_problem = None
     if not state.strip():
         blocking.append(f"{STATE} is missing. Write it: Big picture, Next, Waiting on the researcher.")
     elif blank(sections(state).get("next")):
-        blocking.append(f'{STATE} has nothing under "## Next". Write the one next step.')
+        next_problem = f'{STATE} has nothing under "## Next". Write the one next step.'
+        if not is_finished:
+            blocking.append(next_problem)
     if lines > budget["state_lines"]:
         budget_problems.append(f"{STATE} is {lines} lines; the limit is {budget['state_lines']}. "
                                "Rewrite it shorter: keep what the next cycle needs, drop the history.")
     used, free = disk(thread.root)
-    cleaned_at = max((c.get("disk", 0) for c in thread.cycles() if c["kind"] == "cleanup"),
+    cleaned_at = max((c.get("disk", 0) for c in cycles if c.get("kind") == "cleanup"),
                      default=-1)  # a clean-up is asked for again only once the disk is fuller
     if used >= config["resources"]["disk_stop_at"]:
         disk_problems.append(f"The disk is {used}% full. Stop writing. Free space now, starting "
@@ -683,19 +696,36 @@ def inspect(thread: Thread) -> dict:
     elif used >= config["resources"]["disk_clean_at"] and used > cleaned_at:
         disk_problems.append(f"The disk is {used}% full. Free space before any other work, starting "
                              f"with {scratch}/.")
+    thread_gb = float(config["resources"]["thread_gb"])
+    thread_bytes = None
+    thread_quota_problem = None
+    if thread_gb > 0:
+        thread_bytes = folder_size(thread.root)
+        if thread_bytes > thread_gb * 2 ** 30:
+            thread_quota_problem = (
+                f"This thread uses {human(thread_bytes)}; the limit is {thread_gb:g} GB. "
+                f"Delete files before any other work, starting with {scratch}/."
+            )
+            disk_problems.append(thread_quota_problem)
     untidy = budget_problems + disk_problems
     facts = (f"{len(files)} of {budget['files']} files, {depth} of {budget['depth']} folder "
              f"levels, {STATE} {lines} of {budget['state_lines']} lines, disk {used}% full "
              f"({human(free)} free)")
+    if thread_bytes is not None:
+        facts += f", thread {human(thread_bytes)} of {thread_gb:g} GB"
     return {
         "sealed": sealed,
         "blocking": blocking,
+        "next_problem": next_problem,
         "budget_problems": budget_problems,
         "disk_problems": disk_problems,
+        "thread_quota_problem": thread_quota_problem,
         "untidy": untidy,
         "facts": facts,
         "disk": used,
         "stop_at": config["resources"]["disk_stop_at"],
+        "thread_bytes": thread_bytes,
+        "thread_gb": thread_gb,
     }
 
 
@@ -821,7 +851,12 @@ def cmd_done(args) -> int:
     refusal = []
     if len(note.split()) < 3:
         refusal.append("Say in one sentence how this cycle moved toward the goal.")
-    refusal += report["blocking"]
+    if kind == "finished":
+        refusal += [p for p in report["blocking"] if p != report["next_problem"]]
+    else:
+        refusal += report["blocking"]
+        if report["next_problem"] and report["next_problem"] not in refusal:
+            refusal.append(report["next_problem"])
     if kind in WORK:
         refusal += report["untidy"]
         if due:
@@ -829,12 +864,14 @@ def cmd_done(args) -> int:
                            "close it with `loom done stepback`.")
     elif kind == "cleanup":
         refusal += report["budget_problems"]
+        if report["thread_quota_problem"]:
+            refusal.append(report["thread_quota_problem"])
     elif kind in ("stepback", "finished"):
         refusal += report["untidy"]
     cycles = thread.cycles()
     previous = cycles[-1].get("next") if cycles else \
         hashlib.sha256(flat(sections(STATE_TEMPLATE)["next"]).encode()).hexdigest()[:12]
-    if kind in (*WORK, "stepback") and next_step(thread) == previous:
+    if kind in (*WORK, "stepback") and not report["next_problem"] and next_step(thread) == previous:
         refusal.append(f'"## Next" in {STATE} is the same as before this cycle. Write the step '
                        "that comes after this one, so the next cycle can start without you.")
     if kind == "waiting" and blank(sections(thread.text(STATE)).get("waiting on the researcher")):
@@ -863,13 +900,18 @@ def cmd_status(args) -> int:
         root = Thread(args.home).root
     except LoomError:
         root = Path(args.home or ".").expanduser().resolve()
-    config = Thread(str(root)).config() if (root / CHARTER).is_file() else DEFAULTS
+    has_thread = (root / CHARTER).is_file()
+    config = Thread(str(root)).config() if has_thread else DEFAULTS
     limits = config["resources"]
     used, free = disk(root)
     note = "stop writing" if used >= limits["disk_stop_at"] else \
         "clean up first" if used >= limits["disk_clean_at"] else "fine"
     print(f"Disk   {used}% full, {human(free)} free: {note} "
           f"(clean at {limits['disk_clean_at']}%, stop at {limits['disk_stop_at']}%)")
+    if has_thread and limits["thread_gb"] > 0:
+        sz = folder_size(root)
+        qnote = "over limit" if sz > limits["thread_gb"] * 2 ** 30 else "fine"
+        print(f"Thread {human(sz)} of {limits['thread_gb']:g} GB: {qnote}")
     found = gpus()
     for line in gpu_lines(found) or ["GPU    none found"]:
         print(line)
@@ -918,7 +960,9 @@ def describe(thread: Thread, live: dict | None = None) -> list[str]:
     if last:
         via = f" [{last['agent']}]" if last.get("agent") else ""
         out.append(f"  last  {clip(last['note'], 110)}{via}")
-    out.append(f"  next  {first_line(state.get('next'))}")
+    next_line = first_line(state.get("next"))
+    if next_line or not (last and last["kind"] == "finished"):
+        out.append(f"  next  {next_line}")
     asks = state.get("waiting on the researcher")
     if not blank(asks):
         out += [f"  asks  {line.strip(' -*')}" for line in asks.splitlines() if line.strip(" -*")]
@@ -1138,6 +1182,13 @@ def cmd_run(args) -> int:
                             extra = f" ({config['resources']['scratch']}/ holds {human(sz)}.)"
                     say(f"stopped: the disk is {report['disk']}% full. Free space, then run again.{extra}")
                     return 1
+            if report["thread_quota_problem"] and config["resources"].get("auto_clean_scratch"):
+                scratch_dir = thread.root / config["resources"]["scratch"]
+                if scratch_dir.is_dir():
+                    freed = clean_scratch(thread)
+                    if freed:
+                        say(f"auto-cleaned {config['resources']['scratch']}/ ({human(freed)} freed).")
+                        report = inspect(thread)
             if args.hours and time.monotonic() - started > args.hours * 3600:
                 say(f"stopped: {args.hours:g} hours are up.")
                 return 0
