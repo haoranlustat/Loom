@@ -150,7 +150,8 @@ def default_pool_dir(start: Path | None = None) -> Path:
 
 def _open_lockfile(path: Path):
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o666)
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(str(path), flags, 0o666)
     try:
         os.set_inheritable(fd, False)
         return os.fdopen(fd, "r+", encoding="utf-8")
@@ -227,10 +228,15 @@ class GpuPool:
     def __init__(self, gpu_ids: list[str], pool_dir: Path):
         if not gpu_ids:
             raise PoolError("GPU pool is empty; specify --gpu-pool (or LOOM_GPU_POOL / resources.gpu_pool)")
+        deduped: list[str] = []
+        seen: set[str] = set()
         for gid in gpu_ids:
             if not _valid_gpu_id(gid):
                 raise PoolError(f"invalid GPU ID in pool: {gid!r}")
-        self.gpu_ids = list(gpu_ids)
+            if gid not in seen:
+                seen.add(gid)
+                deduped.append(gid)
+        self.gpu_ids = deduped
         self.pool_dir = pool_dir
 
     def _lock_path(self, gpu_id: str) -> Path:
@@ -359,7 +365,7 @@ class GpuPool:
         wait_deadline = (time.monotonic() + wait_timeout) if wait_timeout and wait_timeout > 0 else None
         waited = False
         cached_info: list[dict] | None = None
-        cached_at = -1.0
+        cached_at: float | None = None
         info_ttl = 2.0
         cur_poll = max(0.01, float(poll_interval))
         max_poll = max(cur_poll, 1.5)
@@ -370,7 +376,7 @@ class GpuPool:
                 return None
             if gpus_info_fn is not None:
                 now_mono = time.monotonic()
-                if cached_at < 0 or (now_mono - cached_at) >= info_ttl:
+                if cached_at is None or (now_mono - cached_at) >= info_ttl:
                     cached_info = gpus_info_fn()
                     cached_at = time.monotonic()
             lease = self.try_acquire(count, meta, gpus_info=cached_info)

@@ -508,6 +508,7 @@ def handle_pre_tool_use(payload: dict) -> tuple[int, str]:
                 "Free disk space before writing files."
             )
 
+        ignored_dirs = loom._normalized_ignores(config)
         for raw_target in targets:
             try:
                 cand = Path(raw_target).expanduser()
@@ -520,7 +521,10 @@ def handle_pre_tool_use(payload: dict) -> tuple[int, str]:
             rel_posix = rel.as_posix()
             if rel_posix.lower() == "state.md":
                 continue
-            if rel.parts and (rel.parts[0] == scratch_name or rel.parts[0] in config["ignore"]):
+            if rel.parts and (
+                rel.parts[0] == scratch_name
+                or any(Path(*rel.parts[:i]).as_posix() in ignored_dirs for i in range(1, len(rel.parts) + 1))
+            ):
                 continue
             if mode == "stepback" and loom.is_code_file(root, rel):
                 return 0, _deny_json(

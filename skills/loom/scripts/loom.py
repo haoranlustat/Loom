@@ -120,7 +120,8 @@ def atomic_write(path: Path, text: str) -> None:
 
 def _open_lockfile(path: Path):
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o666)
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(str(path), flags, 0o666)
     try:
         os.set_inheritable(fd, False)
         return os.fdopen(fd, "r+", encoding="utf-8")
@@ -850,10 +851,11 @@ def _file_fingerprint(path: Path, cache_dir: Path | None = None) -> dict:
     return {"sha256": sha, "bytes": size, "lines": lines}
 
 
-def _ignored_folder_bytes(
-    thread: Thread, config: dict, max_entries: int = MAX_IGNORED_SCAN_ENTRIES,
-) -> tuple[int, bool]:
-    """Measure bytes inside configured `ignore` folders (excluding scratch), bounded for speed."""
+def _ignored_folder_stats(
+    thread: Thread, config: dict, max_entries: int | None = None,
+) -> tuple[dict[str, int | None], int, bool]:
+    """Measure each configured `ignore` folder independently (excluding scratch), bounded per folder."""
+    limit = MAX_IGNORED_SCAN_ENTRIES if max_entries is None else max_entries
     root_resolved = thread.root.resolve()
     scratch_norm = Path(config["resources"]["scratch"].strip()).as_posix()
     raw_paths: list[Path] = []
@@ -876,10 +878,7 @@ def _ignored_folder_bytes(
             continue
         selected.append(rel)
 
-    total = 0
-    seen_inodes: set[tuple[int, int]] = set()
-    entries_seen = 0
-    stack: list[Path] = []
+    folders: dict[str, int | None] = {}
     for rel in selected:
         cand = thread.root / rel
         if cand.is_symlink() or not cand.is_dir():
@@ -890,34 +889,98 @@ def _ignored_folder_bytes(
             continue
         if resolved == root_resolved or not resolved.is_relative_to(root_resolved):
             continue
-        stack.append(cand)
+        folder_total = 0
+        seen_inodes: set[tuple[int, int]] = set()
+        entries_seen = 0
+        capped = False
+        stack: list[Path] = [cand]
+        while stack and not capped:
+            cur_dir = stack.pop()
+            try:
+                with os.scandir(cur_dir) as it:
+                    for entry in it:
+                        entries_seen += 1
+                        if entries_seen > limit:
+                            capped = True
+                            break
+                        try:
+                            if entry.is_symlink():
+                                continue
+                            if entry.is_dir(follow_symlinks=False):
+                                stack.append(Path(entry.path))
+                                continue
+                            st = entry.stat(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        if st.st_nlink > 1:
+                            key = (st.st_dev, st.st_ino)
+                            if key in seen_inodes:
+                                continue
+                            seen_inodes.add(key)
+                        folder_total += st.st_size
+            except OSError:
+                continue
+        folders[rel.as_posix()] = None if capped else folder_total
 
-    while stack:
-        cur_dir = stack.pop()
-        try:
-            with os.scandir(cur_dir) as it:
-                for entry in it:
-                    entries_seen += 1
-                    if entries_seen > max_entries:
-                        return total, True
-                    try:
-                        if entry.is_symlink():
-                            continue
-                        if entry.is_dir(follow_symlinks=False):
-                            stack.append(Path(entry.path))
-                            continue
-                        st = entry.stat(follow_symlinks=False)
-                    except OSError:
-                        continue
-                    if st.st_nlink > 1:
-                        key = (st.st_dev, st.st_ino)
-                        if key in seen_inodes:
-                            continue
-                        seen_inodes.add(key)
-                    total += st.st_size
-        except OSError:
-            continue
-    return total, False
+    total = sum(v for v in folders.values() if v is not None)
+    any_capped = any(v is None for v in folders.values())
+    return folders, total, any_capped
+
+
+def _ignored_folder_bytes(
+    thread: Thread, config: dict, max_entries: int | None = None,
+) -> tuple[int, bool]:
+    """Measure bytes inside configured `ignore` folders (excluding scratch), bounded per folder."""
+    _, total, any_capped = _ignored_folder_stats(thread, config, max_entries=max_entries)
+    return total, any_capped
+
+
+def _ignored_grew(base: dict, cur: dict) -> bool:
+    base_folders = base.get("ignored_folders")
+    cur_folders = cur.get("ignored_folders")
+    if isinstance(base_folders, dict) and isinstance(cur_folders, dict):
+        for rel, cur_sz in cur_folders.items():
+            if cur_sz is None:
+                continue
+            if rel in base_folders:
+                base_sz = base_folders[rel]
+                if base_sz is None:
+                    continue
+                if cur_sz > base_sz:
+                    return True
+            elif cur_sz > 0:
+                return True
+        return False
+    if "ignored_bytes" in base and "ignored_bytes" in cur:
+        return (
+            not cur.get("ignored_capped")
+            and not base.get("ignored_capped")
+            and cur["ignored_bytes"] > base["ignored_bytes"]
+        )
+    return False
+
+
+def _ignored_shrank(prev: dict, cur: dict) -> bool:
+    prev_folders = prev.get("ignored_folders")
+    cur_folders = cur.get("ignored_folders")
+    if isinstance(prev_folders, dict) and isinstance(cur_folders, dict):
+        prev_cmp = 0
+        cur_cmp = 0
+        for rel in set(prev_folders) | set(cur_folders):
+            p_val = prev_folders.get(rel, 0)
+            c_val = cur_folders.get(rel, 0)
+            if p_val is None or c_val is None:
+                continue
+            prev_cmp += int(p_val)
+            cur_cmp += int(c_val)
+        return cur_cmp < prev_cmp
+    if "ignored_bytes" in prev and "ignored_bytes" in cur:
+        return (
+            not cur.get("ignored_capped")
+            and not prev.get("ignored_capped")
+            and cur["ignored_bytes"] < prev["ignored_bytes"]
+        )
+    return False
 
 
 def take_snapshot(thread: Thread, report: dict | None = None, *, cache_text: bool = False) -> dict:
@@ -947,7 +1010,7 @@ def take_snapshot(thread: Thread, report: dict | None = None, *, cache_text: boo
         if scratch_dir.is_dir() and not scratch_dir.is_symlink()
         else 0
     )
-    ignored_bytes, ignored_capped = _ignored_folder_bytes(thread, config)
+    ignored_folders, ignored_bytes, ignored_capped = _ignored_folder_stats(thread, config)
     if report is not None and "disk_free" in report:
         used, free = report["disk"], report["disk_free"]
     elif report is not None:
@@ -970,6 +1033,7 @@ def take_snapshot(thread: Thread, report: dict | None = None, *, cache_text: boo
         "total_bytes": total_bytes,
         "state_lines": state_lines,
         "scratch_bytes": scratch_bytes,
+        "ignored_folders": ignored_folders,
         "ignored_bytes": ignored_bytes,
         "ignored_capped": ignored_capped,
         "thread_bytes": thread_bytes,
@@ -1125,11 +1189,7 @@ def diff_snapshots(prev: dict, cur: dict, thread: Thread | None = None) -> dict:
         reduced.append("smaller code")
     if cur.get("scratch_bytes", 0) < prev.get("scratch_bytes", 0):
         reduced.append("smaller scratch/")
-    if (
-        not cur.get("ignored_capped")
-        and not prev.get("ignored_capped")
-        and cur.get("ignored_bytes", 0) < prev.get("ignored_bytes", 0)
-    ):
+    if _ignored_shrank(prev, cur):
         reduced.append("less ignored data")
     if cur.get("thread_bytes") is not None and prev.get("thread_bytes") is not None \
             and cur["thread_bytes"] < prev["thread_bytes"]:
@@ -1272,9 +1332,13 @@ def auto_commit_cycle(
             if not paths:
                 return
             if has_head:
-                _git(toplevel, ["reset", "-q", "--", *paths])
+                res = _git(toplevel, ["reset", "-q", "--", *paths])
+                if res.returncode != 0:
+                    _git(toplevel, ["reset", "-q"])
             else:
-                _git(toplevel, ["rm", "--cached", "-q", "--", *paths])
+                res = _git(toplevel, ["rm", "--cached", "-r", "--ignore-unmatch", "-q", "--", *paths])
+                if res.returncode != 0:
+                    _git(toplevel, ["read-tree", "--empty"])
 
         try:
             has_head = _git(toplevel, ["rev-parse", "--verify", "HEAD"]).returncode == 0
@@ -1344,9 +1408,14 @@ def auto_commit_cycle(
             ]
             if thread_prefix != Path("."):
                 for sp in staged_paths:
-                    try:
-                        Path(sp).relative_to(thread_prefix)
-                    except ValueError:
+                    sp_path = Path(sp)
+                    outside = ".." in sp_path.parts
+                    if not outside:
+                        try:
+                            sp_path.relative_to(thread_prefix)
+                        except ValueError:
+                            outside = True
+                    if outside:
                         _unstage(list(dict.fromkeys([*stage_repo_paths, *staged_paths])))
                         return None, f"auto_commit aborted: staged path outside thread ({sp})"
 
@@ -1672,11 +1741,7 @@ def cmd_done(args) -> int:
                     f"Cleanup cannot move or add files into {config['resources']['scratch']}/; "
                     "delete or merge files instead."
                 )
-            elif (
-                not cur_snap.get("ignored_capped")
-                and not base_for_cleanup.get("ignored_capped")
-                and cur_snap.get("ignored_bytes", 0) > base_for_cleanup.get("ignored_bytes", 0)
-            ):
+            elif _ignored_grew(base_for_cleanup, cur_snap):
                 refusal.append(
                     "Cleanup cannot move or add files into ignored folders; "
                     "delete or merge files instead."
@@ -1738,11 +1803,17 @@ def cmd_done(args) -> int:
         else:
             verified = True
     if refusal:
-        if report["untidy"] and (
-            kind != "cleanup"
-            or prev_snap is None
-            or bool(report["budget_problems"] or report["thread_quota_problem"])
-        ):
+        allow_baseline = True
+        if kind == "cleanup" and prev_snap is not None:
+            if not (report["budget_problems"] or report["thread_quota_problem"]):
+                allow_baseline = False
+            elif (
+                cur_snap.get("scratch_bytes", 0) > prev_snap.get("scratch_bytes", 0)
+                or _ignored_grew(prev_snap, cur_snap)
+                or bool(diff and diff.get("added_child_threads"))
+            ):
+                allow_baseline = False
+        if report["untidy"] and allow_baseline:
             ensure_cleanup_baseline(thread, cur_snap)
         print("Not recorded.")
         for line in refusal:
@@ -1750,25 +1821,37 @@ def cmd_done(args) -> int:
         return 1
 
     commit_sha, commit_warn = None, None
+    initial_cycle_count = len(cycles)
     done_lock = thread.store / "done.lock"
     with _open_lockfile(done_lock) as done_handle:
         fcntl.flock(done_handle.fileno(), fcntl.LOCK_EX)
         try:
             cycles = thread.cycles()
             number = len(cycles) + 1
+            snap_to_save = cur_snap
+            diff_to_record = diff
+            disk_to_record = report["disk"]
+            if len(cycles) != initial_cycle_count:
+                prev_now = load_snapshot(thread)
+                snap_to_save = take_snapshot(thread, cache_text=True)
+                diff_to_record = (
+                    diff_snapshots(prev_now, snap_to_save, thread=thread)
+                    if prev_now is not None else None
+                )
+                disk_to_record = snap_to_save["disk"]
             entry = {"n": number, "ts": now(), "kind": kind, "note": note,
-                     "disk": report["disk"], "next": next_step(thread)}
-            if diff is not None:
+                     "disk": disk_to_record, "next": next_step(thread)}
+            if diff_to_record is not None:
                 entry["diff"] = {
-                    "added": diff["added"],
-                    "removed": diff["removed"],
-                    "modified": diff["modified"],
-                    "code_changed": diff["code_changed"],
-                    "loc_delta": diff["loc_delta"],
-                    "lines_added": diff["lines_added"],
-                    "lines_deleted": diff["lines_deleted"],
-                    "bytes_delta": diff["bytes_delta"],
-                    "state_delta": diff["state_delta"],
+                    "added": diff_to_record["added"],
+                    "removed": diff_to_record["removed"],
+                    "modified": diff_to_record["modified"],
+                    "code_changed": diff_to_record["code_changed"],
+                    "loc_delta": diff_to_record["loc_delta"],
+                    "lines_added": diff_to_record["lines_added"],
+                    "lines_deleted": diff_to_record["lines_deleted"],
+                    "bytes_delta": diff_to_record["bytes_delta"],
+                    "state_delta": diff_to_record["state_delta"],
                 }
             else:
                 entry["diff"] = {"baseline_missing": True}
@@ -1784,7 +1867,7 @@ def cmd_done(args) -> int:
                 if commit_sha:
                     entry["commit"] = commit_sha
             append_jsonl(thread.store / "cycles.jsonl", entry)
-            save_snapshot(thread, cur_snap)
+            save_snapshot(thread, snap_to_save)
             clear_cleanup_baseline(thread)
         finally:
             fcntl.flock(done_handle.fileno(), fcntl.LOCK_UN)

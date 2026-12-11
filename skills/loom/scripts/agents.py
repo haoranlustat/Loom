@@ -206,7 +206,8 @@ def _cooldown_lock_path(path: Path) -> Path:
 
 def _open_lockfile(path: Path):
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o666)
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(str(path), flags, 0o666)
     try:
         os.set_inheritable(fd, False)
         return os.fdopen(fd, "r+", encoding="utf-8")
@@ -254,6 +255,16 @@ def _finite_number(value) -> float | None:
     return num if math.isfinite(num) else None
 
 
+def _safe_hits(value, default: int = 0) -> int:
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return parsed if parsed >= 0 else default
+
+
 def active_cooldowns(now_ts: float | None = None) -> dict[str, dict]:
     """Return currently active (unexpired) provider cooldowns with remaining seconds."""
     path = cooldown_path()
@@ -271,7 +282,7 @@ def active_cooldowns(now_ts: float | None = None) -> dict[str, dict]:
             active[provider] = {
                 "until": until,
                 "remaining": rem,
-                "hits": int(entry.get("hits", 1) or 1),
+                "hits": max(1, _safe_hits(entry.get("hits"), 1)),
                 "reason": str(entry.get("reason", "")),
                 "by_thread": str(entry.get("by_thread") or entry.get("by") or ""),
             }
@@ -317,7 +328,7 @@ def record_cooldown(
                 if until_val is not None and (until_val + MAX_COOLDOWN_SECONDS) > ts:
                     pruned[k] = v
             prev_entry = pruned.get(provider, {})
-            prev_hits = int(prev_entry.get("hits", 0) or 0)
+            prev_hits = _safe_hits(prev_entry.get("hits"), 0)
             existing_until = _finite_number(prev_entry.get("until")) or 0.0
             env_override = _env_cooldown_override()
             explicit_secs = _finite_number(seconds) if seconds is not None else None
@@ -339,7 +350,8 @@ def record_cooldown(
                 elif env_override is not None:
                     duration = env_override
                 else:
-                    duration = min(MAX_COOLDOWN_SECONDS, BASE_COOLDOWN_SECONDS * (2 ** (hits - 1)))
+                    exp = min(max(0, hits - 1), 20)
+                    duration = min(MAX_COOLDOWN_SECONDS, BASE_COOLDOWN_SECONDS * (2 ** exp))
                 until = ts + duration
 
             pruned[provider] = {
@@ -623,21 +635,26 @@ def _reap_process_group(
     grace: float = 2.0,
 ) -> None:
     """Ensure every process in `pgid` (including orphaned grandchildren) exits."""
-    if pgid <= 0:
+    if pgid <= 0 or pgid == os.getpgrp():
         return
-    if not _pgid_alive(pgid, proc):
-        if proc is not None and proc.poll() is None:
+
+    def _reap_direct_proc() -> None:
+        if proc is None or proc.poll() is not None:
+            return
+        try:
+            proc.terminate()
+            proc.wait(timeout=max(0.1, grace))
+        except subprocess.TimeoutExpired:
             try:
-                proc.terminate()
-                proc.wait(timeout=max(0.1, grace))
-            except subprocess.TimeoutExpired:
-                try:
-                    proc.kill()
-                    proc.wait(timeout=1.0)
-                except (OSError, subprocess.TimeoutExpired):
-                    pass
-            except OSError:
+                proc.kill()
+                proc.wait(timeout=1.0)
+            except (OSError, subprocess.TimeoutExpired):
                 pass
+        except OSError:
+            pass
+
+    if not _pgid_alive(pgid, proc):
+        _reap_direct_proc()
         return
 
     try:
@@ -645,6 +662,9 @@ def _reap_process_group(
     except ProcessLookupError:
         if proc is not None:
             proc.poll()
+        return
+    except PermissionError:
+        _reap_direct_proc()
         return
     except OSError:
         if proc is not None and proc.poll() is None:
@@ -667,6 +687,14 @@ def _reap_process_group(
     except ProcessLookupError:
         if proc is not None:
             proc.poll()
+        return
+    except PermissionError:
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+                proc.wait(timeout=1.0)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
         return
     except OSError:
         if proc is not None and proc.poll() is None:
@@ -1185,6 +1213,22 @@ def _posix_shell() -> str:
     return "/bin/sh"
 
 
+def _same_inode_as_protected(target: Path, root: Path) -> str | None:
+    try:
+        target_st = target.stat()
+    except OSError:
+        return None
+    target_key = (target_st.st_dev, target_st.st_ino)
+    for name in ("CHARTER.md", "loom.toml"):
+        try:
+            prot_st = (root / name).stat()
+        except OSError:
+            continue
+        if target_key == (prot_st.st_dev, prot_st.st_ino):
+            return name
+    return None
+
+
 def _exec_tool(name: str, args: dict, cwd: Path, env: dict[str, str],
                cmd_timeout: float, *, track_pgids: list[int] | None = None) -> str:
     try:
@@ -1210,6 +1254,10 @@ def _exec_tool(name: str, args: dict, cwd: Path, env: dict[str, str],
                 or (parts_lower and parts_lower[0] == ".loom")
             ):
                 return f"error: {rel} is protected by Loom and cannot be edited directly."
+            if target.exists():
+                matched = _same_inode_as_protected(target, root_resolved)
+                if matched is not None:
+                    return f"error: {rel} points to protected {matched} and cannot be edited directly."
             if target == root_resolved or target.is_dir():
                 return f"error: cannot overwrite directory: {rel}"
             content = args.get("content")

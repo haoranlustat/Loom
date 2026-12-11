@@ -399,6 +399,9 @@ class TestDynamicGpuPoolAndPortfolio(V04Base):
                 if proc.poll() is None:
                     proc.kill()
                     proc.wait(timeout=5)
+                for stream in (proc.stdout, proc.stderr):
+                    if stream is not None:
+                        stream.close()
         finally:
             lock.release()
 
@@ -1820,6 +1823,216 @@ class TestAdversarialHardening(V04Base):
             rc = hooks_mod._run_hook_from_stdin("pre-tool-use")
         self.assertEqual(rc, 0)
         self.assertIn("failing open", err_buf.getvalue())
+
+    def test_review_regressions_baseline_poisoning_per_folder_cap_legacy_snap_and_edge_cases(self):
+        # 1. [G2] Refused `done cleanup` with smuggled scratch/ file must NOT poison cleanup_baseline.json.
+        t_poison = self.make_thread(
+            "t_poison",
+            config_text="[budget]\nfiles = 2\n[resources]\ndisk_clean_at = 101\ndisk_stop_at = 101\n",
+        )
+        (t_poison / "a.py").write_text("a = 1\n", encoding="utf-8")
+        (t_poison / "b.py").write_text("b = 2\n", encoding="utf-8")
+        self.ok("seal", "--home", str(t_poison))
+        (t_poison / "c.py").write_text("c = " + "x" * 200 + "\n", encoding="utf-8")
+        (t_poison / "d.py").write_text("d = 4\n", encoding="utf-8")
+        (t_poison / "c.py").rename(t_poison / "scratch" / "c.py")
+        self.set_state(t_poison)
+        c1, o1 = self.run_loom("done", "--home", str(t_poison), "cleanup", "Attempt 1 with smuggled scratch.")
+        self.assertEqual(c1, 1, o1)
+        self.assertFalse((t_poison / ".loom" / "cleanup_baseline.json").exists())
+        (t_poison / "d.py").unlink()
+        c2, o2 = self.run_loom("done", "--home", str(t_poison), "cleanup", "Attempt 2 keeping smuggled scratch.")
+        self.assertEqual(c2, 1, o2)
+        self.assertIn("scratch/", o2)
+
+        # 2. [G2] Legacy v0.4 snapshots without ignored_bytes/ignored_folders must not false-block cleanup.
+        t_leg = self.make_thread(
+            "t_legacy_snap",
+            config_text='ignore = ["data"]\n[budget]\nfiles = 1\n[resources]\ndisk_clean_at = 101\ndisk_stop_at = 101\n',
+        )
+        (t_leg / "a.py").write_text("a = 1\n", encoding="utf-8")
+        (t_leg / "data").mkdir()
+        (t_leg / "data" / "dataset.bin").write_bytes(b"0" * 4096)
+        self.ok("seal", "--home", str(t_leg))
+        snap_p = t_leg / ".loom" / "snapshot.json"
+        snap = json.loads(snap_p.read_text(encoding="utf-8"))
+        for k in ("ignored_folders", "ignored_bytes", "ignored_capped"):
+            snap.pop(k, None)
+        snap_p.write_text(json.dumps(snap) + "\n", encoding="utf-8")
+        (t_leg / "extra.py").write_text("e = 1\n", encoding="utf-8")
+        cb = loom.take_snapshot(loom.Thread(str(t_leg)))
+        for k in ("ignored_folders", "ignored_bytes", "ignored_capped"):
+            cb.pop(k, None)
+        (t_leg / ".loom" / "cleanup_baseline.json").write_text(json.dumps(cb) + "\n", encoding="utf-8")
+        (t_leg / "extra.py").unlink()
+        self.set_state(t_leg)
+        self.ok("done", "--home", str(t_leg), "cleanup", "Legitimately deleted extra.py with legacy snapshot.")
+
+        # 3. [G2] Per-folder cap: a huge venv/ must NOT blind smuggling into data/ or block freeing data/.
+        t_pf = self.make_thread(
+            "t_per_folder_cap",
+            config_text='ignore = ["data", "venv"]\n[budget]\nfiles = 1\n[resources]\ndisk_clean_at = 80\ndisk_stop_at = 95\n',
+        )
+        (t_pf / "a.py").write_text("a = 1\n", encoding="utf-8")
+        (t_pf / "data").mkdir()
+        (t_pf / "data" / "old.bin").write_bytes(b"D" * 4096)
+        (t_pf / "venv").mkdir()
+        for i in range(15):
+            (t_pf / "venv" / f"f{i}.py").write_text("x = 1\n", encoding="utf-8")
+        with mock.patch.object(loom, "MAX_IGNORED_SCAN_ENTRIES", 10):
+            self.ok("seal", "--home", str(t_pf))
+            (t_pf / "extra.py").write_text("smuggled = True\n", encoding="utf-8")
+            loom.ensure_cleanup_baseline(loom.Thread(str(t_pf)), loom.take_snapshot(loom.Thread(str(t_pf))))
+            (t_pf / "extra.py").rename(t_pf / "data" / "extra.py")
+            self.set_state(t_pf)
+            c_sm, o_sm = self.run_loom("done", "--home", str(t_pf), "cleanup", "Smuggled into data despite big venv.")
+            self.assertEqual(c_sm, 1, o_sm)
+            self.assertIn("ignored folders", o_sm)
+            # Delete smuggled file and old.bin on disk-only alarm -> passes even while venv/ is capped.
+            (t_pf / "data" / "extra.py").unlink()
+            (t_pf / "data" / "old.bin").unlink()
+            loom.disk = lambda path: (85, 10 * 2 ** 30)
+            self.ok("done", "--home", str(t_pf), "cleanup", "Freed data/old.bin despite capped venv.")
+            loom.disk = lambda path: (40, 100 * 2 ** 30)
+
+        # 4. [G1]/[G5] agents.py write_file blocks hardlinks to CHARTER.md and loom.toml.
+        t_hl = self.make_thread("t_api_hardlink")
+        os.link(t_hl / "CHARTER.md", t_hl / "charter_hl.md")
+        os.link(t_hl / "loom.toml", t_hl / "toml_hl.txt")
+        for alias in ("charter_hl.md", "toml_hl.txt"):
+            res_hl = agents_mod._exec_tool(
+                "write_file", {"path": alias, "content": "HACKED"}, t_hl, dict(os.environ), 5.0,
+            )
+            self.assertIn("protected", res_hl)
+        self.assertNotIn("HACKED", (t_hl / "CHARTER.md").read_text(encoding="utf-8"))
+        self.assertNotIn("HACKED", (t_hl / "loom.toml").read_text(encoding="utf-8"))
+
+        # 5. [C4] Corrupt or huge `hits` in cooldown.json must not raise ValueError or OverflowError.
+        cd_file = Path(os.environ["LOOM_COOLDOWN_FILE"])
+        cd_file.write_text(
+            json.dumps({"version": 1, "entries": {"openai": {"until": 5020.0, "hits": "bad"}}}),
+            encoding="utf-8",
+        )
+        self.assertEqual(agents_mod.active_cooldowns(now_ts=5000.0)["openai"]["hits"], 1)
+        self.assertAlmostEqual(agents_mod.record_cooldown("openai", now_ts=5000.0), 20.0, places=3)
+        cd_file.write_text(
+            json.dumps({"version": 1, "entries": {"openai": {"until": 4990.0, "hits": 5000}}}),
+            encoding="utf-8",
+        )
+        self.assertEqual(agents_mod.record_cooldown("openai", now_ts=5000.0), agents_mod.MAX_COOLDOWN_SECONDS)
+
+        # 6. [C3] Direct GpuPool(['0', '0']) deduplicates IDs rather than livelocking on try_acquire(2).
+        dup_pool = pool_mod.GpuPool(["0", "0"], Path(os.environ["LOOM_GPU_POOL_DIR"]) / "dup")
+        self.assertEqual(dup_pool.gpu_ids, ["0"])
+        with self.assertRaises(pool_mod.PoolError):
+            dup_pool.try_acquire(2, {"thread": "t"})
+
+        # 7. [C1] _reap_process_group guards against own PGID and returns promptly on PermissionError.
+        with mock.patch.object(agents_mod.os, "killpg") as m_killpg:
+            agents_mod._reap_process_group(os.getpgrp(), grace=1.0)
+            m_killpg.assert_not_called()
+        t_perm = time.monotonic()
+        with mock.patch.object(agents_mod.os, "killpg", side_effect=PermissionError("denied")):
+            agents_mod._reap_process_group(999999, grace=1.0)
+        self.assertLess(time.monotonic() - t_perm, 0.2)
+
+        # 8. [C1] _loop_anthropic also keeps background jobs alive mid-cycle and reaps them in finally.
+        t_anth = self.make_thread("t_anth_reap")
+        anth_pid_file = t_anth / "scratch" / "anth_bg.pid"
+        anth_spec = agents_mod.AgentSpec(
+            label="mock-anth", kind="api", provider="anthropic",
+            api_base="http://127.0.0.1:11434", api_model="claude-test", api_style="anthropic",
+        )
+        anth_turns = {"n": 0, "mid": ""}
+
+        def fake_anth_post(url, payload, headers, timeout):
+            anth_turns["n"] += 1
+            if anth_turns["n"] == 1:
+                cmd = (
+                    f"{sys.executable} -c "
+                    f"\"import os, pathlib, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                    f"pathlib.Path({str(anth_pid_file)!r}).write_text(str(os.getpid())); time.sleep(60)\" "
+                    "</dev/null >/dev/null 2>&1 & "
+                    f"{sys.executable} -c \"import pathlib, time; p=pathlib.Path({str(anth_pid_file)!r}); "
+                    "[time.sleep(0.02) for _ in range(100) if not (p.exists() and p.read_text().strip())]\""
+                )
+                return {"content": [{"type": "tool_use", "id": "u1", "name": "run_shell", "input": {"command": cmd}}]}
+            if anth_turns["n"] == 2:
+                cmd = (
+                    f"{sys.executable} -c \"import os, pathlib; "
+                    f"os.kill(int(pathlib.Path({str(anth_pid_file)!r}).read_text()), 0); print('ALIVE')\""
+                )
+                return {"content": [{"type": "tool_use", "id": "u2", "name": "run_shell", "input": {"command": cmd}}]}
+            for m in payload.get("messages", []):
+                if isinstance(m.get("content"), list):
+                    for blk in m["content"]:
+                        if blk.get("tool_use_id") == "u2":
+                            anth_turns["mid"] = str(blk.get("content", ""))
+            return {"content": [{"type": "text", "text": "done"}]}
+
+        with mock.patch.object(agents_mod, "_http_post_json", side_effect=fake_anth_post), \
+                contextlib.redirect_stdout(io.StringIO()):
+            res_anth = agents_mod._run_api(anth_spec, "work", t_anth, dict(os.environ), 10.0, lambda: False)
+        self.assertTrue(res_anth.ok)
+        self.assertIn("ALIVE", anth_turns["mid"])
+        anth_pid = int(anth_pid_file.read_text(encoding="utf-8").strip())
+        self.assertFalse(self._pid_alive(anth_pid))
+
+        # 9. [C5] Unborn-HEAD staged-outside-thread abort unstages cleanly despite non-indexed outside path.
+        repo_ub = self.root / "unborn_scoped"
+        repo_ub.mkdir()
+        subprocess.run(["git", "-C", str(repo_ub), "init"], check=True, capture_output=True)
+        t_ub = self.make_thread("unborn_scoped/sub_t", config_text=self.limits + "[cycle]\nauto_commit = true\n")
+        (t_ub / "ok.py").write_text("x = 1\n", encoding="utf-8")
+        real_run = subprocess.run
+
+        def fake_unborn_outside(cmd, *args, **kwargs):
+            if isinstance(cmd, list) and "diff" in cmd and "--cached" in cmd and "-z" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout=b"sub_t/ok.py\x00outside_not_indexed.py\x00", stderr=b"")
+            return real_run(cmd, *args, **kwargs)
+
+        with mock.patch.object(loom.subprocess, "run", side_effect=fake_unborn_outside):
+            sha_ub, warn_ub = loom.auto_commit_cycle(loom.Thread(str(t_ub)), loom.Thread(str(t_ub)).config(), 1, "principle", "Test.")
+        self.assertIsNone(sha_ub)
+        self.assertIn("outside thread", warn_ub or "")
+        self.assertEqual(
+            subprocess.run(["git", "-C", str(repo_ub), "ls-files", "--stage"], capture_output=True, text=True, check=True).stdout.strip(),
+            "",
+        )
+
+        # 10. [C5] Concurrent `loom done` under done.lock recomputes diff so cycle 2 does not double-count.
+        t_race = self.make_thread("t_done_diff_race")
+        (t_race / "added.py").write_text("x = 1\ny = 2\n", encoding="utf-8")
+        self.set_state(t_race, asks="Waiting.")
+        p1 = subprocess.Popen(
+            [sys.executable, str(LOOM_SCRIPT), "done", "--home", str(t_race), "waiting", "Concurrent close one."],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        p2 = subprocess.Popen(
+            [sys.executable, str(LOOM_SCRIPT), "done", "--home", str(t_race), "waiting", "Concurrent close two."],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        o1_r, e1_r = p1.communicate(timeout=10)
+        o2_r, e2_r = p2.communicate(timeout=10)
+        self.assertEqual(p1.returncode, 0, o1_r + e1_r)
+        self.assertEqual(p2.returncode, 0, o2_r + e2_r)
+        race_cycles = loom.Thread(str(t_race)).cycles()
+        self.assertEqual([c["n"] for c in race_cycles], [1, 2])
+        self.assertEqual(race_cycles[0]["diff"]["added"], 1)
+        self.assertEqual(race_cycles[1]["diff"]["added"], 0)
+
+        # 11. [G5] hooks.py normalizes trailing-slash ignore entries during stepback PreToolUse.
+        t_hi = self.make_thread(
+            "t_hook_trail_ignore",
+            config_text='ignore = ["data/"]\n[cycle]\nstep_back_every = 2\n[resources]\ndisk_clean_at = 101\ndisk_stop_at = 101\n',
+        )
+        self.set_state(t_hi)
+        self.ok("done", "--home", str(t_hi), "principle", "Work cycle before stepback.")
+        _, resp_ign = hooks_mod.handle_pre_tool_use({
+            "cwd": str(t_hi), "session_id": "s_ign", "tool_name": "Write",
+            "tool_input": {"file_path": str(t_hi / "data" / "cache.py")},
+        })
+        self.assertEqual(resp_ign, "")
 
 
 if __name__ == "__main__":
