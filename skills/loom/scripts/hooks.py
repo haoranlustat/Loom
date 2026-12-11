@@ -38,8 +38,8 @@ FILE_WRITE_TOOLS = {
 SHELL_TOOLS = {"bash", "run_shell", "run_command"}
 PROTECTED_SEALED = {"charter.md", "loom.toml"}
 
-REDIRECT_RE = re.compile(r"(?:^|[\s;|&])(?:\d*>>?|\d*>\|?|&>>?|<>)\s*([^\s;|&]+)")
 MUTATING_CMDS = {"rm", "mv", "cp", "tee", "truncate", "chmod", "chown", "touch", "unlink", "ln", "install"}
+DESTRUCTIVE_DIR_CMDS = {"rm", "mv", "unlink"}
 INLINE_WRITE_RE = re.compile(
     r"(?:write_text|write_bytes|unlink|rmtree|os\.remove|os\.replace|shutil\.move|"
     r"open\s*\([^)]*,\s*['\"][wax+])",
@@ -59,7 +59,9 @@ def _find_thread_root(start: Path) -> Path | None:
     return None
 
 
-def _protected_reason(target_raw: str, cwd: Path, root: Path, is_sealed: bool) -> str | None:
+def _protected_reason(
+    target_raw: str, cwd: Path, root: Path, is_sealed: bool, *, protect_root: bool = False,
+) -> str | None:
     raw = target_raw.strip().strip("'\"")
     if not raw or raw.startswith("-"):
         return None
@@ -68,6 +70,8 @@ def _protected_reason(target_raw: str, cwd: Path, root: Path, is_sealed: bool) -
         target = (candidate if candidate.is_absolute() else cwd / candidate).resolve()
     except OSError:
         return None
+    if protect_root and (target == root or root.is_relative_to(target)):
+        return "Loom guard: cannot remove or move the thread root directory."
     if not target.is_relative_to(root):
         return None
     rel = target.relative_to(root).as_posix()
@@ -95,26 +99,199 @@ def _is_loom_cli_segment(tokens: list[str]) -> bool:
     return False
 
 
-def _strip_quoted_strings(text: str) -> str:
-    """Replace single/double-quoted literals so prose like `loom done ... "x > y"` is not treated as shell redirect."""
-    return re.sub(r'"(?:\\.|[^"\\])*"|\'[^\']*\'', '""', text)
+def _split_shell_segments(command: str) -> list[str]:
+    """Split a shell command on unquoted &&, ||, ;, or newline."""
+    segments: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    i = 0
+    n = len(command)
+    while i < n:
+        ch = command[i]
+        if quote == "'":
+            buf.append(ch)
+            if ch == "'":
+                quote = None
+            i += 1
+        elif quote == '"':
+            buf.append(ch)
+            if ch == "\\" and i + 1 < n:
+                buf.append(command[i + 1])
+                i += 2
+            else:
+                if ch == '"':
+                    quote = None
+                i += 1
+        else:
+            if ch == "\\" and i + 1 < n:
+                buf.append(ch)
+                buf.append(command[i + 1])
+                i += 2
+            elif ch in ("'", '"'):
+                quote = ch
+                buf.append(ch)
+                i += 1
+            elif command[i:i + 2] in ("&&", "||"):
+                segments.append("".join(buf))
+                buf = []
+                i += 2
+            elif ch in (";", "\n"):
+                segments.append("".join(buf))
+                buf = []
+                i += 1
+            else:
+                buf.append(ch)
+                i += 1
+    if buf:
+        segments.append("".join(buf))
+    return segments
+
+
+def _split_pipeline(segment: str) -> list[str]:
+    """Split a shell segment on unquoted single `|` (preserving `>|` clobber redirects)."""
+    stages: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    i = 0
+    n = len(segment)
+    while i < n:
+        ch = segment[i]
+        if quote == "'":
+            buf.append(ch)
+            if ch == "'":
+                quote = None
+            i += 1
+        elif quote == '"':
+            buf.append(ch)
+            if ch == "\\" and i + 1 < n:
+                buf.append(segment[i + 1])
+                i += 2
+            else:
+                if ch == '"':
+                    quote = None
+                i += 1
+        else:
+            if ch == "\\" and i + 1 < n:
+                buf.append(ch)
+                buf.append(segment[i + 1])
+                i += 2
+            elif ch in ("'", '"'):
+                quote = ch
+                buf.append(ch)
+                i += 1
+            elif ch == "|" and (i == 0 or segment[i - 1] != ">"):
+                stages.append("".join(buf))
+                buf = []
+                i += 1
+            else:
+                buf.append(ch)
+                i += 1
+    if buf:
+        stages.append("".join(buf))
+    return stages
+
+
+def _extract_redirect_targets(segment: str) -> list[str]:
+    """Extract unquoted shell output-redirection targets while honoring quoted paths and strings."""
+    targets: list[str] = []
+    quote: str | None = None
+    i = 0
+    n = len(segment)
+    while i < n:
+        ch = segment[i]
+        if quote == "'":
+            if ch == "'":
+                quote = None
+            i += 1
+            continue
+        if quote == '"':
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                quote = None
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            continue
+        op = ""
+        if segment[i:i + 3] == "&>>":
+            op = "&>>"
+            i += 3
+        elif segment[i:i + 2] in (">>", ">|", "<>", "&>", ">&"):
+            op = segment[i:i + 2]
+            i += 2
+        elif ch == ">":
+            op = ">"
+            i += 1
+        else:
+            i += 1
+            continue
+        while i < n and segment[i] in (" ", "\t"):
+            i += 1
+        word_chars: list[str] = []
+        wquote: str | None = None
+        while i < n:
+            wch = segment[i]
+            if wquote == "'":
+                if wch == "'":
+                    wquote = None
+                else:
+                    word_chars.append(wch)
+                i += 1
+            elif wquote == '"':
+                if wch == "\\" and i + 1 < n:
+                    word_chars.append(segment[i + 1])
+                    i += 2
+                elif wch == '"':
+                    wquote = None
+                    i += 1
+                else:
+                    word_chars.append(wch)
+                    i += 1
+            else:
+                if wch in (" ", "\t", "\r", "\n", ";", "|", "&", "<", ">", "(", ")"):
+                    break
+                if wch == "\\" and i + 1 < n:
+                    word_chars.append(segment[i + 1])
+                    i += 2
+                elif wch in ("'", '"'):
+                    wquote = wch
+                    i += 1
+                else:
+                    word_chars.append(wch)
+                    i += 1
+        word = "".join(word_chars)
+        if not word:
+            continue
+        if op == ">&" and (word == "-" or word.isdigit()):
+            continue
+        targets.append(word)
+    return targets
 
 
 def _bash_protected_reason(command: str, cwd: Path, root: Path, is_sealed: bool) -> str | None:
     if not command.strip():
         return None
-    segments = re.split(r"(?:&&|\|\||;|\n)", command)
-    for segment in segments:
+    cur_cwd = cwd
+    segments = _split_shell_segments(command)
+    for seg_idx, segment in enumerate(segments):
         seg = segment.strip()
         if not seg:
             continue
-        # 1. Check unquoted shell redirections in this segment.
-        for match in REDIRECT_RE.finditer(_strip_quoted_strings(seg)):
-            reason = _protected_reason(match.group(1), cwd, root, is_sealed)
+        # 1. Check unquoted shell redirections (including quoted targets and spaceless redirects).
+        for target in _extract_redirect_targets(seg):
+            reason = _protected_reason(target, cur_cwd, root, is_sealed)
             if reason:
                 return reason
         # 2. Split pipeline stages and check mutating commands.
-        for stage in seg.split("|"):
+        stages = _split_pipeline(seg)
+        for stage in stages:
             stage = stage.strip()
             if not stage:
                 continue
@@ -128,6 +305,17 @@ def _bash_protected_reason(command: str, cwd: Path, root: Path, is_sealed: bool)
                 continue
             cmd_name = Path(tokens[0]).name.lower()
             args = tokens[1:]
+            if cmd_name == "cd" and len(stages) == 1:
+                dest_arg = next((a for a in args if not a.startswith("-")), "")
+                if not dest_arg:
+                    cur_cwd = Path.home().resolve()
+                elif dest_arg != "-":
+                    try:
+                        cand = Path(dest_arg).expanduser()
+                        cur_cwd = (cand if cand.is_absolute() else cur_cwd / cand).resolve()
+                    except OSError:
+                        pass
+                continue
             if cmd_name in MUTATING_CMDS:
                 check_args = args
                 if cmd_name == "cp":
@@ -139,29 +327,34 @@ def _bash_protected_reason(command: str, cwd: Path, root: Path, is_sealed: bool)
                     else:
                         non_flags = [a for a in args if not a.startswith("-")]
                         check_args = non_flags[-1:] if non_flags else []
+                protect_root = cmd_name in DESTRUCTIVE_DIR_CMDS
                 for arg in check_args:
-                    reason = _protected_reason(arg, cwd, root, is_sealed)
+                    reason = _protected_reason(arg, cur_cwd, root, is_sealed, protect_root=protect_root)
                     if reason:
                         return reason
             elif cmd_name in ("sed", "perl") and any(
                 a == "-i" or a.startswith("-i") for a in args
             ):
                 for arg in args:
-                    reason = _protected_reason(arg, cwd, root, is_sealed)
+                    reason = _protected_reason(arg, cur_cwd, root, is_sealed)
                     if reason:
                         return reason
             elif cmd_name == "dd":
                 for arg in args:
                     if arg.startswith("of="):
-                        reason = _protected_reason(arg[3:], cwd, root, is_sealed)
+                        reason = _protected_reason(arg[3:], cur_cwd, root, is_sealed)
                         if reason:
                             return reason
-            elif cmd_name.startswith("python") and "-c" in args:
-                idx = args.index("-c")
-                code_str = args[idx + 1] if idx + 1 < len(args) else ""
+            elif cmd_name.startswith("python"):
+                code_str = ""
+                if "-c" in args:
+                    idx = args.index("-c")
+                    code_str = args[idx + 1] if idx + 1 < len(args) else ""
+                elif "<<" in stage:
+                    code_str = "\n".join(segments[seg_idx + 1:])
                 if code_str and INLINE_WRITE_RE.search(code_str):
                     for literal in re.findall(r"['\"]([^'\"]+)['\"]", code_str):
-                        reason = _protected_reason(literal, cwd, root, is_sealed)
+                        reason = _protected_reason(literal, cur_cwd, root, is_sealed)
                         if reason:
                             return reason
     return None
@@ -169,10 +362,18 @@ def _bash_protected_reason(command: str, cwd: Path, root: Path, is_sealed: bool)
 
 def _extract_file_targets(tool_input: dict) -> list[str]:
     targets: list[str] = []
-    for key in ("file_path", "notebook_path", "path", "target_file"):
+    for key in ("file_path", "notebook_path", "path", "target_file", "TargetFile"):
         val = tool_input.get(key)
         if isinstance(val, str) and val.strip():
             targets.append(val.strip())
+    edits = tool_input.get("edits")
+    if isinstance(edits, list):
+        for item in edits:
+            if isinstance(item, dict):
+                for key in ("file_path", "path", "target_file", "TargetFile"):
+                    val = item.get(key)
+                    if isinstance(val, str) and val.strip() and val.strip() not in targets:
+                        targets.append(val.strip())
     return targets
 
 
@@ -333,11 +534,21 @@ def handle_stop(payload: dict) -> tuple[int, str]:
     try:
         loom = _load_loom_module()
         thread = loom.Thread(str(root))
-        report = loom.inspect(thread)
+        sealed_state = thread.seal()
     except Exception:
         return 0, ""
 
-    if report["sealed"] == "unsealed":
+    if sealed_state == "unsealed":
+        return 0, ""
+
+    try:
+        report = loom.inspect(thread)
+    except Exception as exc:
+        if sealed_state == "changed":
+            return 0, _block_json(
+                "Loom reminder: CHARTER.md or loom.toml changed after it was sealed "
+                f"({exc}). Put the change back, or the researcher runs `loom seal`."
+            )
         return 0, ""
 
     reasons: list[str] = []
@@ -351,23 +562,22 @@ def handle_stop(payload: dict) -> tuple[int, str]:
     session_id = str(payload.get("session_id") or "default")
     sessions = _load_hook_sessions(thread.store)
     cur_cycles = len(thread.cycles())
-    if session_id in sessions:
+    if session_id in sessions and cur_cycles == sessions[session_id].get("cycles"):
         entry = sessions[session_id]
-        if cur_cycles == entry.get("cycles"):
-            prev_hashes = entry.get("code_hashes") or {}
-            cur_hashes = _code_hashes(loom, thread)
-            changed = sorted(
-                p for p in set(prev_hashes) | set(cur_hashes)
-                if prev_hashes.get(p) != cur_hashes.get(p)
-            )
-            if changed:
-                sample = ", ".join(changed[:4]) + ("..." if len(changed) > 4 else "")
-                reasons.append(f"unclosed code changes in this session ({sample})")
+        prev_hashes = entry.get("code_hashes") or {}
+        cur_hashes = _code_hashes(loom, thread)
+        changed = sorted(
+            p for p in set(prev_hashes) | set(cur_hashes)
+            if prev_hashes.get(p) != cur_hashes.get(p)
+        )
+        if changed:
+            sample = ", ".join(changed[:4]) + ("..." if len(changed) > 4 else "")
+            reasons.append(f"unclosed code changes in this session ({sample})")
     else:
         prev = loom.load_snapshot(thread)
         if prev is not None:
             cur = loom.take_snapshot(thread, report=report)
-            diff = loom.diff_snapshots(prev, cur)
+            diff = loom.diff_snapshots(prev, cur, thread=thread)
             if diff["code_changed_paths"]:
                 sample = ", ".join(diff["code_changed_paths"][:4]) + (
                     "..." if len(diff["code_changed_paths"]) > 4 else ""
@@ -448,7 +658,8 @@ def _is_loom_hook_entry(entry: dict) -> bool:
     for item in hooks:
         if isinstance(item, dict):
             cmd = str(item.get("command", ""))
-            if HOOK_MARKER in cmd or "hooks.py pre-tool" in cmd or "hooks.py stop" in cmd:
+            if HOOK_MARKER in cmd or "hooks.py pre-tool" in cmd or "hooks.py stop" in cmd \
+                    or "hooks.py session-start" in cmd:
                 return True
     return False
 

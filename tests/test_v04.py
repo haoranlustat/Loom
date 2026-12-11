@@ -367,6 +367,41 @@ class TestDynamicGpuPoolAndPortfolio(V04Base):
         finally:
             lease.release()
 
+    def test_gpu_id_rejects_dot_and_watch_continuous_exits_and_handles_sigterm(self):
+        self.assertFalse(pool_mod._valid_gpu_id("."))
+        with self.assertRaises(pool_mod.PoolError):
+            pool_mod.parse_gpu_spec("auto:.")
+
+        # `loom watch` without --once on an idle thread prints snapshot and exits 0 cleanly.
+        t = self.make_thread("t_watch_idle")
+        res_idle = subprocess.run(
+            [sys.executable, str(LOOM_SCRIPT), "watch", "--interval", "0.1", str(t)],
+            capture_output=True, text=True, timeout=5,
+        )
+        self.assertEqual(res_idle.returncode, 0, res_idle.stdout + res_idle.stderr)
+        self.assertIn("t_watch_idle", res_idle.stdout)
+
+        # While a thread lock is held, continuous `loom watch` stays alive and exits 0 on SIGTERM.
+        lock = loom.ThreadLock(loom.Thread(str(t)))
+        lock.acquire({"pid": os.getpid(), "agent": "claude", "cycle": 1, "gpu": ""})
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, str(LOOM_SCRIPT), "watch", "--interval", "0.2", str(t)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            try:
+                time.sleep(0.35)
+                self.assertIsNone(proc.poll(), "watch should stay alive while thread is running")
+                proc.terminate()
+                rc = proc.wait(timeout=5)
+                self.assertEqual(rc, 0)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+        finally:
+            lock.release()
+
 
 # ---------------------------------------------------------------------------
 # 2. Cycle-Diff Mechanical Enforcement & Optional `verify_cmd` Gate
@@ -500,6 +535,69 @@ class TestCycleDiffAndVerifyGate(V04Base):
         self.assertEqual(last["kind"], "finished")
         self.assertTrue(last["verified"])
 
+    def test_cleanup_allows_folder_flattening_blocks_unflagged_additions_prunes_cache_and_makefile(self):
+        # 1. Folder flattening during cleanup is accepted (depth reduced, file_count/code_bytes <= before).
+        t = self.make_thread(
+            "t_flat",
+            config_text='ignore = ["data/"]\n[budget]\nfiles = 5\ndepth = 1\n[resources]\ndisk_clean_at = 101\ndisk_stop_at = 101\n',
+        )
+        (t / "data").mkdir()
+        (t / "data" / "raw.csv").write_text("x,y\n1,2\n", encoding="utf-8")
+        # Trailing slash in ignore = ["data/"] is normalized so data/raw.csv is ignored.
+        self.assertEqual(loom.Thread(str(t)).files(), [])
+
+        deep = t / "a" / "b" / "model.py"
+        deep.parent.mkdir(parents=True)
+        deep.write_text("x = 1\n", encoding="utf-8")
+        self.set_state(t)
+        code_over, out_over = self.run_loom("done", "--home", str(t), "principle", "Placed model too deep.")
+        self.assertEqual(code_over, 1, out_over)
+        self.assertIn("2 levels deep", out_over)
+
+        # Flattening PLUS sneaking an extra new file MUST still be refused.
+        deep.rename(t / "model.py")
+        (t / "extra.py").write_text("y = 2\n", encoding="utf-8")
+        code_sneak, out_sneak = self.run_loom("done", "--home", str(t), "cleanup", "Flattened while sneaking extra.py.")
+        self.assertEqual(code_sneak, 1, out_sneak)
+        self.assertIn("Cleanup cannot add new files", out_sneak)
+
+        # Pure flatten (a/b/model.py -> model.py) succeeds cleanly!
+        (t / "extra.py").unlink()
+        self.ok("done", "--home", str(t), "cleanup", "Flattened nested a/b/model.py to root.")
+
+        # 2. Even without cleanup_baseline.json, adding new code files while trimming STATE.md is refused.
+        (t / "STATE.md").write_text(
+            "# State\n\n## Big picture\nLine 1.\nLine 2.\nLine 3.\n\n## Next\nNext A.\n\n## Waiting on the researcher\nNothing.\n",
+            encoding="utf-8",
+        )
+        self.ok("done", "--home", str(t), "principle", "Expanded state before unflagged cleanup test.")
+        (t / "sneaky.py").write_text("z = 999\n" * 10, encoding="utf-8")
+        (t / "STATE.md").write_text(
+            "# State\n\n## Big picture\nLine 1.\n\n## Next\nNext B.\n\n## Waiting on the researcher\nNothing.\n",
+            encoding="utf-8",
+        )
+        code_unflag, out_unflag = self.run_loom("done", "--home", str(t), "cleanup", "Added code while shortening state.")
+        self.assertEqual(code_unflag, 1, out_unflag)
+        self.assertIn("Cleanup cannot add new files", out_unflag)
+        (t / "sneaky.py").unlink()
+
+        # 3. Snapshot cache prunes stale SHAs across edits instead of growing unboundedly.
+        for idx in range(3):
+            (t / "model.py").write_text(f"x = {idx + 10}\n", encoding="utf-8")
+            self.set_state(t)
+            self.ok("done", "--home", str(t), "principle", f"Updated model iteration {idx}.")
+        cached_files = list((t / ".loom" / "snapshot_cache").glob("*.txt"))
+        self.assertEqual(len(cached_files), 1)
+
+        # 4. Stepback rejects Makefile edits (extensionless build file).
+        (t / "Makefile").write_text("all:\n\tpython3 model.py\n", encoding="utf-8")
+        self.set_state(t)
+        code_mk, out_mk = self.run_loom("done", "--home", str(t), "stepback", "Edited Makefile during stepback.")
+        self.assertEqual(code_mk, 1, out_mk)
+        self.assertIn("Makefile", out_mk)
+        (t / "Makefile").unlink()
+        self.ok("done", "--home", str(t), "stepback", "Re-read charter without code or Makefile edits.")
+
 
 # ---------------------------------------------------------------------------
 # 3. Optional Git Checkpointing (`auto_commit = true`)
@@ -628,6 +726,70 @@ class TestGitCheckpointing(V04Base):
         out_staged = self.ok("done", "--home", str(t1), "principle", "Worked while parent README was staged.")
         self.assertIn("pre-existing staged changes", out_staged)
         self.assertIn("README.md", self._git(repo, "diff", "--cached", "--name-only").stdout)
+
+    def test_auto_commit_tricky_filenames_worktree_embedded_repo_and_hook_rollback(self):
+        t = self.make_thread(
+            "t_git_edge",
+            config_text='ignore = ["data/"]\n[cycle]\nauto_commit = true\n[resources]\ndisk_clean_at = 101\ndisk_stop_at = 101\n',
+        )
+        self._git(t, "init")
+        self._git(t, "config", "user.name", "Researcher")
+        self._git(t, "config", "user.email", "r@example.com")
+        (t / 'my file "1".py').write_text("a = 1\n", encoding="utf-8")
+        (t / "café.py").write_text("b = 2\n", encoding="utf-8")
+        (t / "data").mkdir()
+        (t / "data" / "dump.csv").write_text("1,2\n", encoding="utf-8")
+        vendor = t / "vendor_repo"
+        vendor.mkdir()
+        self._git(vendor, "init")
+        (vendor / "lib.py").write_text("v = 1\n", encoding="utf-8")
+
+        # Failing pre-commit hook on unborn HEAD must unstage cleanly.
+        hook = t / ".git" / "hooks" / "pre-commit"
+        hook.write_text("#!/bin/sh\necho blocked >&2\nexit 1\n", encoding="utf-8")
+        hook.chmod(0o755)
+        self.set_state(t)
+        out_unborn = self.ok("done", "--home", str(t), "principle", "Failed pre-commit on unborn HEAD.")
+        self.assertIn("auto_commit failed", out_unborn)
+        self.assertEqual(self._git(t, "ls-files", "--stage").stdout.strip(), "")
+
+        # Removing failing hook commits spaces/quotes/unicode while skipping data/ and embedded vendor_repo/.
+        hook.unlink()
+        self.set_state(t)
+        out_ok = self.ok("done", "--home", str(t), "principle", "Committed tricky filenames cleanly.")
+        self.assertIn("[commit ", out_ok)
+        tracked = set(self._git(t, "ls-files", "-z").stdout.split("\x00"))
+        self.assertIn('my file "1".py', tracked)
+        self.assertIn("café.py", tracked)
+        self.assertNotIn("data/dump.csv", tracked)
+        self.assertFalse(any("vendor_repo" in p for p in tracked))
+
+        # Failing pre-commit hook on normal HEAD (with deletion + addition) must unstage cleanly.
+        (t / "café.py").unlink()
+        (t / "added.py").write_text("c = 3\n", encoding="utf-8")
+        hook.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        hook.chmod(0o755)
+        self.set_state(t)
+        out_norm = self.ok("done", "--home", str(t), "principle", "Failed pre-commit on normal HEAD.")
+        self.assertIn("auto_commit failed", out_norm)
+        self.assertEqual(self._git(t, "diff", "--cached", "--name-only").stdout.strip(), "")
+
+        # Remove hook -> commits deletion and addition; worktree also commits cleanly.
+        hook.unlink()
+        self.set_state(t)
+        self.ok("done", "--home", str(t), "principle", "Committed deletion and new file.")
+        tracked2 = set(self._git(t, "ls-files", "-z").stdout.split("\x00"))
+        self.assertNotIn("café.py", tracked2)
+        self.assertIn("added.py", tracked2)
+
+        wt = self.root / "t_git_wt"
+        self._git(t, "worktree", "add", "-b", "wt-branch", str(wt))
+        self.ok("seal", "--home", str(wt))
+        (wt / "wt_only.py").write_text("w = 1\n", encoding="utf-8")
+        self.set_state(wt)
+        out_wt = self.ok("done", "--home", str(wt), "principle", "Committed cycle inside git worktree.")
+        self.assertIn("[commit ", out_wt)
+        self.assertIn("wt_only.py", self._git(wt, "ls-files").stdout.splitlines())
 
 
 # ---------------------------------------------------------------------------
@@ -771,6 +933,66 @@ class TestInteractiveHooks(V04Base):
         self.assertEqual(res_deny.returncode, 0)
         self.assertEqual(json.loads(res_deny.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
 
+    def test_hooks_block_quoted_redirects_cd_rm_root_symlinks_and_multicycle_stop(self):
+        t = self.make_thread("t_hooks_hard")
+        for bypass_cmd in (
+            'echo hack > "CHARTER.md"',
+            "echo hack > 'loom.toml'",
+            'echo hack >> ".loom/seal.json"',
+            "echo hack>CHARTER.md",
+            'echo hack > CH"ARTER".md',
+            "cd .loom && rm seal.json",
+            "rm -rf .",
+            'python3 -c "import os; open(\'CHARTER.md\', \'w\').write(\'x\')"',
+        ):
+            _, resp = hooks_mod.handle_pre_tool_use({
+                "cwd": str(t), "tool_name": "Bash", "tool_input": {"command": bypass_cmd},
+            })
+            self.assertTrue(resp, f"expected deny for {bypass_cmd!r}")
+            self.assertEqual(json.loads(resp)["hookSpecificOutput"]["permissionDecision"], "deny", bypass_cmd)
+
+        for ok_cmd in (
+            'loom done principle "Confirmed accuracy > 0.85 | loss < 0.1; done."',
+            "echo ok 2>&1",
+            "cat CHARTER.md > scratch/ok.md",
+        ):
+            _, resp = hooks_mod.handle_pre_tool_use({
+                "cwd": str(t), "tool_name": "Bash", "tool_input": {"command": ok_cmd},
+            })
+            self.assertEqual(resp, "", f"false positive for {ok_cmd!r}: {resp}")
+
+        # Symlink inside thread pointing to CHARTER.md and ../CHARTER.md from subdirectory are denied.
+        (t / "link_charter.md").symlink_to(t / "CHARTER.md")
+        (t / "sub").mkdir()
+        _, r_sym = hooks_mod.handle_pre_tool_use({
+            "cwd": str(t), "tool_name": "Write", "tool_input": {"file_path": "link_charter.md"},
+        })
+        self.assertEqual(json.loads(r_sym)["hookSpecificOutput"]["permissionDecision"], "deny")
+        _, r_sub = hooks_mod.handle_pre_tool_use({
+            "cwd": str(t / "sub"), "tool_name": "Edit", "tool_input": {"file_path": "../CHARTER.md"},
+        })
+        self.assertEqual(json.loads(r_sub)["hookSpecificOutput"]["permissionDecision"], "deny")
+        (t / "link_charter.md").unlink()
+
+        # Multi-cycle session: Stop hook catches unclosed edits AFTER a closed cycle in the same session!
+        hooks_mod.handle_session_start({"cwd": str(t), "session_id": "s_multi"})
+        (t / "run.py").write_text("v = 1\n", encoding="utf-8")
+        self.set_state(t)
+        self.ok("done", "--home", str(t), "principle", "Closed cycle 1 cleanly.")
+        _, clean_after_c1 = hooks_mod.handle_stop({"cwd": str(t), "session_id": "s_multi", "stop_hook_active": False})
+        self.assertEqual(clean_after_c1, "")
+        (t / "run.py").write_text("v = 2\n", encoding="utf-8")
+        _, blocked_c2 = hooks_mod.handle_stop({"cwd": str(t), "session_id": "s_multi", "stop_hook_active": False})
+        self.assertTrue(blocked_c2, "Stop hook missed 2nd-cycle unclosed edit in same session")
+        self.assertEqual(json.loads(blocked_c2)["decision"], "block")
+        self.assertIn("run.py", json.loads(blocked_c2)["reason"])
+
+        # Tampered + corrupt loom.toml after sealing MUST still block in Stop hook.
+        (t / "loom.toml").write_text("[[[invalid toml\n", encoding="utf-8")
+        _, blocked_corrupt = hooks_mod.handle_stop({"cwd": str(t), "session_id": "s_corrupt", "stop_hook_active": False})
+        self.assertTrue(blocked_corrupt)
+        self.assertEqual(json.loads(blocked_corrupt)["decision"], "block")
+
 
 # ---------------------------------------------------------------------------
 # 5. Shared Provider Rate-Limit Cooldown Pool (`~/.loom/cooldown.json`)
@@ -898,6 +1120,82 @@ class TestSharedCooldownPool(V04Base):
         self.assertEqual(code, 0, out2)
         self.assertIn(".loom/STOP is present", out2)
         self.assertLess(elapsed, 3.0)
+
+    def test_sequential_backoff_gpu_non_hoarding_unavailable_fallback_and_tee_stress(self):
+        # 1. Sequential retries after cooldown expiry still back off 30 -> 60 -> 120 until cleared or stale.
+        d1 = agents_mod.record_cooldown("openai", now_ts=1000.0)
+        d2 = agents_mod.record_cooldown("openai", now_ts=1031.0)  # after 30s expiry
+        d3 = agents_mod.record_cooldown("openai", now_ts=1092.0)  # after 60s expiry
+        self.assertEqual((d1, d2, d3), (30.0, 60.0, 120.0))
+        agents_mod.clear_cooldown("openai", now_ts=1100.0)
+        self.assertEqual(agents_mod.record_cooldown("openai", now_ts=1105.0), 30.0)
+        # After long staleness (> MAX_COOLDOWN_SECONDS past expiry), backoff resets to 30s.
+        self.assertEqual(agents_mod.record_cooldown("openai", now_ts=2000.0), 30.0)
+
+        # Non-finite LOOM_COOLDOWN_SECONDS is ignored cleanly.
+        os.environ["LOOM_COOLDOWN_SECONDS"] = "inf"
+        self.assertIsNone(agents_mod._env_cooldown_override())
+        os.environ["LOOM_COOLDOWN_SECONDS"] = "nan"
+        self.assertIsNone(agents_mod._env_cooldown_override())
+        os.environ.pop("LOOM_COOLDOWN_SECONDS", None)
+
+        # 2. Thread waiting on provider cooldown does NOT hoard a pooled GPU while sleeping.
+        t_gpu = self.make_thread("t_no_hoard")
+        good = self._make_closer("good_wait")
+        agents_file = self.env_dir / "cd_gpu.toml"
+        agents_file.write_text(
+            f'[primary]\ncmd = [{json.dumps(sys.executable)}, {json.dumps(str(good))}, {json.dumps(str(LOOM_SCRIPT))}]\n\n'
+            f'[missing_fb]\ncmd = ["/nonexistent/loom_missing_binary_v04"]\n',
+            encoding="utf-8",
+        )
+        os.environ["LOOM_AGENTS_FILE"] = str(agents_file)
+        agents_mod.record_cooldown("alias:primary", seconds=2.0, reason="quota")
+
+        seen_gpu_while_cooling: list = []
+
+        def probe_pool_and_stop():
+            time.sleep(0.25)
+            seen_gpu_while_cooling.append(
+                pool_mod.pool_status(Path(os.environ["LOOM_GPU_POOL_DIR"]), ["0"])["0"]
+            )
+            self.ok("stop", str(t_gpu))
+
+        th = threading.Thread(target=probe_pool_and_stop)
+        th.start()
+        code_nh, out_nh = self.run_loom(
+            "run", "--home", str(t_gpu), "--gpu", "pool", "--gpu-pool", "0",
+            "--pause", "0", "--max-cycles", "1", "--agent", "primary",
+        )
+        th.join(timeout=5)
+        self.assertEqual(code_nh, 0, out_nh)
+        self.assertEqual(seen_gpu_while_cooling, [None], "GPU 0 was hoarded while waiting on cooldown")
+
+        # 3. Cooled primary + unavailable fallback waits for primary instead of spinning 3x and dying.
+        t_fb = self.make_thread("t_cd_fb")
+        agents_mod.clear_cooldown("alias:primary")
+        agents_mod.record_cooldown("alias:primary", seconds=0.35, reason="429")
+        out_fb = self.ok(
+            "run", "--home", str(t_fb), "--gpu", "pool", "--gpu-pool", "0",
+            "--pause", "0", "--max-cycles", "1", "--agent", "primary,missing_fb",
+        )
+        self.assertIn("all available providers are in cooldown; waiting", out_fb)
+        self.assertIn("cycle 1 closed", out_fb)
+        self.assertEqual(len(loom.Thread(str(t_fb)).cycles()), 1)
+
+        # 4. _run_subprocess_tee handles >256KB stdin + binary/UTF-8 stderr + rate-limit detection.
+        big_in = "x" * (260 * 1024)
+        rc, tail, timed_out = agents_mod._run_subprocess_tee(
+            [
+                sys.executable, "-c",
+                "import sys; n = len(sys.stdin.read()); "
+                "sys.stderr.buffer.write(b'\\xff\\xfe' + b'A'*12000 + b'HTTP 429 Too Many Requests\\n'); "
+                "sys.stderr.flush(); sys.exit(1 if n == 266240 else 2)",
+            ],
+            self.root, dict(os.environ), stdin_text=big_in, timeout=5.0,
+        )
+        self.assertEqual(rc, 1)
+        self.assertFalse(timed_out)
+        self.assertTrue(agents_mod.is_rate_limit_error(tail))
 
 
 if __name__ == "__main__":

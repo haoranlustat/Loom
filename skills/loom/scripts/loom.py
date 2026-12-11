@@ -477,7 +477,7 @@ class Thread:
     def files(self) -> list[Path]:
         """Every file that counts against the budget, relative to the thread's root."""
         config = self.config()
-        skipped = set(config["ignore"]) | {config["resources"]["scratch"]}
+        skipped = _normalized_ignores(config)
         found = []
         for folder, dirs, names in os.walk(self.root):
             inside = Path(folder).relative_to(self.root)
@@ -489,6 +489,14 @@ class Thread:
                     continue
                 found.append(inside / name)
         return found
+
+
+def _normalized_ignores(config: dict) -> set[str]:
+    out = {Path(item.strip()).as_posix() for item in config["ignore"] if item.strip()}
+    scratch = config["resources"]["scratch"].strip()
+    if scratch:
+        out.add(Path(scratch).as_posix())
+    return out
 
 
 def _req_int(section: str, name: str, value, minimum: int) -> int:
@@ -714,11 +722,14 @@ CODE_EXTENSIONS = {
     ".cu", ".cuh", ".rs", ".go", ".js", ".jsx", ".ts", ".tsx", ".r", ".jl",
     ".m", ".sql", ".yaml", ".yml", ".json", ".toml",
 }
+CODE_FILENAMES = {"makefile", "dockerfile", "justfile", "rakefile", "procfile", "cmakelists.txt"}
 PROSE_EXTENSIONS = {".txt", ".md", ".rst"}
 
 
 def is_code_file(thread_root: Path, rel_path: Path) -> bool:
     """Distinguish code/config/script files from plain prose notes (.txt/.md/.rst)."""
+    if rel_path.name.lower() in CODE_FILENAMES:
+        return True
     ext = rel_path.suffix.lower()
     full = thread_root / rel_path
     if ext in PROSE_EXTENSIONS:
@@ -731,6 +742,13 @@ def is_code_file(thread_root: Path, rel_path: Path) -> bool:
         return False
     if ext in CODE_EXTENSIONS:
         return True
+    if full.is_symlink():
+        try:
+            link_target = Path(os.readlink(full))
+            if link_target.name.lower() in CODE_FILENAMES or link_target.suffix.lower() in CODE_EXTENSIONS:
+                return True
+        except OSError:
+            pass
     if full.is_file() and not full.is_symlink():
         try:
             head = full.read_bytes()[:64]
@@ -851,8 +869,33 @@ def load_snapshot(thread: Thread) -> dict | None:
     return _load_snap_file(thread.store / "snapshot.json")
 
 
+def _prune_snapshot_cache(thread: Thread, snap: dict) -> None:
+    cache_dir = thread.store / "snapshot_cache"
+    if not cache_dir.is_dir():
+        return
+    active_shas = {
+        meta.get("sha256")
+        for meta in snap.get("files", {}).values()
+        if isinstance(meta, dict) and meta.get("sha256")
+    }
+    try:
+        base = load_cleanup_baseline(thread)
+    except LoomError:
+        base = None
+    if base is not None:
+        active_shas.update(
+            meta.get("sha256")
+            for meta in base.get("files", {}).values()
+            if isinstance(meta, dict) and meta.get("sha256")
+        )
+    for cached in cache_dir.glob("*.txt"):
+        if cached.stem not in active_shas:
+            cached.unlink(missing_ok=True)
+
+
 def save_snapshot(thread: Thread, snap: dict) -> None:
     atomic_write(thread.store / "snapshot.json", json.dumps(snap, ensure_ascii=False) + "\n")
+    _prune_snapshot_cache(thread, snap)
 
 
 def load_cleanup_baseline(thread: Thread) -> dict | None:
@@ -1017,7 +1060,7 @@ def _path_is_excluded_for_commit(rel_path: str, thread: Thread, config: dict) ->
     parts = Path(rel_path).parts
     if not parts:
         return True
-    skipped = set(config["ignore"]) | {config["resources"]["scratch"], STORE}
+    skipped = _normalized_ignores(config) | {STORE}
     cur = Path(".")
     for idx, part in enumerate(parts):
         cur = cur / part
@@ -1071,6 +1114,9 @@ def auto_commit_cycle(
     commit_lock.parent.mkdir(parents=True, exist_ok=True)
     with commit_lock.open("a+", encoding="utf-8") as lock_handle:
         fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
+        staged = False
+        has_head = False
+        stage_repo_paths: list[str] = []
         try:
             has_head = _git(toplevel, ["rev-parse", "--verify", "HEAD"]).returncode == 0
             if has_head:
@@ -1086,7 +1132,6 @@ def auto_commit_cycle(
             if status.returncode != 0:
                 return None, "auto_commit skipped: git status failed"
 
-            stage_repo_paths: list[str] = []
             tokens = status.stdout.split(b"\x00")
             i = 0
             while i < len(tokens):
@@ -1102,6 +1147,9 @@ def auto_commit_cycle(
                     i += 1
                 if x not in (" ", "?"):
                     return None, "auto_commit skipped: git index has pre-existing staged changes"
+                # Skip embedded git repositories / untracked submodule directories.
+                if repo_rel.endswith("/") or (toplevel / repo_rel / ".git").exists():
+                    continue
                 if thread_prefix == Path("."):
                     rel_to_thread = repo_rel
                 else:
@@ -1121,6 +1169,7 @@ def auto_commit_cycle(
             add_res = _git(toplevel, ["add", "--", *stage_repo_paths])
             if add_res.returncode != 0:
                 return None, f"auto_commit skipped: git add failed ({clip(add_res.stderr.strip(), 120)})"
+            staged = True
 
             commit_cmd = []
             if _git(toplevel, ["config", "user.name"]).returncode != 0:
@@ -1140,6 +1189,16 @@ def auto_commit_cycle(
             sha_res = _git(toplevel, ["rev-parse", "--short", "HEAD"])
             sha = sha_res.stdout.strip() if sha_res.returncode == 0 else None
             return sha, None
+        except (OSError, subprocess.SubprocessError) as exc:
+            if staged and stage_repo_paths:
+                try:
+                    if has_head:
+                        _git(toplevel, ["reset", "-q", "--", *stage_repo_paths])
+                    else:
+                        _git(toplevel, ["rm", "--cached", "-q", "--", *stage_repo_paths])
+                except (OSError, subprocess.SubprocessError):
+                    pass
+            return None, f"auto_commit failed: {clip(str(exc), 140)}"
         finally:
             fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
 
@@ -1353,6 +1412,40 @@ def cmd_seal(args) -> int:
     return 0
 
 
+def _non_flatten_additions(base_snap: dict, cur_snap: dict, cdiff: dict) -> list[str]:
+    """Return added paths that are NOT 1-to-1 folder-flattening moves from deeper removed paths."""
+    added = list(cdiff.get("added_paths", []))
+    if not added:
+        return []
+    if cur_snap.get("depth", 0) >= base_snap.get("depth", 0) \
+            or cur_snap.get("file_count", 0) > base_snap.get("file_count", 0):
+        return added
+    pf = base_snap.get("files", {})
+    cf = cur_snap.get("files", {})
+    removed = list(cdiff.get("removed_paths", []))
+    # Match each added path greedily to a strictly deeper removed path (preferring exact sha256 match).
+    available = [(p, len(Path(p).parts) - 1, pf.get(p, {}).get("sha256")) for p in removed]
+    unmatched: list[str] = []
+    for ap in added:
+        adepth = len(Path(ap).parts) - 1
+        asha = cf.get(ap, {}).get("sha256")
+        match_idx = None
+        for idx, (_rp, rdepth, rsha) in enumerate(available):
+            if rdepth > adepth and asha and rsha == asha:
+                match_idx = idx
+                break
+        if match_idx is None:
+            for idx, (_rp, rdepth, _rsha) in enumerate(available):
+                if rdepth > adepth:
+                    match_idx = idx
+                    break
+        if match_idx is not None:
+            available.pop(match_idx)
+        else:
+            unmatched.append(ap)
+    return unmatched
+
+
 def cmd_done(args) -> int:
     thread = Thread(args.home)
     config = thread.config()
@@ -1390,11 +1483,11 @@ def cmd_done(args) -> int:
                 and float(config["resources"]["thread_gb"]) == 0
                 and report["disk"] >= config["resources"]["disk_clean_at"]
             )
-            if cleanup_base is not None:
-                if cdiff["added"] > 0:
-                    refusal.append("Cleanup cannot add new files; delete or merge existing ones instead.")
-                elif cur_snap["code_bytes"] > base_for_cleanup.get("code_bytes", 0):
-                    refusal.append("Cleanup cannot increase code size; delete or merge code instead.")
+            extra_added = _non_flatten_additions(base_for_cleanup, cur_snap, cdiff)
+            if extra_added:
+                refusal.append("Cleanup cannot add new files; delete or merge existing ones instead.")
+            elif cur_snap["code_bytes"] > base_for_cleanup.get("code_bytes", 0):
+                refusal.append("Cleanup cannot increase code size; delete or merge code instead.")
             if not empty_host_disk and not cdiff["reduced"]:
                 refusal.append(
                     "Cleanup must measurably reduce something (fewer files, shallower folders, "
@@ -1846,7 +1939,8 @@ def cmd_run(args) -> int:
         signal.signal(signal.SIGTERM, _on_sigterm)
 
     try:
-        for _ in range(args.max_cycles):
+        attempts = 0
+        while attempts < args.max_cycles:
             report = inspect(thread)
             if stop_file.exists():
                 say("stopped: .loom/STOP is present.")
@@ -1889,11 +1983,24 @@ def cmd_run(args) -> int:
             before = len(thread.cycles())
             mode = cycle_mode(thread, report)
             specs = _resolve_cycle_agents(args, config, mode)
-            if unclosed == 0:
-                snap = take_snapshot(thread, report=report, cache_text=True)
-                save_snapshot(thread, snap)
-                if mode == "cleanup":
-                    ensure_cleanup_baseline(thread, snap)
+
+            # Wait for provider cooldowns BEFORE acquiring a pooled GPU lease so GPUs stay busy.
+            while True:
+                cooldown_checks = [
+                    (spec, *_agents.cooldown_remaining(spec.provider)) for spec in specs
+                ]
+                if not (cooldown_checks and all(rem > 0 for _, rem, _ in cooldown_checks)):
+                    break
+                soonest_spec, min_rem, _ = min(cooldown_checks, key=lambda item: item[1])
+                say(f"cycle {before + 1}: all providers are in cooldown; waiting "
+                    f"{int(math.ceil(min_rem))}s for {soonest_spec.label}...")
+                why_stop = _sleep_interruptible(min_rem + 0.05, stop_file, hours_deadline)
+                if why_stop == "stop":
+                    say("stopped: .loom/STOP is present.")
+                    return 0
+                if why_stop == "hours":
+                    say(f"stopped: {args.hours:g} hours are up.")
+                    return 0
 
             lease = None
             if gpu_pool_obj is not None:
@@ -1936,29 +2043,21 @@ def cmd_run(args) -> int:
             skipped_cooldown = False
             attempted_in_cycle = False
             last_unavailable = ""
+            cooled_specs: list = []
 
             try:
-                # If every provider in the fallback chain is cooled down, wait for the soonest one.
-                cooldown_checks = [
-                    (spec, *_agents.cooldown_remaining(spec.provider)) for spec in specs
-                ]
-                if cooldown_checks and all(rem > 0 for _, rem, _ in cooldown_checks):
-                    soonest_spec, min_rem, _ = min(cooldown_checks, key=lambda item: item[1])
-                    say(f"cycle {before + 1}: all providers are in cooldown; waiting "
-                        f"{int(math.ceil(min_rem))}s for {soonest_spec.label}...")
-                    why_stop = _sleep_interruptible(min_rem, stop_file, hours_deadline)
-                    if why_stop == "stop":
-                        say("stopped: .loom/STOP is present.")
-                        return 0
-                    if why_stop == "hours":
-                        say(f"stopped: {args.hours:g} hours are up.")
-                        return 0
+                if unclosed == 0:
+                    snap = take_snapshot(thread, report=report, cache_text=True)
+                    save_snapshot(thread, snap)
+                    if mode == "cleanup":
+                        ensure_cleanup_baseline(thread, snap)
 
                 for attempt_idx, spec in enumerate(specs):
                     cd_rem, cd_reason = _agents.cooldown_remaining(spec.provider)
                     if cd_rem > 0:
                         skipped_cooldown = True
                         all_unavailable = False
+                        cooled_specs.append(spec)
                         detail = f": {cd_reason}" if cd_reason else ""
                         say(f"cycle {before + 1}: skipping {spec.label} "
                             f"(in cooldown for {int(math.ceil(cd_rem))}s{detail})")
@@ -2037,6 +2136,27 @@ def cmd_run(args) -> int:
                 if lease is not None:
                     lease.release()
 
+            if not cycle_closed and skipped_cooldown and not attempted_in_cycle:
+                # Every available provider was in cooldown (remaining fallbacks were unavailable
+                # or cooled while waiting for GPU). Wait without holding a GPU or burning an attempt.
+                active_rem = [
+                    (s, _agents.cooldown_remaining(s.provider)[0]) for s in cooled_specs
+                ]
+                active_rem = [(s, r) for s, r in active_rem if r > 0]
+                if active_rem:
+                    soonest_spec, min_rem = min(active_rem, key=lambda item: item[1])
+                    say(f"cycle {before + 1}: all available providers are in cooldown; waiting "
+                        f"{int(math.ceil(min_rem))}s for {soonest_spec.label}...")
+                    why_stop = _sleep_interruptible(min_rem + 0.05, stop_file, hours_deadline)
+                    if why_stop == "stop":
+                        say("stopped: .loom/STOP is present.")
+                        return 0
+                    if why_stop == "hours":
+                        say(f"stopped: {args.hours:g} hours are up.")
+                        return 0
+                continue
+
+            attempts += 1
             if not cycle_closed:
                 if all_unavailable and not skipped_cooldown:
                     raise LoomError(last_unavailable or "no configured agent is available")
@@ -2268,7 +2388,7 @@ def watch_snapshot(roots: list[Path]) -> dict:
                 "alerts": [str(exc)],
             })
 
-    pool_dir = _pool.default_pool_dir(roots[0].parent if roots else Path.cwd())
+    pool_dir = _pool.default_pool_dir(roots[0] if roots else Path.cwd())
     configured_pool = os.environ.get("LOOM_GPU_POOL", "").strip()
     try:
         pool_ids = _pool.parse_gpu_pool_list(configured_pool) if configured_pool else None
@@ -2288,8 +2408,8 @@ def watch_snapshot(roots: list[Path]) -> dict:
     }
 
 
-def render_watch(roots: list[Path]) -> str:
-    snap = watch_snapshot(roots)
+def render_watch(roots: list[Path], snap: dict | None = None) -> str:
+    snap = watch_snapshot(roots) if snap is None else snap
     counts = snap["counts"]
     summary_parts = [f"{len(roots)} threads"]
     for key, label in (("running", "running"), ("waiting_gpu", "waiting gpu"),
@@ -2344,28 +2464,36 @@ def render_watch(roots: list[Path]) -> str:
 def cmd_watch(args) -> int:
     if not math.isfinite(args.interval) or args.interval <= 0:
         raise LoomError("--interval must be > 0")
+    prev_sigterm = None
+    in_main_thread = threading.current_thread() is threading.main_thread()
+    if in_main_thread:
+        def _on_sigterm(_signum, _frame):
+            raise _StopSignal()
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, _on_sigterm)
     try:
         while True:
             roots = discover_threads(args.folders, args.home)
             if not roots:
                 print("No threads here. A thread is a folder with a CHARTER.md; `loom init NAME` makes one.")
                 return 1
+            snap = watch_snapshot(roots)
             if args.json:
-                snap = watch_snapshot(roots)
                 print(json.dumps(snap, indent=2, ensure_ascii=False), flush=True)
-                if args.once or not any(t["running"] for t in snap["threads"]):
-                    return 0
             else:
-                frame = render_watch(roots)
+                frame = render_watch(roots, snap=snap)
                 if not args.once and sys.stdout.isatty():
                     sys.stdout.write("\x1b[2J\x1b[H")
                 sys.stdout.write(frame)
                 sys.stdout.flush()
-                if args.once:
-                    return 0
+            if args.once or not any(t["running"] for t in snap["threads"]):
+                return 0
             time.sleep(args.interval)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, _StopSignal):
         return 0
+    finally:
+        if in_main_thread and prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
 
 
 def start_thread(root: Path) -> list[str]:
@@ -2517,7 +2645,7 @@ def main(argv=None) -> int:
             continue
         if tok == "up" and "--" in raw_argv[idx + 1:]:
             dash_pos = raw_argv.index("--", idx + 1)
-            up_cmd = raw_argv[dash_pos + 1:]
+            up_cmd = ["--", *raw_argv[dash_pos + 1:]]
             raw_argv = raw_argv[:dash_pos]
         break
 

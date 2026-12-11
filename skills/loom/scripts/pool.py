@@ -32,7 +32,7 @@ def _now() -> str:
 
 
 def _valid_gpu_id(token: str) -> bool:
-    if not token or ".." in token or "/" in token or "\\" in token:
+    if not token or token in (".", "..") or ".." in token or "/" in token or "\\" in token:
         return False
     return bool(GPU_ID_RE.fullmatch(token))
 

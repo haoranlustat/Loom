@@ -68,6 +68,9 @@ if [ -n "$claude_installed" ]; then
     echo "Optional: enforce Loom guards in interactive Claude Code sessions:"
     echo "  python3 \"$claude_installed/scripts/loom.py\" hooks install --scope user"
   fi
+elif [ "$install_hooks" -eq 1 ]; then
+  echo
+  echo "Note: --hooks installs Claude Code hooks; run \`./install.sh claude --hooks\` or \`./install.sh all --hooks\`." >&2
 fi
 
 echo

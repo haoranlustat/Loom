@@ -11,6 +11,7 @@ import codecs
 import datetime as _dt
 import fcntl
 import json
+import math
 import os
 import re
 import shlex
@@ -178,7 +179,7 @@ def _env_cooldown_override() -> float | None:
     if raw:
         try:
             val = float(raw)
-            if val > 0:
+            if math.isfinite(val) and val > 0:
                 return val
         except ValueError:
             pass
@@ -226,15 +227,21 @@ def _read_cooldown_entries(path: Path) -> dict[str, dict]:
         return {}
 
 
+def _finite_number(value) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    num = float(value)
+    return num if math.isfinite(num) else None
+
+
 def active_cooldowns(now_ts: float | None = None) -> dict[str, dict]:
     """Return currently active (unexpired) provider cooldowns with remaining seconds."""
     ts = time.time() if now_ts is None else now_ts
     data = _read_cooldown_entries(cooldown_path())
     active: dict[str, dict] = {}
     for provider, entry in data.items():
-        try:
-            until = float(entry.get("until", 0))
-        except (TypeError, ValueError):
+        until = _finite_number(entry.get("until"))
+        if until is None:
             continue
         rem = until - ts
         if rem > 0:
@@ -277,21 +284,26 @@ def record_cooldown(
         fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
         try:
             data = _read_cooldown_entries(path)
-            pruned = {
-                k: v for k, v in data.items()
-                if isinstance(v.get("until"), (int, float)) and float(v["until"]) > ts
-            }
-            prev_hits = int(pruned.get(provider, {}).get("hits", 0) or 0)
+            # Keep active entries and recently-expired hit counters (within MAX_COOLDOWN_SECONDS)
+            # so sequential retries after an expired cooldown still back off exponentially until success.
+            pruned: dict[str, dict] = {}
+            for k, v in data.items():
+                until_val = _finite_number(v.get("until"))
+                if until_val is not None and (until_val + MAX_COOLDOWN_SECONDS) > ts:
+                    pruned[k] = v
+            prev_entry = pruned.get(provider, {})
+            prev_hits = int(prev_entry.get("hits", 0) or 0)
             hits = prev_hits + 1
             env_override = _env_cooldown_override()
-            if seconds is not None and seconds > 0:
-                duration = min(MAX_COOLDOWN_SECONDS, float(seconds))
+            explicit_secs = _finite_number(seconds) if seconds is not None else None
+            if explicit_secs is not None and explicit_secs > 0:
+                duration = min(MAX_COOLDOWN_SECONDS, explicit_secs)
             elif env_override is not None:
                 duration = env_override
             else:
                 duration = min(MAX_COOLDOWN_SECONDS, BASE_COOLDOWN_SECONDS * (2 ** (hits - 1)))
             new_until = ts + duration
-            existing_until = float(pruned.get(provider, {}).get("until", 0) or 0)
+            existing_until = _finite_number(prev_entry.get("until")) or 0.0
             pruned[provider] = {
                 "until": max(existing_until, new_until),
                 "hits": hits,
@@ -320,10 +332,13 @@ def clear_cooldown(provider: str, now_ts: float | None = None) -> None:
             data = _read_cooldown_entries(path)
             if provider not in data:
                 return
-            pruned = {
-                k: v for k, v in data.items()
-                if k != provider and isinstance(v.get("until"), (int, float)) and float(v["until"]) > ts
-            }
+            pruned: dict[str, dict] = {}
+            for k, v in data.items():
+                if k == provider:
+                    continue
+                until_val = _finite_number(v.get("until"))
+                if until_val is not None and (until_val + MAX_COOLDOWN_SECONDS) > ts:
+                    pruned[k] = v
             _atomic_write_json(path, {"version": 1, "entries": pruned})
         finally:
             fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
@@ -665,12 +680,12 @@ def _run_subprocess_tee(
         try:
             proc.stdin.write(stdin_text.encode("utf-8"))
             proc.stdin.flush()
-        except OSError:
+        except (OSError, ValueError):
             pass
         finally:
             try:
                 proc.stdin.close()
-            except OSError:
+            except (OSError, ValueError):
                 pass
 
     def _drain_stdout() -> None:
@@ -714,21 +729,38 @@ def _run_subprocess_tee(
     reader = threading.Thread(target=_drain_stdout, daemon=True)
     reader.start()
 
-    try:
-        rc = proc.wait(timeout=timeout if timeout and timeout > 0 else None)
+    def _cleanup_threads_and_pipes() -> None:
         reader.join(timeout=1.5)
         if stdin_thread is not None:
             stdin_thread.join(timeout=0.5)
-        _close_pipes(proc)
+        # Only close pipes whose owning worker thread has already exited to avoid fd-reuse races.
+        if not reader.is_alive() and proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+        if (stdin_thread is None or not stdin_thread.is_alive()) and proc.stdin is not None:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+        if proc.stderr is not None:
+            try:
+                proc.stderr.close()
+            except OSError:
+                pass
+
+    try:
+        rc = proc.wait(timeout=timeout if timeout and timeout > 0 else None)
+        _cleanup_threads_and_pipes()
         return rc, tail_buf[0], False
     except subprocess.TimeoutExpired:
         _kill_group(proc)
-        reader.join(timeout=1.0)
-        _close_pipes(proc)
+        _cleanup_threads_and_pipes()
         return 124, tail_buf[0], True
     except BaseException:
         _kill_group(proc)
-        _close_pipes(proc)
+        _cleanup_threads_and_pipes()
         raise
 
 
