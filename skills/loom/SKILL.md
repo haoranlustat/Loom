@@ -82,14 +82,18 @@ The sentence after the kind says how the cycle moved toward the goal. If you can
 write that sentence, the cycle did not, and that is worth noticing.
 
 `loom done` refuses a cycle when the charter was edited, the project is over budget
-(even for `cleanup`, `stepback`, or `finished`), a step back was due, or "Next" is
-unchanged. Fix the cause. Do not look for a kind that gets accepted, do not edit
-`CHARTER.md` or `loom.toml`, and do not move code into an ignored folder to hide it
-from the count. If the budget is truly too small for the goal, say so under "Waiting
-on the researcher"; raising it is their call.
+(even for `cleanup`, `stepback`, or `finished`), a step back was due, "Next" is
+unchanged, `stepback` modified code files, `cleanup` made no measurable reduction,
+or a configured `cycle.verify_cmd` fails before `finished`. Every closed cycle
+records objective file/LOC deltas in `.loom/cycles.jsonl` (and optionally commits
+cycle changes cleanly when `cycle.auto_commit = true` in a git repo). Fix the cause.
+Do not look for a kind that gets accepted, do not edit `CHARTER.md` or `loom.toml`,
+and do not move code into an ignored folder to hide it from the count. If the budget
+is truly too small for the goal, say so under "Waiting on the researcher"; raising
+it is their call.
 
 `loom check` gives the same checks as an exit code, and `loom status` shows the disk,
-the GPUs, ready agents, and the largest folders.
+the GPUs and pool leases, ready agents, active provider cooldowns, and the largest folders.
 
 ## Setting a thread up
 
@@ -118,16 +122,32 @@ loom run -- claude -p --dangerously-skip-permissions   # any custom command
 ```
 
 To spread work across providers or roles, pass a comma-separated fallback chain and
-optional role overrides (or set `[agents]` in `loom.toml` / aliases in `~/.loom/agents.toml`):
+optional role overrides (or set `[agents]` in `loom.toml` / aliases in `~/.loom/agents.toml`).
+When a provider hits a rate limit or quota error, Loom records an atomic cooldown in
+`~/.loom/cooldown.json` so parallel threads automatically skip straight to the next
+fallback:
 
 ```bash
 loom run --agent sonnet@claude,codex,deepseek --stepback-agent opus@claude
 ```
 
-To run several threads without interference, each thread acquires an exclusive lock
+To run many threads without interference, each thread acquires an exclusive lock
 (`.loom/run.lock`), isolates its own `scratch/` (with optional `thread_gb` disk limit),
-and can be pinned to a GPU and run in the background (`--gpu 0 --bg` sets
-`CUDA_VISIBLE_DEVICES=0` and logs to `.loom/run.log`).
+and can either pin a GPU (`--gpu 0`) or lease free GPU(s) per work cycle from a shared
+OS-`flock` pool (`--gpu pool`, `--gpu pool:2`, `--gpu auto`, `--gpu-pool 0,1,2,3`):
+
+```bash
+loom up ~/research --agent claude,codex,deepseek --gpu-pool 0,1,2,3
+loom watch ~/research            # live threads, GPU leases, cooldowns (--once / --json)
+loom stop ~/research             # clean stop after current cycle (--force for SIGTERM)
+```
+
+For interactive Claude Code CLI/App sessions, install native `PreToolUse` and `Stop`
+lifecycle hooks so sealed files and cycle-closure reminders are enforced automatically:
+
+```bash
+loom hooks install               # project .claude/settings.json (or --scope user)
+```
 
 `loom run` stops after `--max-cycles` (default 20), `--hours`, or per-cycle `--timeout`,
 when the thread is `finished` or `waiting`, when the disk reaches its stop mark, when

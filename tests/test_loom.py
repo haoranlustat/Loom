@@ -56,9 +56,15 @@ REFUTED = textwrap.dedent('''\
 class Case(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
+        self._env_tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
         self._cwd = os.getcwd()
         os.chdir(self.root)
+        self._saved_loom_env = {
+            k: os.environ.get(k) for k in ("LOOM_COOLDOWN_FILE", "LOOM_GPU_POOL_DIR")
+        }
+        os.environ["LOOM_COOLDOWN_FILE"] = str(Path(self._env_tmp.name) / "cooldown.json")
+        os.environ["LOOM_GPU_POOL_DIR"] = str(Path(self._env_tmp.name) / "gpus")
         for name in ("LOOM_HOME", "LOOM_NOW"):
             os.environ.pop(name, None)
         (self.root / "metrics.json").write_text(METRICS)
@@ -66,6 +72,12 @@ class Case(unittest.TestCase):
 
     def tearDown(self):
         os.chdir(self._cwd)
+        for key, val in self._saved_loom_env.items():
+            if val is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = val
+        self._env_tmp.cleanup()
         self._tmp.cleanup()
 
     def run_loom(self, *argv):

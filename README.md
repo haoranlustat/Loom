@@ -131,13 +131,23 @@ loom run --agent sonnet@claude,codex,deepseek --stepback-agent opus@claude
 loom run -- claude -p --dangerously-skip-permissions   # custom headless command
 ```
 
-Each thread holds its own lock (`.loom/run.lock`), its own `scratch/`, and optionally
-its own GPU (`--gpu` sets `CUDA_VISIBLE_DEVICES`), so ten threads never step on each other:
+Each thread holds its own lock (`.loom/run.lock`), its own `scratch/`, and either
+a pinned GPU (`--gpu 0`) or a dynamic lease from a shared OS-`flock` GPU pool
+(`--gpu pool` / `--gpu-pool 0,1,2,3`), so ten threads can share four GPUs with
+zero OOM collisions and no scheduler daemon. Rate-limited providers enter a shared
+cooldown pool (`~/.loom/cooldown.json`) so sibling threads skip straight to the
+next fallback:
 
 ```bash
-loom run --home ~/research/t1 --gpu 0 --agent claude --bg
-loom run --home ~/research/t2 --gpu 1 --agent codex --bg
+loom up ~/research --agent sonnet@claude,codex,deepseek --gpu-pool 0,1,2,3
+loom watch ~/research            # live dashboard: threads, GPU leases, cooldowns
+loom stop ~/research             # stop running or GPU-waiting threads cleanly
 ```
+
+Every cycle is diff-checked without requiring git: `stepback` rejects code edits,
+`cleanup` verifies measurable reduction, `loom.toml` accepts optional `verify_cmd`
+(finish gate) and `auto_commit = true` (per-cycle git checkpointing), and interactive
+Claude Code sessions can enforce the same guards via `loom hooks install`.
 
 Every run stops by itself after 20 cycles (`--max-cycles`, `--hours`, `--timeout`),
 when the thread is finished or waiting on you, when the disk reaches its stop mark,
@@ -146,14 +156,16 @@ or when you run `loom stop`.
 **4. Look in** whenever you like.
 
 ```bash
-loom threads ~/research        # live status, goal, last cycle, next step, questions for you
-loom status                    # disk, GPUs, CPU, ready agents, largest folders
+loom watch ~/research          # live portfolio view (or --once / --json)
+loom threads ~/research        # live status, goal, last cycle, next step, asks
+loom status                    # disk, GPUs, GPU pool leases, ready agents, cooldowns
 loom stop ~/research           # stop running threads cleanly after their current cycle
 ```
 
 To watch a whole thread run in one second, with a stand-in for the agent, try the
 [walkthrough](examples/thread). The full method, as your agents read it, is in
-[`SKILL.md`](skills/loom/SKILL.md).
+[`SKILL.md`](skills/loom/SKILL.md), and the 4-layer harness design is in
+[`ARCHITECTURE.md`](ARCHITECTURE.md).
 
 ## When a result has to be trusted
 

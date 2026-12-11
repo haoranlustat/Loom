@@ -7,25 +7,37 @@ or custom shell commands — per thread, per cycle role, or as a fallback chain.
 """
 from __future__ import annotations
 
+import codecs
+import datetime as _dt
+import fcntl
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Callable
 
 
 class AgentError(Exception):
     pass
+
+
+class RateLimitError(AgentError):
+    def __init__(self, message: str, retry_after: float | None = None):
+        super().__init__(message)
+        self.retry_after = retry_after
 
 
 # Built-in CLI harnesses: name -> (binary, base_args, model_flag, prompt_mode)
@@ -74,16 +86,40 @@ API_HINTS = {
 
 MAX_FILE_BYTES = 32768
 MAX_OUTPUT_CHARS = 16384
+MAX_CLI_TAIL_CHARS = 8192
 DEFAULT_API_TURNS = 24
+BASE_COOLDOWN_SECONDS = 30.0
+MIN_COOLDOWN_SECONDS = 1.0
+MAX_COOLDOWN_SECONDS = 600.0
 PROTECTED_FILES = {"CHARTER.md", "loom.toml"}
 PROTECTED_FILES_LOWER = {name.lower() for name in PROTECTED_FILES}
 POSIX_SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
+
+RATE_LIMIT_RE = re.compile(
+    r"(?:"
+    r"\b(?:http|status|status_code|error|code)[:\s=]+(?:429|503|529)\b"
+    r"|\b429\s+too\s+many\s+requests\b"
+    r"|\btoo\s+many\s+requests\b"
+    r"|\brate[\s_-]?limit(?:ed|s|_exceeded)?\b"
+    r"|\bquota[\s_-]?exceeded\b"
+    r"|\binsufficient[\s_-]?quota\b"
+    r"|\bexceeded\s+your\s+(?:current\s+)?quota\b"
+    r"|\busage\s+limit(?:\s+reached)?\b"
+    r"|\bhit\s+your\s+(?:usage\s+|rate\s+)?limit\b"
+    r"|\bcredit\s+balance\s+is\s+too\s+low\b"
+    r"|\bout\s+of\s+credits\b"
+    r"|\boverloaded_error\b"
+    r"|\bservice\s+overloaded\b"
+    r")",
+    re.IGNORECASE,
+)
 
 
 @dataclass
 class AgentSpec:
     label: str
     kind: str  # "cli" | "api" | "app" | "raw"
+    provider: str = ""
     cmd: list[str] = field(default_factory=list)
     prompt_mode: str = "arg"  # "arg" | "stdin" | "stdin_dash" | "placeholder"
     add_cd_flag: str = ""     # e.g. "-C" for codex exec
@@ -101,6 +137,196 @@ class RunResult:
     reason: str = ""
     unavailable: bool = False  # binary or API key missing (never ran)
     stopped: bool = False      # user requested stop (e.g. GUI app handoff)
+    rate_limited: bool = False
+    retry_after: float | None = None
+
+
+# ---------------------------------------------------------------------------
+# shared provider rate-limit cooldown pool (~/.loom/cooldown.json)
+# ---------------------------------------------------------------------------
+
+def is_rate_limit_error(text: str) -> bool:
+    return bool(text and RATE_LIMIT_RE.search(text))
+
+
+def parse_retry_after(value: str | None) -> float | None:
+    if not value:
+        return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    try:
+        secs = float(raw)
+        if secs > 0:
+            return min(MAX_COOLDOWN_SECONDS, max(MIN_COOLDOWN_SECONDS, secs))
+    except ValueError:
+        pass
+    try:
+        when = parsedate_to_datetime(raw)
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=_dt.timezone.utc)
+        delta = (when - _dt.datetime.now(_dt.timezone.utc)).total_seconds()
+        if delta > 0:
+            return min(MAX_COOLDOWN_SECONDS, max(MIN_COOLDOWN_SECONDS, delta))
+    except (TypeError, ValueError, OverflowError):
+        pass
+    return None
+
+
+def _env_cooldown_override() -> float | None:
+    raw = os.environ.get("LOOM_COOLDOWN_SECONDS", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return None
+
+
+def cooldown_path() -> Path:
+    raw = os.environ.get("LOOM_COOLDOWN_FILE", "").strip()
+    return Path(raw).expanduser() if raw else Path.home() / ".loom" / "cooldown.json"
+
+
+def _cooldown_lock_path(path: Path) -> Path:
+    return path.parent / "cooldown.lock"
+
+
+def _atomic_write_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}"
+    try:
+        with tmp.open("w", encoding="utf-8") as handle:
+            json.dump(data, handle, indent=2, ensure_ascii=False)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _read_cooldown_entries(path: Path) -> dict[str, dict]:
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return {}
+        entries = raw.get("entries") if isinstance(raw.get("entries"), dict) else raw
+        out: dict[str, dict] = {}
+        for key, entry in entries.items():
+            if isinstance(key, str) and isinstance(entry, dict) and "until" in entry:
+                out[key] = entry
+        return out
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def active_cooldowns(now_ts: float | None = None) -> dict[str, dict]:
+    """Return currently active (unexpired) provider cooldowns with remaining seconds."""
+    ts = time.time() if now_ts is None else now_ts
+    data = _read_cooldown_entries(cooldown_path())
+    active: dict[str, dict] = {}
+    for provider, entry in data.items():
+        try:
+            until = float(entry.get("until", 0))
+        except (TypeError, ValueError):
+            continue
+        rem = until - ts
+        if rem > 0:
+            active[provider] = {
+                "until": until,
+                "remaining": rem,
+                "hits": int(entry.get("hits", 1) or 1),
+                "reason": str(entry.get("reason", "")),
+                "by_thread": str(entry.get("by_thread") or entry.get("by") or ""),
+            }
+    return active
+
+
+def cooldown_remaining(provider: str, now_ts: float | None = None) -> tuple[float, str]:
+    """Return (seconds_remaining, reason) if provider is cooled down, else (0.0, '')."""
+    if not provider or provider == "app":
+        return 0.0, ""
+    entry = active_cooldowns(now_ts).get(provider)
+    if not entry:
+        return 0.0, ""
+    return entry["remaining"], entry["reason"]
+
+
+def record_cooldown(
+    provider: str,
+    *,
+    seconds: float | None = None,
+    reason: str = "",
+    by: str = "",
+    now_ts: float | None = None,
+) -> float:
+    """Atomically record a shared provider cooldown with exponential backoff."""
+    if not provider or provider == "app":
+        return 0.0
+    ts = time.time() if now_ts is None else now_ts
+    path = cooldown_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = _cooldown_lock_path(path)
+    with lock_path.open("a+", encoding="utf-8") as lock_handle:
+        fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
+        try:
+            data = _read_cooldown_entries(path)
+            pruned = {
+                k: v for k, v in data.items()
+                if isinstance(v.get("until"), (int, float)) and float(v["until"]) > ts
+            }
+            prev_hits = int(pruned.get(provider, {}).get("hits", 0) or 0)
+            hits = prev_hits + 1
+            env_override = _env_cooldown_override()
+            if seconds is not None and seconds > 0:
+                duration = min(MAX_COOLDOWN_SECONDS, float(seconds))
+            elif env_override is not None:
+                duration = env_override
+            else:
+                duration = min(MAX_COOLDOWN_SECONDS, BASE_COOLDOWN_SECONDS * (2 ** (hits - 1)))
+            new_until = ts + duration
+            existing_until = float(pruned.get(provider, {}).get("until", 0) or 0)
+            pruned[provider] = {
+                "until": max(existing_until, new_until),
+                "hits": hits,
+                "reason": reason[:200],
+                "by_thread": by,
+                "updated_at": _dt.datetime.fromtimestamp(ts, _dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            }
+            _atomic_write_json(path, {"version": 1, "entries": pruned})
+        finally:
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+    return duration
+
+
+def clear_cooldown(provider: str, now_ts: float | None = None) -> None:
+    """Clear a provider's cooldown entry after a successful run."""
+    if not provider:
+        return
+    path = cooldown_path()
+    if not path.is_file():
+        return
+    ts = time.time() if now_ts is None else now_ts
+    lock_path = _cooldown_lock_path(path)
+    with lock_path.open("a+", encoding="utf-8") as lock_handle:
+        fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
+        try:
+            data = _read_cooldown_entries(path)
+            if provider not in data:
+                return
+            pruned = {
+                k: v for k, v in data.items()
+                if k != provider and isinstance(v.get("until"), (int, float)) and float(v["until"]) > ts
+            }
+            _atomic_write_json(path, {"version": 1, "entries": pruned})
+        finally:
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
 
 
 def load_user_aliases() -> dict:
@@ -180,7 +406,7 @@ def resolve_specs(
             return
 
         if provider_key == "app":
-            out.append(AgentSpec(label="app", kind="app"))
+            out.append(AgentSpec(label="app", kind="app", provider=""))
             return
 
         if provider_key in CLI_PRESETS:
@@ -190,7 +416,7 @@ def resolve_specs(
                 cmd.extend([model_flag, model])
             label = f"{model}@{provider_key}" if model else provider_key
             out.append(AgentSpec(
-                label=label, kind="cli", cmd=cmd, prompt_mode=pmode,
+                label=label, kind="cli", provider=binary, cmd=cmd, prompt_mode=pmode,
                 add_cd_flag="-C" if provider_key == "codex" else "",
             ))
             return
@@ -200,12 +426,15 @@ def resolve_specs(
             if provider_key == "api":
                 base = os.environ.get("LOOM_API_BASE", "").strip() or default_base
                 chosen_model = model or os.environ.get("LOOM_MODEL", "").strip() or default_model
+                host = (urllib.parse.urlparse(base).hostname or "api").lower()
+                canon_provider = f"api:{host}"
             else:
                 base = default_base
                 chosen_model = model or default_model
+                canon_provider = "xai" if provider_key == "grok-api" else provider_key
             label = f"{chosen_model}@{provider_key}" if model else provider_key
             out.append(AgentSpec(
-                label=label, kind="api", api_base=base, api_model=chosen_model,
+                label=label, kind="api", provider=canon_provider, api_base=base, api_model=chosen_model,
                 api_key_env=env_key, api_style=style,
             ))
             return
@@ -253,7 +482,9 @@ def _from_alias_table(name: str, entry: dict, model_override: str | None) -> Age
         else:
             pmode = "arg"
         label = f"{model_override}@{name}" if model_override else name
-        return AgentSpec(label=label, kind="cli", cmd=cmd, prompt_mode=pmode)
+        explicit_provider = str(entry.get("provider") or "").strip().lower()
+        provider = explicit_provider or f"alias:{name.lower()}"
+        return AgentSpec(label=label, kind="cli", provider=provider, cmd=cmd, prompt_mode=pmode)
     if "api_base" in entry or "model" in entry:
         style = str(entry.get("style", "openai")).strip().lower()
         if style not in ("openai", "anthropic"):
@@ -270,9 +501,13 @@ def _from_alias_table(name: str, entry: dict, model_override: str | None) -> Age
         raw_turns = entry.get("max_turns", DEFAULT_API_TURNS)
         if isinstance(raw_turns, bool) or not isinstance(raw_turns, int) or raw_turns < 1:
             raise AgentError(f"agent alias {name!r}: `max_turns` must be an integer >= 1")
+        explicit_provider = str(entry.get("provider") or "").strip().lower()
+        host = (urllib.parse.urlparse(api_base).hostname or name).lower()
+        provider = explicit_provider or f"api:{host}"
         return AgentSpec(
             label=f"{model_override}@{name}" if model_override else name,
             kind="api",
+            provider=provider,
             api_base=api_base,
             api_model=model_override or str(entry.get("model") or "gpt-4o"),
             api_key_env=key_env,
@@ -288,7 +523,8 @@ def raw_command_spec(command: list[str]) -> AgentSpec:
         raise AgentError("give an agent with --agent NAME or after --, for example: "
                          "loom run --agent claude")
     pmode = "placeholder" if any("{prompt}" in part for part in command) else "arg"
-    return AgentSpec(label=Path(command[0]).name, kind="raw", cmd=list(command), prompt_mode=pmode)
+    name = Path(command[0]).name
+    return AgentSpec(label=name, kind="raw", provider="", cmd=list(command), prompt_mode=pmode)
 
 
 def available_summary() -> list[str]:
@@ -355,9 +591,14 @@ def _run_subprocess(
     stdin_text: str | None = None,
     timeout: float | None = None,
     capture: bool = False,
+    tee: bool = False,
     devnull_stdin: bool = False,
 ) -> tuple[int, str, bool]:
     """Run a subprocess in its own process group. Returns (returncode, output, timed_out)."""
+    if tee:
+        return _run_subprocess_tee(
+            cmd, cwd, env, stdin_text=stdin_text, timeout=timeout, devnull_stdin=devnull_stdin,
+        )
     kwargs: dict = {
         "cwd": str(cwd),
         "env": env,
@@ -394,6 +635,103 @@ def _run_subprocess(
         raise
 
 
+def _run_subprocess_tee(
+    cmd: list[str],
+    cwd: Path,
+    env: dict[str, str],
+    *,
+    stdin_text: str | None = None,
+    timeout: float | None = None,
+    devnull_stdin: bool = False,
+) -> tuple[int, str, bool]:
+    """Stream subprocess stdout/stderr live to sys.stdout while retaining tail for error detection."""
+    kwargs: dict = {
+        "cwd": str(cwd),
+        "env": env,
+        "start_new_session": True,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.STDOUT,
+    }
+    if stdin_text is not None:
+        kwargs["stdin"] = subprocess.PIPE
+    elif devnull_stdin:
+        kwargs["stdin"] = subprocess.DEVNULL
+    proc = subprocess.Popen(cmd, **kwargs)
+    out_stream = sys.stdout
+    tail_buf: list[str] = [""]
+
+    def _feed_stdin() -> None:
+        assert proc.stdin is not None
+        try:
+            proc.stdin.write(stdin_text.encode("utf-8"))
+            proc.stdin.flush()
+        except OSError:
+            pass
+        finally:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+
+    def _drain_stdout() -> None:
+        assert proc.stdout is not None
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        fd = proc.stdout.fileno()
+        try:
+            while True:
+                try:
+                    chunk = os.read(fd, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                text = decoder.decode(chunk)
+                if text:
+                    tail_buf[0] = (tail_buf[0] + text)[-MAX_CLI_TAIL_CHARS:]
+                    try:
+                        out_stream.write(text)
+                        out_stream.flush()
+                    except (OSError, ValueError):
+                        pass
+            rest = decoder.decode(b"", final=True)
+            if rest:
+                tail_buf[0] = (tail_buf[0] + rest)[-MAX_CLI_TAIL_CHARS:]
+                try:
+                    out_stream.write(rest)
+                    out_stream.flush()
+                except (OSError, ValueError):
+                    pass
+        finally:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+
+    stdin_thread = None
+    if stdin_text is not None:
+        stdin_thread = threading.Thread(target=_feed_stdin, daemon=True)
+        stdin_thread.start()
+    reader = threading.Thread(target=_drain_stdout, daemon=True)
+    reader.start()
+
+    try:
+        rc = proc.wait(timeout=timeout if timeout and timeout > 0 else None)
+        reader.join(timeout=1.5)
+        if stdin_thread is not None:
+            stdin_thread.join(timeout=0.5)
+        _close_pipes(proc)
+        return rc, tail_buf[0], False
+    except subprocess.TimeoutExpired:
+        _kill_group(proc)
+        reader.join(timeout=1.0)
+        _close_pipes(proc)
+        return 124, tail_buf[0], True
+    except BaseException:
+        _kill_group(proc)
+        _close_pipes(proc)
+        raise
+
+
 def _run_cli(spec: AgentSpec, prompt: str, cwd: Path, env: dict[str, str],
              timeout: float | None) -> RunResult:
     cmd = list(spec.cmd)
@@ -411,8 +749,8 @@ def _run_cli(spec: AgentSpec, prompt: str, cwd: Path, env: dict[str, str],
         cmd.append(prompt)
 
     try:
-        rc, _out, timed_out = _run_subprocess(
-            cmd, cwd, env, stdin_text=stdin_text, timeout=timeout, devnull_stdin=True,
+        rc, tail, timed_out = _run_subprocess(
+            cmd, cwd, env, stdin_text=stdin_text, timeout=timeout, tee=True, devnull_stdin=True,
         )
     except FileNotFoundError:
         base_name = spec.label.split("@")[-1].lower()
@@ -425,6 +763,12 @@ def _run_cli(spec: AgentSpec, prompt: str, cwd: Path, env: dict[str, str],
     if timed_out:
         return RunResult(ok=False, reason=f"{spec.label} timed out after {int(timeout or 0)}s")
     if rc != 0:
+        if is_rate_limit_error(tail):
+            return RunResult(
+                ok=False,
+                reason=f"{spec.label} hit rate limit (exit {rc})",
+                rate_limited=True,
+            )
         return RunResult(ok=False, reason=f"{spec.label} exited with code {rc}")
     return RunResult(ok=True)
 
@@ -575,7 +919,11 @@ def _http_post_json(url: str, payload: dict, headers: dict[str, str], timeout: f
             body = exc.read().decode("utf-8", errors="replace").strip()[:240]
         except OSError:
             pass
-        raise AgentError(f"HTTP {exc.code}: {body or exc.reason}") from exc
+        msg = f"HTTP {exc.code}: {body or exc.reason}"
+        if exc.code in (429, 503, 529) or is_rate_limit_error(msg):
+            retry_header = exc.headers.get("Retry-After") if exc.headers else None
+            raise RateLimitError(msg, retry_after=parse_retry_after(retry_header)) from exc
+        raise AgentError(msg) from exc
     except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
         raise AgentError(f"request failed: {exc}") from exc
 
@@ -638,8 +986,14 @@ def _loop_openai(
             if isinstance(data, dict) and data.get("error"):
                 raise AgentError(str(data["error"])[:240])
             msg = data["choices"][0]["message"]
+        except RateLimitError as exc:
+            return RunResult(
+                ok=False, reason=f"{spec.label}: {exc}",
+                rate_limited=True, retry_after=exc.retry_after,
+            )
         except (AgentError, KeyError, IndexError, TypeError) as exc:
-            return RunResult(ok=False, reason=f"{spec.label}: {exc}")
+            msg = f"{spec.label}: {exc}"
+            return RunResult(ok=False, reason=msg, rate_limited=is_rate_limit_error(msg))
 
         tool_calls = msg.get("tool_calls") or []
         assistant_entry: dict = {"role": "assistant", "content": msg.get("content") or ""}
@@ -725,8 +1079,14 @@ def _loop_anthropic(
             blocks = data.get("content") or []
             if not isinstance(blocks, list):
                 raise ValueError("missing content blocks")
+        except RateLimitError as exc:
+            return RunResult(
+                ok=False, reason=f"{spec.label}: {exc}",
+                rate_limited=True, retry_after=exc.retry_after,
+            )
         except (AgentError, ValueError, TypeError) as exc:
-            return RunResult(ok=False, reason=f"{spec.label}: {exc}")
+            msg = f"{spec.label}: {exc}"
+            return RunResult(ok=False, reason=msg, rate_limited=is_rate_limit_error(msg))
 
         messages.append({"role": "assistant", "content": blocks})
         uses = [b for b in blocks if isinstance(b, dict) and b.get("type") == "tool_use"]
