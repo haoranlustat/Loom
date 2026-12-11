@@ -8,12 +8,14 @@ or custom shell commands — per thread, per cycle role, or as a fallback chain.
 from __future__ import annotations
 
 import codecs
+import collections
 import datetime as _dt
 import fcntl
 import json
 import math
 import os
 import re
+import selectors
 import shlex
 import shutil
 import signal
@@ -88,6 +90,7 @@ API_HINTS = {
 MAX_FILE_BYTES = 32768
 MAX_OUTPUT_CHARS = 16384
 MAX_CLI_TAIL_CHARS = 8192
+DEFAULT_MAX_CAPTURE_BYTES = 64 * 1024
 DEFAULT_API_TURNS = 24
 BASE_COOLDOWN_SECONDS = 30.0
 MIN_COOLDOWN_SECONDS = 1.0
@@ -186,13 +189,30 @@ def _env_cooldown_override() -> float | None:
     return None
 
 
-def cooldown_path() -> Path:
+def cooldown_path() -> Path | None:
+    if "LOOM_COOLDOWN_FILE" not in os.environ:
+        return Path.home() / ".loom" / "cooldown.json"
     raw = os.environ.get("LOOM_COOLDOWN_FILE", "").strip()
-    return Path(raw).expanduser() if raw else Path.home() / ".loom" / "cooldown.json"
+    if raw.lower() in ("", "off", "none"):
+        return None
+    return Path(raw).expanduser()
 
 
 def _cooldown_lock_path(path: Path) -> Path:
-    return path.parent / "cooldown.lock"
+    lock_path = Path(f"{path}.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    return lock_path
+
+
+def _open_lockfile(path: Path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o666)
+    try:
+        os.set_inheritable(fd, False)
+        return os.fdopen(fd, "r+", encoding="utf-8")
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 def _atomic_write_json(path: Path, data: dict) -> None:
@@ -236,8 +256,11 @@ def _finite_number(value) -> float | None:
 
 def active_cooldowns(now_ts: float | None = None) -> dict[str, dict]:
     """Return currently active (unexpired) provider cooldowns with remaining seconds."""
+    path = cooldown_path()
+    if path is None:
+        return {}
     ts = time.time() if now_ts is None else now_ts
-    data = _read_cooldown_entries(cooldown_path())
+    data = _read_cooldown_entries(path)
     active: dict[str, dict] = {}
     for provider, entry in data.items():
         until = _finite_number(entry.get("until"))
@@ -276,11 +299,13 @@ def record_cooldown(
     """Atomically record a shared provider cooldown with exponential backoff."""
     if not provider or provider == "app":
         return 0.0
-    ts = time.time() if now_ts is None else now_ts
     path = cooldown_path()
+    if path is None:
+        return 0.0
+    ts = time.time() if now_ts is None else now_ts
     path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = _cooldown_lock_path(path)
-    with lock_path.open("a+", encoding="utf-8") as lock_handle:
+    with _open_lockfile(lock_path) as lock_handle:
         fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
         try:
             data = _read_cooldown_entries(path)
@@ -293,22 +318,35 @@ def record_cooldown(
                     pruned[k] = v
             prev_entry = pruned.get(provider, {})
             prev_hits = int(prev_entry.get("hits", 0) or 0)
-            hits = prev_hits + 1
+            existing_until = _finite_number(prev_entry.get("until")) or 0.0
             env_override = _env_cooldown_override()
             explicit_secs = _finite_number(seconds) if seconds is not None else None
             if explicit_secs is not None and explicit_secs > 0:
-                duration = min(MAX_COOLDOWN_SECONDS, explicit_secs)
-            elif env_override is not None:
-                duration = env_override
+                explicit_secs = min(MAX_COOLDOWN_SECONDS, explicit_secs)
             else:
-                duration = min(MAX_COOLDOWN_SECONDS, BASE_COOLDOWN_SECONDS * (2 ** (hits - 1)))
-            new_until = ts + duration
-            existing_until = _finite_number(prev_entry.get("until")) or 0.0
+                explicit_secs = None
+
+            if existing_until > ts:
+                # Active cooldown already exists (e.g., concurrent sibling hits on the same burst):
+                # keep hit count steady and only extend if an explicit longer Retry-After arrived.
+                hits = max(1, prev_hits)
+                until = max(existing_until, ts + explicit_secs) if explicit_secs is not None else existing_until
+                duration = max(0.0, until - ts)
+            else:
+                hits = prev_hits + 1
+                if explicit_secs is not None:
+                    duration = explicit_secs
+                elif env_override is not None:
+                    duration = env_override
+                else:
+                    duration = min(MAX_COOLDOWN_SECONDS, BASE_COOLDOWN_SECONDS * (2 ** (hits - 1)))
+                until = ts + duration
+
             pruned[provider] = {
-                "until": max(existing_until, new_until),
+                "until": until,
                 "hits": hits,
-                "reason": reason[:200],
-                "by_thread": by,
+                "reason": (reason[:200] if reason else str(prev_entry.get("reason", ""))[:200]),
+                "by_thread": by or str(prev_entry.get("by_thread") or ""),
                 "updated_at": _dt.datetime.fromtimestamp(ts, _dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             }
             _atomic_write_json(path, {"version": 1, "entries": pruned})
@@ -322,11 +360,11 @@ def clear_cooldown(provider: str, now_ts: float | None = None) -> None:
     if not provider:
         return
     path = cooldown_path()
-    if not path.is_file():
+    if path is None or not path.is_file():
         return
     ts = time.time() if now_ts is None else now_ts
     lock_path = _cooldown_lock_path(path)
-    with lock_path.open("a+", encoding="utf-8") as lock_handle:
+    with _open_lockfile(lock_path) as lock_handle:
         fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
         try:
             data = _read_cooldown_entries(path)
@@ -565,28 +603,89 @@ def available_summary() -> list[str]:
 # subprocess execution with process-group timeout and clean cancellation
 # ---------------------------------------------------------------------------
 
-def _kill_group(proc: subprocess.Popen) -> None:
+def _pgid_alive(pgid: int, proc: subprocess.Popen | None = None) -> bool:
+    if proc is not None:
+        proc.poll()
     try:
-        os.killpg(proc.pid, signal.SIGTERM)
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
     except OSError:
-        try:
-            proc.terminate()
-        except OSError:
-            return
+        return False
+
+
+def _reap_process_group(
+    pgid: int,
+    proc: subprocess.Popen | None = None,
+    grace: float = 2.0,
+) -> None:
+    """Ensure every process in `pgid` (including orphaned grandchildren) exits."""
+    if pgid <= 0:
+        return
+    if not _pgid_alive(pgid, proc):
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=max(0.1, grace))
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=1.0)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+            except OSError:
+                pass
+        return
+
     try:
-        proc.wait(timeout=3)
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        if proc is not None:
+            proc.poll()
+        return
+    except OSError:
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+
+    deadline = time.monotonic() + max(0.0, grace)
+    while time.monotonic() < deadline:
+        if not _pgid_alive(pgid, proc):
+            return
+        time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+
+    if not _pgid_alive(pgid, proc):
+        return
+
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        if proc is not None:
+            proc.poll()
+        return
+    except OSError:
+        if proc is not None and proc.poll() is None:
             try:
                 proc.kill()
             except OSError:
                 pass
-        try:
-            proc.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            pass
+
+    kill_deadline = time.monotonic() + 1.0
+    while time.monotonic() < kill_deadline:
+        if not _pgid_alive(pgid, proc):
+            return
+        time.sleep(min(0.05, max(0.0, kill_deadline - time.monotonic())))
+    if proc is not None:
+        proc.poll()
+
+
+def _kill_group(proc: subprocess.Popen) -> None:
+    _reap_process_group(proc.pid, proc, grace=2.0)
 
 
 def _close_pipes(proc: subprocess.Popen) -> None:
@@ -596,6 +695,198 @@ def _close_pipes(proc: subprocess.Popen) -> None:
                 stream.close()
             except OSError:
                 pass
+
+
+def _run_subprocess_capture(
+    cmd: list[str],
+    cwd: Path,
+    env: dict[str, str],
+    *,
+    stdin_text: str | None = None,
+    timeout: float | None = None,
+    devnull_stdin: bool = False,
+    reap_group: bool = False,
+    max_capture_bytes: int = DEFAULT_MAX_CAPTURE_BYTES,
+    track_pgids: list[int] | None = None,
+) -> tuple[int, str, bool]:
+    """Capture bounded rolling tail of stdout/stderr without hanging on detached pipe holders."""
+    kwargs: dict = {
+        "cwd": str(cwd),
+        "env": env,
+        "start_new_session": True,
+        "bufsize": 0,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.STDOUT,
+    }
+    if stdin_text is not None:
+        kwargs["stdin"] = subprocess.PIPE
+    elif devnull_stdin:
+        kwargs["stdin"] = subprocess.DEVNULL
+    proc = subprocess.Popen(cmd, **kwargs)
+    assert proc.stdout is not None
+
+    limit = max(0, int(max_capture_bytes))
+    chunks: collections.deque[bytes] = collections.deque()
+    buf_len = 0
+
+    def _append_chunk(chunk: bytes) -> None:
+        nonlocal buf_len
+        if limit == 0 or not chunk:
+            return
+        if len(chunk) >= limit:
+            chunks.clear()
+            chunks.append(chunk[-limit:])
+            buf_len = limit
+            return
+        chunks.append(chunk)
+        buf_len += len(chunk)
+        while buf_len > limit:
+            overflow = buf_len - limit
+            if len(chunks[0]) <= overflow:
+                buf_len -= len(chunks.popleft())
+            else:
+                chunks[0] = chunks[0][overflow:]
+                buf_len -= overflow
+
+    sel = selectors.DefaultSelector()
+    stdout_fd = proc.stdout.fileno()
+    os.set_blocking(stdout_fd, False)
+    sel.register(stdout_fd, selectors.EVENT_READ)
+
+    stdin_fd: int | None = None
+    stdin_bytes = b""
+    stdin_offset = 0
+    if stdin_text is not None and proc.stdin is not None:
+        stdin_bytes = stdin_text.encode("utf-8")
+        if not stdin_bytes:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+        else:
+            stdin_fd = proc.stdin.fileno()
+            os.set_blocking(stdin_fd, False)
+            sel.register(stdin_fd, selectors.EVENT_WRITE)
+
+    deadline = (time.monotonic() + timeout) if timeout and timeout > 0 else None
+    eof = False
+    timed_out = False
+    rc: int | None = None
+
+    try:
+        while True:
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    timed_out = True
+                    break
+                wait = min(0.05, rem)
+            else:
+                wait = 0.05
+
+            if sel.get_map():
+                events = sel.select(timeout=wait)
+            else:
+                events = []
+                try:
+                    proc.wait(timeout=wait)
+                except subprocess.TimeoutExpired:
+                    pass
+            for key, _mask in events:
+                if key.fd == stdout_fd:
+                    try:
+                        chunk = os.read(stdout_fd, 65536)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        eof = True
+                        sel.unregister(stdout_fd)
+                        continue
+                    if not chunk:
+                        eof = True
+                        sel.unregister(stdout_fd)
+                    else:
+                        _append_chunk(chunk)
+                elif stdin_fd is not None and key.fd == stdin_fd:
+                    try:
+                        written = os.write(stdin_fd, stdin_bytes[stdin_offset:stdin_offset + 65536])
+                        stdin_offset += written
+                        if stdin_offset >= len(stdin_bytes):
+                            sel.unregister(stdin_fd)
+                            stdin_fd = None
+                            if proc.stdin is not None:
+                                proc.stdin.close()
+                    except BlockingIOError:
+                        pass
+                    except OSError:
+                        sel.unregister(stdin_fd)
+                        stdin_fd = None
+                        if proc.stdin is not None:
+                            try:
+                                proc.stdin.close()
+                            except OSError:
+                                pass
+
+            rc = proc.poll()
+            if rc is not None:
+                if stdin_fd is not None:
+                    try:
+                        sel.unregister(stdin_fd)
+                    except (KeyError, ValueError):
+                        pass
+                    stdin_fd = None
+                    if proc.stdin is not None:
+                        try:
+                            proc.stdin.close()
+                        except OSError:
+                            pass
+                if not eof:
+                    drain_until = time.monotonic() + 0.05
+                    while not eof:
+                        rem_drain = drain_until - time.monotonic()
+                        if rem_drain <= 0:
+                            break
+                        ready = sel.select(timeout=rem_drain)
+                        if not ready:
+                            break
+                        for key, _mask in ready:
+                            if key.fd == stdout_fd:
+                                try:
+                                    chunk = os.read(stdout_fd, 65536)
+                                except BlockingIOError:
+                                    continue
+                                except OSError:
+                                    eof = True
+                                    sel.unregister(stdout_fd)
+                                    break
+                                if not chunk:
+                                    eof = True
+                                    sel.unregister(stdout_fd)
+                                    break
+                                _append_chunk(chunk)
+                break
+
+        if timed_out:
+            _reap_process_group(proc.pid, proc)
+            output = b"".join(chunks).decode("utf-8", errors="replace")
+            return 124, output, True
+
+        if reap_group:
+            _reap_process_group(proc.pid, proc)
+        elif track_pgids is not None and _pgid_alive(proc.pid, proc):
+            track_pgids.append(proc.pid)
+
+        output = b"".join(chunks).decode("utf-8", errors="replace")
+        return (rc if rc is not None else 0), output, False
+    except BaseException:
+        _reap_process_group(proc.pid, proc)
+        raise
+    finally:
+        try:
+            sel.close()
+        except OSError:
+            pass
+        _close_pipes(proc)
 
 
 def _run_subprocess(
@@ -608,11 +899,24 @@ def _run_subprocess(
     capture: bool = False,
     tee: bool = False,
     devnull_stdin: bool = False,
+    reap_group: bool = False,
+    max_capture_bytes: int = DEFAULT_MAX_CAPTURE_BYTES,
+    track_pgids: list[int] | None = None,
 ) -> tuple[int, str, bool]:
     """Run a subprocess in its own process group. Returns (returncode, output, timed_out)."""
     if tee:
         return _run_subprocess_tee(
             cmd, cwd, env, stdin_text=stdin_text, timeout=timeout, devnull_stdin=devnull_stdin,
+        )
+    if capture:
+        return _run_subprocess_capture(
+            cmd, cwd, env,
+            stdin_text=stdin_text,
+            timeout=timeout,
+            devnull_stdin=devnull_stdin,
+            reap_group=reap_group,
+            max_capture_bytes=max_capture_bytes,
+            track_pgids=track_pgids,
         )
     kwargs: dict = {
         "cwd": str(cwd),
@@ -625,27 +929,23 @@ def _run_subprocess(
         kwargs["stdin"] = subprocess.PIPE
     elif devnull_stdin:
         kwargs["stdin"] = subprocess.DEVNULL
-    if capture:
-        kwargs["stdout"] = subprocess.PIPE
-        kwargs["stderr"] = subprocess.STDOUT
     proc = subprocess.Popen(cmd, **kwargs)
     try:
         out, _ = proc.communicate(
             input=stdin_text,
             timeout=timeout if timeout and timeout > 0 else None,
         )
+        if reap_group:
+            _reap_process_group(proc.pid, proc)
+        elif track_pgids is not None and _pgid_alive(proc.pid, proc):
+            track_pgids.append(proc.pid)
         return proc.returncode, out or "", False
     except subprocess.TimeoutExpired:
-        _kill_group(proc)
-        partial = ""
-        try:
-            out, _ = proc.communicate(timeout=1)
-            partial = out or ""
-        except Exception:
-            _close_pipes(proc)
-        return 124, partial, True
+        _reap_process_group(proc.pid, proc)
+        _close_pipes(proc)
+        return 124, "", True
     except BaseException:
-        _kill_group(proc)
+        _reap_process_group(proc.pid, proc)
         _close_pipes(proc)
         raise
 
@@ -752,14 +1052,15 @@ def _run_subprocess_tee(
 
     try:
         rc = proc.wait(timeout=timeout if timeout and timeout > 0 else None)
+        _reap_process_group(proc.pid, proc)
         _cleanup_threads_and_pipes()
         return rc, tail_buf[0], False
     except subprocess.TimeoutExpired:
-        _kill_group(proc)
+        _reap_process_group(proc.pid, proc)
         _cleanup_threads_and_pipes()
         return 124, tail_buf[0], True
     except BaseException:
-        _kill_group(proc)
+        _reap_process_group(proc.pid, proc)
         _cleanup_threads_and_pipes()
         raise
 
@@ -885,7 +1186,7 @@ def _posix_shell() -> str:
 
 
 def _exec_tool(name: str, args: dict, cwd: Path, env: dict[str, str],
-               cmd_timeout: float) -> str:
+               cmd_timeout: float, *, track_pgids: list[int] | None = None) -> str:
     try:
         if name == "read_file":
             target = _safe_path(cwd, args.get("path", ""))
@@ -903,7 +1204,11 @@ def _exec_tool(name: str, args: dict, cwd: Path, env: dict[str, str],
             target = _safe_path(cwd, args.get("path", ""))
             rel = target.relative_to(root_resolved).as_posix()
             parts_lower = [part.lower() for part in Path(rel).parts]
-            if rel.lower() in PROTECTED_FILES_LOWER or (parts_lower and parts_lower[0] == ".loom"):
+            if (
+                rel.lower() in PROTECTED_FILES_LOWER
+                or Path(rel).name.lower() == "charter.md"
+                or (parts_lower and parts_lower[0] == ".loom")
+            ):
                 return f"error: {rel} is protected by Loom and cannot be edited directly."
             if target == root_resolved or target.is_dir():
                 return f"error: cannot overwrite directory: {rel}"
@@ -920,6 +1225,7 @@ def _exec_tool(name: str, args: dict, cwd: Path, env: dict[str, str],
             rc, output, timed_out = _run_subprocess(
                 [_posix_shell(), "-c", command],
                 cwd, env, timeout=cmd_timeout, capture=True, devnull_stdin=True,
+                track_pgids=track_pgids,
             )
             if len(output) > MAX_OUTPUT_CHARS:
                 output = output[:MAX_OUTPUT_CHARS] + "\n...[output truncated]"
@@ -983,9 +1289,18 @@ def _run_api(
             return 180.0
         return max(1.0, deadline - time.monotonic())
 
-    if spec.api_style == "anthropic":
-        return _loop_anthropic(spec, api_key, prompt, cwd, env, deadline, remaining, cycle_closed)
-    return _loop_openai(spec, api_key, prompt, cwd, env, deadline, remaining, cycle_closed)
+    spawned_pgids: list[int] = []
+    try:
+        if spec.api_style == "anthropic":
+            return _loop_anthropic(
+                spec, api_key, prompt, cwd, env, deadline, remaining, cycle_closed, spawned_pgids,
+            )
+        return _loop_openai(
+            spec, api_key, prompt, cwd, env, deadline, remaining, cycle_closed, spawned_pgids,
+        )
+    finally:
+        for pgid in dict.fromkeys(spawned_pgids):
+            _reap_process_group(pgid, grace=1.0)
 
 
 def _loop_openai(
@@ -997,6 +1312,7 @@ def _loop_openai(
     deadline: float | None,
     remaining: Callable[[], float],
     cycle_closed: Callable[[], bool],
+    spawned_pgids: list[int],
 ) -> RunResult:
     url = f"{spec.api_base.rstrip('/')}/chat/completions"
     headers = {"Content-Type": "application/json"}
@@ -1059,7 +1375,9 @@ def _loop_openai(
                     raise ValueError("tool arguments must be a JSON object")
                 if not isinstance(parsed, dict):
                     raise ValueError("tool arguments must be a JSON object")
-                result = _exec_tool(name, parsed, cwd, env, min(300.0, remaining()))
+                result = _exec_tool(
+                    name, parsed, cwd, env, min(300.0, remaining()), track_pgids=spawned_pgids,
+                )
             except (json.JSONDecodeError, ValueError, TypeError) as exc:
                 result = f"error: invalid tool arguments: {exc}"
             messages.append({
@@ -1082,6 +1400,7 @@ def _loop_anthropic(
     deadline: float | None,
     remaining: Callable[[], float],
     cycle_closed: Callable[[], bool],
+    spawned_pgids: list[int],
 ) -> RunResult:
     url = f"{spec.api_base.rstrip('/')}/messages"
     headers = {
@@ -1134,8 +1453,10 @@ def _loop_anthropic(
             if deadline is not None and time.monotonic() >= deadline:
                 return RunResult(ok=False, reason=f"{spec.label} timed out")
             args = block.get("input") if isinstance(block.get("input"), dict) else {}
-            output = _exec_tool(str(block.get("name", "")), args, cwd, env,
-                                min(300.0, remaining()))
+            output = _exec_tool(
+                str(block.get("name", "")), args, cwd, env,
+                min(300.0, remaining()), track_pgids=spawned_pgids,
+            )
             results.append({
                 "type": "tool_result",
                 "tool_use_id": str(block.get("id", "")),

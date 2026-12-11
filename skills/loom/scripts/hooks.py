@@ -59,6 +59,22 @@ def _find_thread_root(start: Path) -> Path | None:
     return None
 
 
+def _same_inode_as_sealed(target: Path, root: Path) -> str | None:
+    try:
+        target_st = target.stat()
+    except OSError:
+        return None
+    target_key = (target_st.st_dev, target_st.st_ino)
+    for sealed_name in ("CHARTER.md", "loom.toml"):
+        try:
+            sealed_st = (root / sealed_name).stat()
+        except OSError:
+            continue
+        if target_key == (sealed_st.st_dev, sealed_st.st_ino):
+            return sealed_name
+    return None
+
+
 def _protected_reason(
     target_raw: str, cwd: Path, root: Path, is_sealed: bool, *, protect_root: bool = False,
 ) -> str | None:
@@ -72,13 +88,20 @@ def _protected_reason(
         return None
     if protect_root and (target == root or root.is_relative_to(target)):
         return "Loom guard: cannot remove or move the thread root directory."
+    if is_sealed and target.exists():
+        matched = _same_inode_as_sealed(target, root)
+        if matched is not None:
+            return (
+                f"Loom guard: {raw} points to sealed {matched}. Only the researcher edits "
+                "CHARTER.md or loom.toml (and then runs `loom seal`)."
+            )
     if not target.is_relative_to(root):
         return None
     rel = target.relative_to(root).as_posix()
     parts_lower = [part.lower() for part in Path(rel).parts]
     if parts_lower and parts_lower[0] == ".loom":
         return f"Loom guard: {rel} is managed by Loom and cannot be edited directly."
-    if is_sealed and rel.lower() in PROTECTED_SEALED:
+    if is_sealed and (rel.lower() in PROTECTED_SEALED or Path(rel).name.lower() == "charter.md"):
         return (
             f"Loom guard: {rel} is sealed. Only the researcher edits CHARTER.md or "
             "loom.toml (and then runs `loom seal`)."
@@ -468,7 +491,7 @@ def handle_pre_tool_use(payload: dict) -> tuple[int, str]:
         try:
             loom = _load_loom_module()
             thread = loom.Thread(str(root))
-            session_id = str(payload.get("session_id") or "default")
+            session_id = str(payload.get("session_id") or "").strip() or "default"
             _ensure_session_baseline(loom, thread, session_id, overwrite=False)
             report = loom.inspect(thread)
             mode = loom.cycle_mode(thread, report)
@@ -516,6 +539,14 @@ def handle_pre_tool_use(payload: dict) -> tuple[int, str]:
         reason = _bash_protected_reason(command, cwd, root, is_sealed)
         if reason:
             return 0, _deny_json(reason)
+        if is_sealed:
+            try:
+                loom = _load_loom_module()
+                thread = loom.Thread(str(root))
+                session_id = str(payload.get("session_id") or "").strip() or "default"
+                _ensure_session_baseline(loom, thread, session_id, overwrite=False)
+            except Exception:
+                pass
         return 0, ""
 
     return 0, ""
@@ -559,10 +590,16 @@ def handle_stop(payload: dict) -> tuple[int, str]:
     if report["next_problem"] and not report["finished"]:
         reasons.append(report["next_problem"])
 
-    session_id = str(payload.get("session_id") or "default")
+    raw_session_id = str(payload.get("session_id") or "").strip()
+    has_session_id = bool(raw_session_id)
+    session_id = raw_session_id or "default"
     sessions = _load_hook_sessions(thread.store)
     cur_cycles = len(thread.cycles())
-    if session_id in sessions and cur_cycles == sessions[session_id].get("cycles"):
+    if has_session_id and session_id not in sessions:
+        # Pure read-only Q&A session (neither SessionStart nor any mutating PreToolUse fired):
+        # avoid false-blocking on pre-existing unclosed edits.
+        pass
+    elif session_id in sessions and cur_cycles == sessions[session_id].get("cycles"):
         entry = sessions[session_id]
         prev_hashes = entry.get("code_hashes") or {}
         cur_hashes = _code_hashes(loom, thread)
@@ -605,7 +642,7 @@ def handle_session_start(payload: dict) -> tuple[int, str]:
     try:
         loom = _load_loom_module()
         thread = loom.Thread(str(root))
-        session_id = str(payload.get("session_id") or "default")
+        session_id = str(payload.get("session_id") or "").strip() or "default"
         _ensure_session_baseline(loom, thread, session_id, overwrite=True)
         return 0, loom.render_brief(thread)
     except Exception:
@@ -809,28 +846,32 @@ def cmd_hooks(args) -> int:
 
 
 def _run_hook_from_stdin(event: str, home: str | None = None) -> int:
-    raw = sys.stdin.read().strip()
-    if raw:
-        try:
-            payload = json.loads(raw)
-        except json.JSONDecodeError:
-            print("loom hook: malformed JSON on stdin (failing open)", file=sys.stderr)
+    try:
+        raw = sys.stdin.read().strip()
+        if raw:
+            try:
+                payload = json.loads(raw)
+            except json.JSONDecodeError:
+                print("loom hook: malformed JSON on stdin (failing open)", file=sys.stderr)
+                return 0
+        else:
+            payload = {}
+        if not isinstance(payload, dict):
             return 0
-    else:
-        payload = {}
-    if not isinstance(payload, dict):
+        if home and "cwd" not in payload:
+            payload["cwd"] = home
+        if event in ("pre-tool", "pre-tool-use"):
+            code, out = handle_pre_tool_use(payload)
+        elif event == "stop":
+            code, out = handle_stop(payload)
+        else:
+            code, out = handle_session_start(payload)
+        if out:
+            print(out)
+        return code
+    except Exception as exc:
+        print(f"loom hook: unexpected error in {event} ({exc}); failing open", file=sys.stderr)
         return 0
-    if home and "cwd" not in payload:
-        payload["cwd"] = home
-    if event in ("pre-tool", "pre-tool-use"):
-        code, out = handle_pre_tool_use(payload)
-    elif event == "stop":
-        code, out = handle_stop(payload)
-    else:
-        code, out = handle_session_start(payload)
-    if out:
-        print(out)
-    return code
 
 
 def register(sub, parents=None) -> None:

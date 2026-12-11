@@ -727,7 +727,7 @@ class TestGitCheckpointing(V04Base):
         self.assertIn("pre-existing staged changes", out_staged)
         self.assertIn("README.md", self._git(repo, "diff", "--cached", "--name-only").stdout)
 
-    def test_auto_commit_tricky_filenames_worktree_embedded_repo_and_hook_rollback(self):
+    def test_auto_commit_tricky_filenames_worktree_embedded_repo_and_rollback(self):
         t = self.make_thread(
             "t_git_edge",
             config_text='ignore = ["data/"]\n[cycle]\nauto_commit = true\n[resources]\ndisk_clean_at = 101\ndisk_stop_at = 101\n',
@@ -744,17 +744,21 @@ class TestGitCheckpointing(V04Base):
         self._git(vendor, "init")
         (vendor / "lib.py").write_text("v = 1\n", encoding="utf-8")
 
-        # Failing pre-commit hook on unborn HEAD must unstage cleanly.
-        hook = t / ".git" / "hooks" / "pre-commit"
-        hook.write_text("#!/bin/sh\necho blocked >&2\nexit 1\n", encoding="utf-8")
-        hook.chmod(0o755)
+        real_run = subprocess.run
+
+        def fail_git_commit(cmd, *args, **kwargs):
+            if isinstance(cmd, list) and "commit" in cmd:
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="simulated commit failure\n")
+            return real_run(cmd, *args, **kwargs)
+
+        # Simulated git commit failure on unborn HEAD must unstage cleanly.
         self.set_state(t)
-        out_unborn = self.ok("done", "--home", str(t), "principle", "Failed pre-commit on unborn HEAD.")
+        with mock.patch.object(loom.subprocess, "run", side_effect=fail_git_commit):
+            out_unborn = self.ok("done", "--home", str(t), "principle", "Failed commit on unborn HEAD.")
         self.assertIn("auto_commit failed", out_unborn)
         self.assertEqual(self._git(t, "ls-files", "--stage").stdout.strip(), "")
 
-        # Removing failing hook commits spaces/quotes/unicode while skipping data/ and embedded vendor_repo/.
-        hook.unlink()
+        # Normal commit handles spaces/quotes/unicode while skipping data/ and embedded vendor_repo/.
         self.set_state(t)
         out_ok = self.ok("done", "--home", str(t), "principle", "Committed tricky filenames cleanly.")
         self.assertIn("[commit ", out_ok)
@@ -764,18 +768,16 @@ class TestGitCheckpointing(V04Base):
         self.assertNotIn("data/dump.csv", tracked)
         self.assertFalse(any("vendor_repo" in p for p in tracked))
 
-        # Failing pre-commit hook on normal HEAD (with deletion + addition) must unstage cleanly.
+        # Simulated git commit failure on normal HEAD (with deletion + addition) must unstage cleanly.
         (t / "café.py").unlink()
         (t / "added.py").write_text("c = 3\n", encoding="utf-8")
-        hook.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
-        hook.chmod(0o755)
         self.set_state(t)
-        out_norm = self.ok("done", "--home", str(t), "principle", "Failed pre-commit on normal HEAD.")
+        with mock.patch.object(loom.subprocess, "run", side_effect=fail_git_commit):
+            out_norm = self.ok("done", "--home", str(t), "principle", "Failed commit on normal HEAD.")
         self.assertIn("auto_commit failed", out_norm)
         self.assertEqual(self._git(t, "diff", "--cached", "--name-only").stdout.strip(), "")
 
-        # Remove hook -> commits deletion and addition; worktree also commits cleanly.
-        hook.unlink()
+        # Normal commit records deletion and addition; worktree also commits cleanly.
         self.set_state(t)
         self.ok("done", "--home", str(t), "principle", "Committed deletion and new file.")
         tracked2 = set(self._git(t, "ls-files", "-z").stdout.split("\x00"))
@@ -790,6 +792,63 @@ class TestGitCheckpointing(V04Base):
         out_wt = self.ok("done", "--home", str(wt), "principle", "Committed cycle inside git worktree.")
         self.assertIn("[commit ", out_wt)
         self.assertIn("wt_only.py", self._git(wt, "ls-files").stdout.splitlines())
+
+    def test_auto_commit_ignores_gpgsign_precommit_hooks_secrets_and_serializes_done_lock(self):
+        t = self.make_thread(
+            "t_git_hard",
+            config_text=self.limits + "[cycle]\nauto_commit = true\n",
+        )
+        self._git(t, "init")
+        self._git(t, "config", "user.name", "Researcher")
+        self._git(t, "config", "user.email", "r@example.com")
+        # Enable GPG signing with a broken gpg binary AND install a failing pre-commit hook.
+        self._git(t, "config", "commit.gpgsign", "true")
+        self._git(t, "config", "gpg.program", "/nonexistent/loom-gpg-pinentry")
+        hook = t / ".git" / "hooks" / "pre-commit"
+        hook.write_text("#!/bin/sh\necho blocked >&2\nexit 1\n", encoding="utf-8")
+        hook.chmod(0o755)
+
+        (t / "model.py").write_text("x = 1\n", encoding="utf-8")
+        (t / ".env").write_text("API_KEY=secret\n", encoding="utf-8")
+        (t / ".env.local").write_text("TOKEN=secret2\n", encoding="utf-8")
+        (t / "__pycache__").mkdir()
+        (t / "__pycache__" / "model.cpython-311.pyc").write_bytes(b"pyc")
+        (t / ".pytest_cache").mkdir()
+        (t / ".pytest_cache" / "README.md").write_text("cache\n", encoding="utf-8")
+        (t / ".DS_Store").write_bytes(b"ds")
+
+        self.set_state(t)
+        out = self.ok("done", "--home", str(t), "principle", "Committed model while skipping secrets and hooks.")
+        self.assertIn("[commit ", out)
+        tracked = set(self._git(t, "ls-files").stdout.splitlines())
+        self.assertIn("model.py", tracked)
+        for secret in (".env", ".env.local", "__pycache__/model.cpython-311.pyc",
+                       ".pytest_cache/README.md", ".DS_Store"):
+            self.assertNotIn(secret, tracked)
+
+        # Concurrent `loom done` processes serialize via .loom/done.lock -> strictly sequential cycle numbers.
+        t_conc = self.make_thread("t_done_lock")
+        self.set_state(t_conc, asks="Need confirmation.")
+        errors: list[str] = []
+
+        def run_done_waiting(idx: int):
+            proc = subprocess.run(
+                [sys.executable, str(LOOM_SCRIPT), "done", "--home", str(t_conc),
+                 "waiting", f"Concurrent close attempt number {idx}."],
+                capture_output=True, text=True,
+            )
+            if proc.returncode != 0:
+                errors.append(proc.stdout + proc.stderr)
+
+        workers = [threading.Thread(target=run_done_waiting, args=(i,)) for i in range(4)]
+        for w in workers:
+            w.start()
+        for w in workers:
+            w.join(timeout=15)
+        self.assertEqual(errors, [])
+        nums = [c["n"] for c in loom.Thread(str(t_conc)).cycles()]
+        self.assertEqual(nums, [1, 2, 3, 4])
+        self.assertTrue((t_conc / ".loom" / "done.lock").is_file())
 
 
 # ---------------------------------------------------------------------------
@@ -1063,13 +1122,20 @@ class TestSharedCooldownPool(V04Base):
         cd_file.write_text("{broken json!!!", encoding="utf-8")
         self.assertEqual(agents_mod.active_cooldowns(), {})
 
-        # Exponential backoff: 30s -> 60s -> 120s, resets after clear_cooldown.
+        # Concurrent hits during an active cooldown window do NOT escalate backoff hits.
         d1 = agents_mod.record_cooldown("claude", reason="HTTP 429", now_ts=1000.0)
-        d2 = agents_mod.record_cooldown("claude", reason="HTTP 429", now_ts=1005.0)
-        d3 = agents_mod.record_cooldown("claude", reason="HTTP 429", now_ts=1010.0)
+        d1_dup1 = agents_mod.record_cooldown("claude", reason="HTTP 429", now_ts=1005.0)
+        d1_dup2 = agents_mod.record_cooldown("claude", reason="HTTP 429", now_ts=1010.0)
+        self.assertEqual((d1, d1_dup1, d1_dup2), (30.0, 25.0, 20.0))
+        self.assertEqual(agents_mod.active_cooldowns(now_ts=1010.0)["claude"]["hits"], 1)
+
+        # Sequential post-expiry hits DO escalate exponentially: 30s -> 60s -> 120s, and clear resets.
+        d2 = agents_mod.record_cooldown("claude", reason="HTTP 429", now_ts=1031.0)
+        d3 = agents_mod.record_cooldown("claude", reason="HTTP 429", now_ts=1092.0)
         self.assertEqual((d1, d2, d3), (30.0, 60.0, 120.0))
-        agents_mod.clear_cooldown("claude", now_ts=1015.0)
-        self.assertEqual(agents_mod.cooldown_remaining("claude", now_ts=1015.0)[0], 0.0)
+        self.assertEqual(agents_mod.active_cooldowns(now_ts=1095.0)["claude"]["hits"], 3)
+        agents_mod.clear_cooldown("claude", now_ts=1100.0)
+        self.assertEqual(agents_mod.cooldown_remaining("claude", now_ts=1100.0)[0], 0.0)
 
         # CLI rate-limit output detected via live tee -> triggers cooldown & falls back.
         t = self.make_thread("t_cli_rl")
@@ -1196,6 +1262,564 @@ class TestSharedCooldownPool(V04Base):
         self.assertEqual(rc, 1)
         self.assertFalse(timed_out)
         self.assertTrue(agents_mod.is_rate_limit_error(tail))
+
+
+# ---------------------------------------------------------------------------
+# 6. Adversarial Concurrency, OS Process-Group, & Anti-Bypass Regression Suite
+# ---------------------------------------------------------------------------
+
+class TestAdversarialHardening(V04Base):
+    def _pid_alive(self, pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+
+    def test_c1_reap_orphaned_grandchild_on_normal_exit_and_api_run_shell(self):
+        # 1. _run_subprocess_tee reaps even a SIGTERM-ignoring orphaned grandchild on normal exit.
+        pid_file = self.env_dir / "grand_pid.txt"
+        launcher = self.env_dir / "spawn_orphan.py"
+        launcher.write_text(
+            "import pathlib, subprocess, sys\n"
+            "child = subprocess.Popen([\n"
+            "    sys.executable, '-c',\n"
+            "    'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)'\n"
+            "])\n"
+            f"pathlib.Path({str(pid_file)!r}).write_text(str(child.pid))\n"
+            "print('parent exiting')\n",
+            encoding="utf-8",
+        )
+        t0 = time.monotonic()
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc, tail, timed_out = agents_mod._run_subprocess_tee(
+                [sys.executable, str(launcher)],
+                self.root, dict(os.environ), timeout=10.0,
+            )
+        elapsed = time.monotonic() - t0
+        self.assertEqual(rc, 0)
+        self.assertFalse(timed_out)
+        self.assertIn("parent exiting", tail)
+        self.assertLess(elapsed, 6.0)
+        grand_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        self.assertFalse(self._pid_alive(grand_pid), f"orphaned grandchild {grand_pid} survived normal exit")
+
+        # 2. _run_api tracks run_shell PGIDs, leaves background jobs alive across turns, and reaps in finally.
+        t = self.make_thread("t_api_reap")
+        bg_pid_file = t / "scratch" / "api_bg_pid.txt"
+        spec = agents_mod.AgentSpec(
+            label="mock-api", kind="api", provider="mock",
+            api_base="http://127.0.0.1:11434/v1", api_model="m", api_style="openai",
+        )
+        turns = {"n": 0, "mid_check": ""}
+
+        def fake_post(url, payload, headers, timeout):
+            turns["n"] += 1
+            if turns["n"] == 1:
+                bg_cmd = (
+                    f"{sys.executable} -c "
+                    f"\"import os, pathlib, time; pathlib.Path({str(bg_pid_file)!r}).write_text(str(os.getpid())); time.sleep(60)\" "
+                    "</dev/null >/dev/null 2>&1 & "
+                    f"{sys.executable} -c \"import pathlib, time; p=pathlib.Path({str(bg_pid_file)!r}); "
+                    "[time.sleep(0.02) for _ in range(100) if not (p.exists() and p.read_text().strip())]\""
+                )
+                return {"choices": [{"message": {
+                    "role": "assistant", "content": None,
+                    "tool_calls": [{"id": "c1", "function": {
+                        "name": "run_shell", "arguments": json.dumps({"command": bg_cmd}),
+                    }}],
+                }}]}
+            if turns["n"] == 2:
+                check_cmd = (
+                    f"{sys.executable} -c "
+                    f"\"import os, pathlib; pid=int(pathlib.Path({str(bg_pid_file)!r}).read_text()); "
+                    "os.kill(pid, 0); print('STILL_ALIVE')\""
+                )
+                return {"choices": [{"message": {
+                    "role": "assistant", "content": None,
+                    "tool_calls": [{"id": "c2", "function": {
+                        "name": "run_shell", "arguments": json.dumps({"command": check_cmd}),
+                    }}],
+                }}]}
+            for m in payload.get("messages", []):
+                if m.get("role") == "tool" and m.get("tool_call_id") == "c2":
+                    turns["mid_check"] = m.get("content", "")
+            return {"choices": [{"message": {"role": "assistant", "content": "done"}}]}
+
+        with mock.patch.object(agents_mod, "_http_post_json", side_effect=fake_post), \
+                contextlib.redirect_stdout(io.StringIO()):
+            res = agents_mod._run_api(spec, "work", t, dict(os.environ), 10.0, lambda: False)
+        self.assertTrue(res.ok)
+        self.assertIn("STILL_ALIVE", turns["mid_check"], "background job should stay alive mid-cycle")
+        bg_pid = int(bg_pid_file.read_text(encoding="utf-8").strip())
+        self.assertFalse(self._pid_alive(bg_pid), f"API run_shell background pid {bg_pid} leaked after cycle")
+
+    def test_c2_g4_detached_pipe_eof_safety_and_bounded_verify_capture(self):
+        # 1. capture=True does not hang when a detached child inherits stdout/stderr.
+        t0 = time.monotonic()
+        rc, out, timed_out = agents_mod._run_subprocess(
+            ["/bin/sh", "-c", "echo READY_LINE; sleep 30 &"],
+            self.root, dict(os.environ), timeout=5.0, capture=True, devnull_stdin=True, reap_group=True,
+        )
+        self.assertEqual(rc, 0)
+        self.assertFalse(timed_out)
+        self.assertIn("READY_LINE", out)
+        self.assertLess(time.monotonic() - t0, 2.0)
+
+        # 2. capture=True keeps a bounded rolling tail on spammy output.
+        rc2, out2, timed_out2 = agents_mod._run_subprocess(
+            [sys.executable, "-c", "import sys; sys.stdout.write('A' * 262144 + '\\nTAIL_MARKER\\n')"],
+            self.root, dict(os.environ), timeout=5.0, capture=True, devnull_stdin=True,
+            max_capture_bytes=2048,
+        )
+        self.assertEqual(rc2, 0)
+        self.assertFalse(timed_out2)
+        self.assertLessEqual(len(out2.encode("utf-8")), 2048)
+        self.assertTrue(out2.endswith("TAIL_MARKER\n"))
+
+        # 3. run_verify_cmd returns quickly AND reaps background children spawned by verify_cmd.
+        t = self.make_thread("t_verify_reap")
+        vpid_file = t / "scratch" / "verify_bg_pid.txt"
+        vcmd = (
+            f"{sys.executable} -c "
+            f"\"import os, pathlib, time; pathlib.Path({str(vpid_file)!r}).write_text(str(os.getpid())); time.sleep(30)\" & "
+            f"{sys.executable} -c \"import pathlib, time; p=pathlib.Path({str(vpid_file)!r}); "
+            "[time.sleep(0.02) for _ in range(100) if not (p.exists() and p.read_text().strip())]\"; "
+            "echo VERIFY_OK"
+        )
+        (t / "loom.toml").write_text(self.limits + f"[cycle]\nverify_cmd = {json.dumps(vcmd)}\n", encoding="utf-8")
+        self.ok("seal", "--home", str(t))
+        t1 = time.monotonic()
+        ok, err = loom.run_verify_cmd(loom.Thread(str(t)), loom.Thread(str(t)).config())
+        self.assertTrue(ok, err)
+        self.assertLess(time.monotonic() - t1, 3.0)
+        vpid = int(vpid_file.read_text(encoding="utf-8").strip())
+        self.assertFalse(self._pid_alive(vpid), f"verify_cmd background pid {vpid} survived")
+
+    def test_c3_gpu_dedup_pool_lock_non_inheritable_fds_torn_reads_and_cache(self):
+        # 1. Deduplicate explicit GPU IDs preserving order.
+        self.assertEqual(pool_mod.parse_gpu_spec("0,0"), "0")
+        self.assertEqual(pool_mod.parse_gpu_spec("1,0,1"), "1,0")
+        self.assertEqual(pool_mod.parse_gpu_spec(["2", 0, "2"]), "2,0")
+
+        # 2. pool.lock prevents multi-GPU pool:2 livelock on 3 GPUs across concurrent contenders.
+        pool_dir = Path(os.environ["LOOM_GPU_POOL_DIR"])
+        pool = pool_mod.GpuPool(["0", "1", "2"], pool_dir)
+        for _ in range(12):
+            barrier = threading.Barrier(2)
+            leases: list = [None, None]
+
+            def contender(slot: int):
+                barrier.wait()
+                leases[slot] = pool.try_acquire(2, {"thread": f"t{slot}"})
+
+            th0 = threading.Thread(target=contender, args=(0,))
+            th1 = threading.Thread(target=contender, args=(1,))
+            th0.start()
+            th1.start()
+            th0.join(timeout=5)
+            th1.join(timeout=5)
+            try:
+                winners = [l for l in leases if l is not None]
+                self.assertEqual(len(winners), 1, f"expected exactly 1 winner without livelock, got {leases}")
+                self.assertEqual(len(winners[0].gpus), 2)
+            finally:
+                for l in leases:
+                    if l is not None:
+                        l.release()
+        self.assertTrue((pool_dir / "pool.lock").is_file())
+
+        # 3. Lockfile FDs are non-inheritable and updates avoid torn empty reads.
+        t = self.make_thread("t_lock_fd")
+        tlock = loom.ThreadLock(loom.Thread(str(t)))
+        tlock.acquire({"pid": os.getpid(), "agent": "long-agent-name-" + "x" * 120, "cycle": 1})
+        lease = pool.try_acquire(1, {"thread": "t_lock_fd", "cycle": 1, "extra": "y" * 120})
+        self.assertIsNotNone(lease)
+        try:
+            self.assertFalse(os.get_inheritable(tlock._handle.fileno()))
+            self.assertFalse(os.get_inheritable(lease._handles[0].fileno()))
+            with agents_mod._open_lockfile(self.env_dir / "cd.lock") as h_cd:
+                self.assertFalse(os.get_inheritable(h_cd.fileno()))
+
+            stop_reading = threading.Event()
+            torn_reads: list[str] = []
+
+            def reader():
+                while not stop_reading.is_set():
+                    d1 = loom._read_lock_json(tlock.path)
+                    if not d1 or "cycle" not in d1:
+                        torn_reads.append(f"run.lock:{d1!r}")
+                    d2 = pool_mod._read_json(pool_dir / f"gpu-{lease.gpus[0]}.lock")
+                    if not d2 or "gpu" not in d2:
+                        torn_reads.append(f"gpu.lock:{d2!r}")
+
+            rth = threading.Thread(target=reader)
+            rth.start()
+            try:
+                for i in range(60):
+                    pad = "z" * 160 if i % 2 == 0 else "a"
+                    tlock.update({"pid": os.getpid(), "agent": pad, "cycle": i})
+                    lease.update({"thread": pad, "cycle": i})
+            finally:
+                stop_reading.set()
+                rth.join(timeout=5)
+            self.assertEqual(torn_reads, [], f"saw torn lockfile reads: {torn_reads[:5]}")
+        finally:
+            lease.release()
+            tlock.release()
+
+        # 4. GpuPool.acquire caches gpus_info_fn() during wait loops instead of storming nvidia-smi.
+        held = pool.try_acquire(3, {"thread": "busy"})
+        self.assertIsNotNone(held)
+        probes = {"count": 0}
+
+        def count_gpus():
+            probes["count"] += 1
+            return [{"index": str(i), "busy": 0, "used": 0, "total": 24 * 2 ** 30} for i in range(3)]
+
+        try:
+            with self.assertRaises(pool_mod.PoolError):
+                pool.acquire(1, {"thread": "waiter"}, gpus_info_fn=count_gpus, wait_timeout=0.45, poll_interval=0.06)
+            self.assertEqual(probes["count"], 1, f"expected cached GPU probe, got {probes['count']} calls")
+        finally:
+            held.release()
+
+    def test_c4_cooldown_lock_path_concurrent_storm_and_opt_out(self):
+        # 1. Lock path never collides even if cooldown path ends with .lock.
+        lock_named = self.env_dir / "custom.lock"
+        self.assertEqual(agents_mod._cooldown_lock_path(lock_named), Path(f"{lock_named}.lock"))
+        self.assertNotEqual(agents_mod._cooldown_lock_path(self.env_dir / "a.json"),
+                            agents_mod._cooldown_lock_path(self.env_dir / "b.json"))
+
+        # 2. Concurrent burst storm from 8 threads does not explode hits past 1.
+        barrier = threading.Barrier(8)
+
+        def hit(idx: int):
+            barrier.wait()
+            agents_mod.record_cooldown("gemini", reason="HTTP 429", by=f"t{idx}", now_ts=5000.0)
+
+        threads = [threading.Thread(target=hit, args=(i,)) for i in range(8)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join(timeout=10)
+        entry = agents_mod.active_cooldowns(now_ts=5001.0)["gemini"]
+        self.assertEqual(entry["hits"], 1)
+        self.assertAlmostEqual(entry["until"], 5030.0, places=3)
+
+        # Longer explicit Retry-After during active window extends until without incrementing hits.
+        dur = agents_mod.record_cooldown("gemini", seconds=50.0, now_ts=5005.0)
+        self.assertAlmostEqual(dur, 50.0, places=3)
+        entry2 = agents_mod.active_cooldowns(now_ts=5006.0)["gemini"]
+        self.assertEqual(entry2["hits"], 1)
+        self.assertAlmostEqual(entry2["until"], 5055.0, places=3)
+
+        # 3. LOOM_COOLDOWN_FILE opt-out ("", "off", "none").
+        for opt_out in ("", "off", "none", "OFF"):
+            os.environ["LOOM_COOLDOWN_FILE"] = opt_out
+            self.assertIsNone(agents_mod.cooldown_path())
+            self.assertEqual(agents_mod.record_cooldown("claude", reason="429"), 0.0)
+            self.assertEqual(agents_mod.cooldown_remaining("claude"), (0.0, ""))
+            self.assertEqual(agents_mod.active_cooldowns(), {})
+            agents_mod.clear_cooldown("claude")
+
+    def test_c5_auto_commit_aborts_if_staged_path_outside_thread_prefix(self):
+        repo = self.root / "scoped_repo"
+        repo.mkdir()
+        subprocess.run(["git", "-C", str(repo), "init"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "R"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "r@e.com"], check=True, capture_output=True)
+        (repo / "root.txt").write_text("root\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "root.txt"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+
+        t = self.make_thread("scoped_repo/sub_thread", config_text=self.limits + "[cycle]\nauto_commit = true\n")
+        (t / "ok.py").write_text("x = 1\n", encoding="utf-8")
+        real_run = subprocess.run
+
+        def fake_diff_outside(cmd, *args, **kwargs):
+            if isinstance(cmd, list) and "diff" in cmd and "--cached" in cmd and "-z" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout=b"sub_thread/ok.py\x00other/leak.py\x00", stderr=b"")
+            return real_run(cmd, *args, **kwargs)
+
+        with mock.patch.object(loom.subprocess, "run", side_effect=fake_diff_outside):
+            sha, warn = loom.auto_commit_cycle(loom.Thread(str(t)), loom.Thread(str(t)).config(), 1, "principle", "Test.")
+        self.assertIsNone(sha)
+        self.assertIn("outside thread", warn or "")
+        cached = subprocess.run(["git", "-C", str(repo), "diff", "--cached", "--name-only"],
+                                capture_output=True, text=True, check=True).stdout.strip()
+        self.assertEqual(cached, "")
+
+    def test_c6_verify_recursion_guard_bg_env_isolation_and_gpu_none_unset(self):
+        # 1. `loom done` inside cycle.verify_cmd is refused via LOOM_IN_VERIFY=1.
+        t = self.make_thread("t_rec")
+        rec_cmd = f'{sys.executable} {LOOM_SCRIPT} done finished "Recursive close attempt inside verify."'
+        (t / "loom.toml").write_text(self.limits + f"[cycle]\nverify_cmd = {json.dumps(rec_cmd)}\n", encoding="utf-8")
+        self.ok("seal", "--home", str(t))
+        self.set_state(t, next_step="None.")
+        code, out = self.run_loom("done", "--home", str(t), "finished", "Triggering recursive verify_cmd.")
+        self.assertEqual(code, 1, out)
+        self.assertIn("cannot run `loom done` inside cycle.verify_cmd", out)
+        self.assertEqual(loom.Thread(str(t)).cycles(), [])
+
+        # 2. _spawn_background strips leaked LOOM_* vars and CUDA_VISIBLE_DEVICES when child sets GPU.
+        t_bg = self.make_thread("t_bg_env")
+        dump_file = t_bg / "scratch" / "child_env.json"
+        dumper = self.env_dir / "dump_env.py"
+        dumper.write_text(
+            "import json, os, pathlib, subprocess, sys\n"
+            "keys = ['LOOM_THREAD', 'LOOM_ROOT', 'LOOM_SCRATCH', 'LOOM_CYCLE_AGENT', "
+            "'LOOM_GPU', 'LOOM_IN_VERIFY', 'CUDA_VISIBLE_DEVICES']\n"
+            f"pathlib.Path({str(dump_file)!r}).write_text(json.dumps({{k: os.environ.get(k) for k in keys}}))\n"
+            "pathlib.Path('STATE.md').write_text('# State\\n\\n## Big picture\\nOk.\\n\\n"
+            "## Next\\nNext step.\\n\\n## Waiting on the researcher\\nNothing.\\n')\n"
+            "subprocess.run([sys.executable, sys.argv[1], 'done', 'principle', 'Recorded isolated env cleanly.'], "
+            "check=True, capture_output=True)\n",
+            encoding="utf-8",
+        )
+        os.environ.update({
+            "LOOM_THREAD": "parent_leak",
+            "LOOM_ROOT": "/tmp/parent_leak",
+            "LOOM_SCRATCH": "/tmp/parent_leak/scratch",
+            "LOOM_CYCLE_AGENT": "parent_agent",
+            "LOOM_GPU": "9",
+            "LOOM_IN_VERIFY": "1",
+            "CUDA_VISIBLE_DEVICES": "9",
+        })
+        self.ok(
+            "run", "--home", str(t_bg), "--bg", "--pause", "0", "--max-cycles", "1", "--gpu", "1",
+            "--", sys.executable, str(dumper), str(LOOM_SCRIPT),
+        )
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and not dump_file.exists():
+            time.sleep(0.05)
+        self.assertTrue(dump_file.exists())
+        seen = json.loads(dump_file.read_text(encoding="utf-8"))
+        self.assertEqual(seen["LOOM_THREAD"], "t_bg_env")
+        self.assertEqual(seen["LOOM_ROOT"], str(t_bg.resolve()))
+        self.assertIsNone(seen["LOOM_IN_VERIFY"])
+        self.assertEqual(seen["LOOM_GPU"], "1")
+        self.assertEqual(seen["CUDA_VISIBLE_DEVICES"], "1")
+
+        # 3. `--gpu none` unsets LOOM_GPU and sets CUDA_VISIBLE_DEVICES="" in child env.
+        os.environ.pop("LOOM_IN_VERIFY", None)
+        os.environ["LOOM_GPU"] = "0"
+        t_none = self.make_thread("t_gpu_none")
+        none_dump = t_none / "scratch" / "none_env.json"
+        code_n, _ = self.run_loom(
+            "run", "--home", str(t_none), "--pause", "0", "--max-cycles", "1", "--gpu", "none", "--",
+            sys.executable, "-c",
+            f"import json, os, pathlib; pathlib.Path({str(none_dump)!r}).write_text("
+            "json.dumps({'has_loom_gpu': 'LOOM_GPU' in os.environ, 'cuda': os.environ.get('CUDA_VISIBLE_DEVICES')}))",
+        )
+        self.assertEqual(code_n, 1)
+        none_seen = json.loads(none_dump.read_text(encoding="utf-8"))
+        self.assertFalse(none_seen["has_loom_gpu"])
+        self.assertEqual(none_seen["cuda"], "")
+
+    def test_g1_fake_child_thread_charter_smuggling_blocked_everywhere(self):
+        t = self.make_thread(
+            "t_g1",
+            config_text="[budget]\nfiles = 2\n[resources]\ndisk_clean_at = 101\ndisk_stop_at = 101\n",
+        )
+        # Pre-existing real child thread sealed before stepback must not cause false alarms.
+        self.make_thread("t_g1/real_child")
+        self.ok("seal", "--home", str(t))
+
+        for _ in range(4):
+            self.set_state(t)
+            self.ok("done", "--home", str(t), "principle", "Completed work cycle before stepback.")
+
+        # Creating fake child CHARTER.md during stepback is refused mechanically.
+        (t / "hide").mkdir()
+        (t / "hide" / "CHARTER.md").write_text("# Fake\n", encoding="utf-8")
+        (t / "hide" / "sneak.py").write_text("x = 1\n", encoding="utf-8")
+        self.set_state(t)
+        code_sb, out_sb = self.run_loom("done", "--home", str(t), "stepback", "Smuggled fake child during stepback.")
+        self.assertEqual(code_sb, 1, out_sb)
+        self.assertIn("hide/CHARTER.md", out_sb)
+        shutil.rmtree(t / "hide")
+        # With fake child removed (real_child still intact), stepback passes!
+        self.ok("done", "--home", str(t), "stepback", "Clean stepback with pre-existing real child.")
+
+        # Over-budget cleanup smuggling via fake child thread is refused.
+        for i in range(3):
+            (t / f"f{i}.py").write_text("a = 1\n", encoding="utf-8")
+        self.set_state(t)
+        self.assertEqual(self.run_loom("done", "--home", str(t), "principle", "Exceeded budget.")[0], 1)
+        (t / "fake_sub").mkdir()
+        (t / "fake_sub" / "CHARTER.md").write_text("# Fake\n", encoding="utf-8")
+        (t / "f2.py").rename(t / "fake_sub" / "f2.py")
+        code_cl, out_cl = self.run_loom("done", "--home", str(t), "cleanup", "Hid extra file in fake child thread.")
+        self.assertEqual(code_cl, 1, out_cl)
+        self.assertIn("Cleanup cannot add new files", out_cl)
+
+        # Hooks PreToolUse (Write & Bash) and agents.py write_file block nested CHARTER.md in sealed thread.
+        _, deny_w = hooks_mod.handle_pre_tool_use({
+            "cwd": str(t), "tool_name": "Write", "tool_input": {"file_path": "sub/CHARTER.md"},
+        })
+        self.assertEqual(json.loads(deny_w)["hookSpecificOutput"]["permissionDecision"], "deny")
+        _, deny_b = hooks_mod.handle_pre_tool_use({
+            "cwd": str(t), "tool_name": "Bash", "tool_input": {"command": "echo x > sub/charter.md"},
+        })
+        self.assertEqual(json.loads(deny_b)["hookSpecificOutput"]["permissionDecision"], "deny")
+        api_res = agents_mod._exec_tool(
+            "write_file", {"path": "sub/CHARTER.md", "content": "# Fake"}, t, dict(os.environ), 5.0,
+        )
+        self.assertIn("protected by Loom", api_res)
+
+    def test_g2_cleanup_smuggling_into_scratch_or_ignored_and_disk_only_state_trim_blocked(self):
+        # 1. Moving code into scratch/ or ignored data/ during cleanup is refused.
+        t = self.make_thread(
+            "t_g2",
+            config_text="[budget]\nfiles = 2\n[resources]\ndisk_clean_at = 101\ndisk_stop_at = 101\n",
+        )
+        for i in range(3):
+            (t / f"m{i}.py").write_text("value = 12345\n", encoding="utf-8")
+        self.set_state(t)
+        self.assertEqual(self.run_loom("done", "--home", str(t), "principle", "Over budget.")[0], 1)
+
+        # Try smuggling m2.py into scratch/
+        (t / "m2.py").rename(t / "scratch" / "m2.py")
+        code_sc, out_sc = self.run_loom("done", "--home", str(t), "cleanup", "Moved m2 into scratch.")
+        self.assertEqual(code_sc, 1, out_sc)
+        self.assertIn("scratch/", out_sc)
+
+        # Try smuggling m2.py into ignored data/
+        (t / "data").mkdir()
+        (t / "scratch" / "m2.py").rename(t / "data" / "m2.py")
+        code_ig, out_ig = self.run_loom("done", "--home", str(t), "cleanup", "Moved m2 into data.")
+        self.assertEqual(code_ig, 1, out_ig)
+        self.assertIn("ignored folders", out_ig)
+
+        # Actually deleting m2.py passes cleanup!
+        (t / "data" / "m2.py").unlink()
+        self.ok("done", "--home", str(t), "cleanup", "Deleted redundant m2.py permanently.")
+
+        # 2. Disk-only cleanup cannot be dismissed by shortening STATE.md alone.
+        t_disk = self.make_thread(
+            "t_g2_disk",
+            config_text="[resources]\ndisk_clean_at = 80\ndisk_stop_at = 95\n",
+        )
+        (t_disk / "STATE.md").write_text(
+            "# State\n\n## Big picture\nLine 1.\nLine 2.\nLine 3.\nLine 4.\n\n"
+            "## Next\nRun training.\n\n## Waiting on the researcher\nNothing.\n",
+            encoding="utf-8",
+        )
+        (t_disk / "data").mkdir()
+        (t_disk / "data" / "old.bin").write_bytes(b"X" * 8192)
+        self.ok("seal", "--home", str(t_disk))
+
+        loom.disk = lambda path: (85, 10 * 2 ** 30)
+        # Trimming STATE.md alone while data/old.bin remains MUST be refused.
+        (t_disk / "STATE.md").write_text(
+            "# State\n\n## Big picture\nShort.\n\n## Next\nRun training.\n\n## Waiting on the researcher\nNothing.\n",
+            encoding="utf-8",
+        )
+        code_trim, out_trim = self.run_loom("done", "--home", str(t_disk), "cleanup", "Shortened STATE.md only.")
+        self.assertEqual(code_trim, 1, out_trim)
+        self.assertIn("shortening STATE.md alone is not enough", out_trim)
+
+        # Deleting ignored data/old.bin frees actual space -> accepted!
+        (t_disk / "data" / "old.bin").unlink()
+        self.ok("done", "--home", str(t_disk), "cleanup", "Removed old.bin from data folder.")
+
+        # Increasing disk_free by >= 1 MiB (even if disk % rounds to same 86%) also satisfies disk cleanup!
+        (t_disk / "model.py").write_text("x = 1\n", encoding="utf-8")
+        self.set_state(t_disk)
+        loom.disk = lambda path: (70, 50 * 2 ** 30)
+        self.ok("done", "--home", str(t_disk), "principle", "Added model.py on healthy disk.")
+        loom.disk = lambda path: (86, 10 * 2 ** 30)
+        self.assertEqual(self.run_loom("done", "--home", str(t_disk), "principle", "Hit disk clean mark.")[0], 1)
+        loom.disk = lambda path: (86, 10 * 2 ** 30 + 2 * 2 ** 20)
+        self.ok("done", "--home", str(t_disk), "cleanup", "Freed external cache (+2 MiB free).")
+
+        # Capped ignored folder helper marks capped=True cleanly.
+        (t_disk / "data" / "a.bin").write_bytes(b"1")
+        (t_disk / "data" / "b.bin").write_bytes(b"2")
+        (t_disk / "data" / "c.bin").write_bytes(b"3")
+        _, capped = loom._ignored_folder_bytes(loom.Thread(str(t_disk)), loom.Thread(str(t_disk)).config(), max_entries=2)
+        self.assertTrue(capped)
+
+    def test_g3_deleted_snapshot_refused_on_stepback(self):
+        t = self.make_thread("t_g3")
+        seal_data = json.loads((t / ".loom" / "seal.json").read_text(encoding="utf-8"))
+        self.assertTrue(seal_data.get("snapshot"))
+
+        # Deleting snapshot.json before cycle 1 -> refused via seal.json["snapshot"] == True.
+        (t / ".loom" / "snapshot.json").unlink()
+        self.set_state(t)
+        code1, out1 = self.run_loom("done", "--home", str(t), "stepback", "Deleted snapshot before stepback.")
+        self.assertEqual(code1, 1, out1)
+        self.assertIn("snapshot.json is missing", out1)
+
+        # Re-seal, close cycle 1, strip legacy seal flag, delete snapshot.json -> STILL refused because len(cycles) > 0.
+        self.ok("seal", "--home", str(t))
+        self.set_state(t)
+        self.ok("done", "--home", str(t), "principle", "Completed cycle 1.")
+        seal_data.pop("snapshot", None)
+        (t / ".loom" / "seal.json").write_text(json.dumps(seal_data) + "\n", encoding="utf-8")
+        (t / ".loom" / "snapshot.json").unlink()
+        self.set_state(t)
+        code2, out2 = self.run_loom("done", "--home", str(t), "stepback", "Deleted snapshot after cycle 1.")
+        self.assertEqual(code2, 1, out2)
+        self.assertIn("snapshot.json is missing", out2)
+
+    def test_g5_hooks_hardlink_bash_baseline_readonly_qa_and_fail_open(self):
+        t = self.make_thread("t_g5")
+
+        # 1. Hardlinks inside and outside thread pointing to sealed files are denied.
+        in_link = t / "charter_alias.md"
+        out_link = self.env_dir / "ext_toml_link.toml"
+        os.link(t / "CHARTER.md", in_link)
+        os.link(t / "loom.toml", out_link)
+        for tool_name, tool_input in (
+            ("Edit", {"file_path": str(in_link)}),
+            ("Write", {"file_path": str(out_link)}),
+            ("Bash", {"command": f"echo drift >> {in_link.name}"}),
+        ):
+            _, resp = hooks_mod.handle_pre_tool_use({
+                "cwd": str(t), "tool_name": tool_name, "tool_input": tool_input,
+            })
+            self.assertTrue(resp, f"expected deny on hardlink via {tool_name}")
+            self.assertEqual(json.loads(resp)["hookSpecificOutput"]["permissionDecision"], "deny")
+        in_link.unlink()
+        out_link.unlink()
+
+        # 2. Bash-only session registers baseline in PreToolUse and catches code edits in Stop.
+        _, allow_bash = hooks_mod.handle_pre_tool_use({
+            "cwd": str(t), "session_id": "s_bash", "tool_name": "Bash",
+            "tool_input": {"command": "echo 'x = 1' > via_bash.py"},
+        })
+        self.assertEqual(allow_bash, "")
+        (t / "via_bash.py").write_text("x = 1\n", encoding="utf-8")
+        _, stop_bash = hooks_mod.handle_stop({"cwd": str(t), "session_id": "s_bash", "stop_hook_active": False})
+        self.assertTrue(stop_bash, "Stop hook should catch Bash-only session code change")
+        self.assertEqual(json.loads(stop_bash)["decision"], "block")
+        self.assertIn("via_bash.py", json.loads(stop_bash)["reason"])
+
+        # 3. Pure read-only Q&A session (unregistered session_id) is NOT false-blocked by pre-existing dirty code.
+        _, stop_qa = hooks_mod.handle_stop({"cwd": str(t), "session_id": "s_readonly_qa", "stop_hook_active": False})
+        self.assertEqual(stop_qa, "", f"read-only Q&A was false-blocked: {stop_qa}")
+
+        # Yet tampered CHARTER.md STILL blocks even for unregistered read-only session_id!
+        orig_charter = (t / "CHARTER.md").read_text(encoding="utf-8")
+        (t / "CHARTER.md").write_text(orig_charter + "\nTampered.\n", encoding="utf-8")
+        _, stop_tamper = hooks_mod.handle_stop({"cwd": str(t), "session_id": "s_readonly_qa", "stop_hook_active": False})
+        self.assertTrue(stop_tamper)
+        self.assertEqual(json.loads(stop_tamper)["decision"], "block")
+        (t / "CHARTER.md").write_text(orig_charter, encoding="utf-8")
+
+        # 4. _run_hook_from_stdin strictly fails open on unexpected internal exceptions.
+        err_buf = io.StringIO()
+        with mock.patch.object(hooks_mod, "handle_pre_tool_use", side_effect=RuntimeError("boom")), \
+                mock.patch.object(sys, "stdin", io.StringIO('{"cwd": "."}')), \
+                contextlib.redirect_stderr(err_buf):
+            rc = hooks_mod._run_hook_from_stdin("pre-tool-use")
+        self.assertEqual(rc, 0)
+        self.assertIn("failing open", err_buf.getvalue())
 
 
 if __name__ == "__main__":

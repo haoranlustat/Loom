@@ -36,6 +36,7 @@ import importlib.util
 import json
 import math
 import os
+import random
 import shlex
 import shutil
 import signal
@@ -117,9 +118,21 @@ def atomic_write(path: Path, text: str) -> None:
         raise
 
 
+def _open_lockfile(path: Path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o666)
+    try:
+        os.set_inheritable(fd, False)
+        return os.fdopen(fd, "r+", encoding="utf-8")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def append_jsonl(path: Path, record: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a+", encoding="utf-8") as handle:
+        os.set_inheritable(handle.fileno(), False)
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
         try:
             handle.seek(0, os.SEEK_END)
@@ -474,21 +487,35 @@ class Thread:
             raise LoomError(f"{path} is corrupted: {exc}")
         return "sealed" if sha == self.fingerprint() else "changed"
 
-    def files(self) -> list[Path]:
-        """Every file that counts against the budget, relative to the thread's root."""
+    def _walk_tree(self) -> tuple[list[Path], list[str]]:
+        """Walk budget-counted files and record pruned child-thread subdirectories."""
         config = self.config()
         skipped = _normalized_ignores(config)
-        found = []
+        found: list[Path] = []
+        children: list[str] = []
         for folder, dirs, names in os.walk(self.root):
             inside = Path(folder).relative_to(self.root)
-            dirs[:] = sorted(d for d in dirs if not d.startswith((".", "__"))
-                             and (inside / d).as_posix() not in skipped
-                             and not (Path(folder) / d / CHARTER).is_file())  # another thread
+            keep_dirs: list[str] = []
+            for d in sorted(dirs):
+                if d.startswith((".", "__")):
+                    continue
+                rel_dir = (inside / d).as_posix()
+                if rel_dir in skipped:
+                    continue
+                if (Path(folder) / d / CHARTER).is_file():
+                    children.append(rel_dir)
+                    continue
+                keep_dirs.append(d)
+            dirs[:] = keep_dirs
             for name in sorted(names):
                 if name.startswith(".") or (inside == Path(".") and name in (CHARTER, STATE, CONFIG)):
                     continue
                 found.append(inside / name)
-        return found
+        return found, sorted(children)
+
+    def files(self) -> list[Path]:
+        """Every file that counts against the budget, relative to the thread's root."""
+        return self._walk_tree()[0]
 
 
 def _normalized_ignores(config: dict) -> set[str]:
@@ -597,7 +624,7 @@ class ThreadLock:
 
     def acquire(self, meta: dict) -> None:
         self.thread.store.mkdir(parents=True, exist_ok=True)
-        handle = self.path.open("a+", encoding="utf-8")
+        handle = _open_lockfile(self.path)
         acquired = False
         for attempt in range(2):
             try:
@@ -619,9 +646,9 @@ class ThreadLock:
         if self._handle is None:
             return
         self._handle.seek(0)
-        self._handle.truncate(0)
         self._handle.write(json.dumps(meta, ensure_ascii=False) + "\n")
         self._handle.flush()
+        self._handle.truncate(self._handle.tell())
         os.fsync(self._handle.fileno())
 
     def release(self) -> None:
@@ -646,7 +673,14 @@ class ThreadLock:
 def _read_lock_json(path: Path) -> dict:
     try:
         text = path.read_text(encoding="utf-8").strip()
-        return json.loads(text) if text else {}
+        if not text:
+            return {}
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError:
+            first_line = text.splitlines()[0].strip()
+            data = json.loads(first_line) if first_line else {}
+        return data if isinstance(data, dict) else {}
     except (OSError, json.JSONDecodeError):
         return {}
 
@@ -674,6 +708,7 @@ def running_info(thread: Thread) -> dict | None:
         return None
     try:
         handle = path.open("r", encoding="utf-8")
+        os.set_inheritable(handle.fileno(), False)
     except OSError:
         return None
     try:
@@ -717,6 +752,15 @@ def clean_scratch(thread: Thread) -> int:
 
 MAX_TEXT_SNAPSHOT_BYTES = 2 * 1024 * 1024  # 2 MiB cap for line counting
 MAX_CACHE_BYTES = 256 * 1024               # 256 KiB cap for difflib text cache
+MAX_IGNORED_SCAN_ENTRIES = 10000           # entry cap when sizing ignored folders
+SPACE_REDUCTIONS = {
+    "smaller code",
+    "smaller scratch/",
+    "less ignored data",
+    "less thread disk usage",
+    "less disk used",
+}
+AUTO_COMMIT_EXCLUDED_NAMES = {".env", "__pycache__", ".pytest_cache", ".ds_store"}
 CODE_EXTENSIONS = {
     ".py", ".ipynb", ".sh", ".bash", ".zsh", ".c", ".cc", ".cpp", ".h", ".hpp",
     ".cu", ".cuh", ".rs", ".go", ".js", ".jsx", ".ts", ".tsx", ".r", ".jl",
@@ -806,6 +850,76 @@ def _file_fingerprint(path: Path, cache_dir: Path | None = None) -> dict:
     return {"sha256": sha, "bytes": size, "lines": lines}
 
 
+def _ignored_folder_bytes(
+    thread: Thread, config: dict, max_entries: int = MAX_IGNORED_SCAN_ENTRIES,
+) -> tuple[int, bool]:
+    """Measure bytes inside configured `ignore` folders (excluding scratch), bounded for speed."""
+    root_resolved = thread.root.resolve()
+    scratch_norm = Path(config["resources"]["scratch"].strip()).as_posix()
+    raw_paths: list[Path] = []
+    for item in config.get("ignore") or []:
+        tok = item.strip()
+        if not tok:
+            continue
+        rel = Path(tok)
+        if rel.is_absolute() or ".." in rel.parts:
+            continue
+        norm = rel.as_posix()
+        if norm in (".", STORE, scratch_norm):
+            continue
+        raw_paths.append(rel)
+    raw_paths.sort(key=lambda p: (len(p.parts), p.as_posix()))
+
+    selected: list[Path] = []
+    for rel in raw_paths:
+        if any(rel == prev or rel.is_relative_to(prev) for prev in selected):
+            continue
+        selected.append(rel)
+
+    total = 0
+    seen_inodes: set[tuple[int, int]] = set()
+    entries_seen = 0
+    stack: list[Path] = []
+    for rel in selected:
+        cand = thread.root / rel
+        if cand.is_symlink() or not cand.is_dir():
+            continue
+        try:
+            resolved = cand.resolve()
+        except OSError:
+            continue
+        if resolved == root_resolved or not resolved.is_relative_to(root_resolved):
+            continue
+        stack.append(cand)
+
+    while stack:
+        cur_dir = stack.pop()
+        try:
+            with os.scandir(cur_dir) as it:
+                for entry in it:
+                    entries_seen += 1
+                    if entries_seen > max_entries:
+                        return total, True
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(Path(entry.path))
+                            continue
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if st.st_nlink > 1:
+                        key = (st.st_dev, st.st_ino)
+                        if key in seen_inodes:
+                            continue
+                        seen_inodes.add(key)
+                    total += st.st_size
+        except OSError:
+            continue
+    return total, False
+
+
 def take_snapshot(thread: Thread, report: dict | None = None, *, cache_text: bool = False) -> dict:
     """Capture lightweight file-fingerprint & resource metrics for cycle-diff enforcement."""
     config = thread.config()
@@ -814,7 +928,8 @@ def take_snapshot(thread: Thread, report: dict | None = None, *, cache_text: boo
     code_bytes = 0
     total_bytes = 0
     max_depth = 0
-    for rel in thread.files():
+    budget_files, child_threads = thread._walk_tree()
+    for rel in budget_files:
         key = rel.as_posix()
         fp = _file_fingerprint(thread.root / rel, cache_dir=cache_dir)
         fp["is_code"] = is_code_file(thread.root, rel)
@@ -832,7 +947,13 @@ def take_snapshot(thread: Thread, report: dict | None = None, *, cache_text: boo
         if scratch_dir.is_dir() and not scratch_dir.is_symlink()
         else 0
     )
-    used = report["disk"] if report is not None else disk(thread.root)[0]
+    ignored_bytes, ignored_capped = _ignored_folder_bytes(thread, config)
+    if report is not None and "disk_free" in report:
+        used, free = report["disk"], report["disk_free"]
+    elif report is not None:
+        used, free = report["disk"], disk(thread.root)[1]
+    else:
+        used, free = disk(thread.root)
     thread_bytes = None
     if report is not None and report.get("thread_bytes") is not None:
         thread_bytes = report["thread_bytes"]
@@ -842,14 +963,18 @@ def take_snapshot(thread: Thread, report: dict | None = None, *, cache_text: boo
         "version": 1,
         "ts": now(),
         "files": files_map,
+        "child_threads": child_threads,
         "file_count": len(files_map),
         "depth": max_depth,
         "code_bytes": code_bytes,
         "total_bytes": total_bytes,
         "state_lines": state_lines,
         "scratch_bytes": scratch_bytes,
+        "ignored_bytes": ignored_bytes,
+        "ignored_capped": ignored_capped,
         "thread_bytes": thread_bytes,
         "disk": used,
+        "disk_free": free,
     }
 
 
@@ -928,10 +1053,17 @@ def diff_snapshots(prev: dict, cur: dict, thread: Thread | None = None) -> dict:
             return is_code_file(thread.root, Path(path_str))
         return Path(path_str).suffix.lower() not in PROSE_EXTENSIONS
 
+    prev_children = set(prev.get("child_threads") or [])
+    cur_children = set(cur.get("child_threads") or [])
+    added_children = sorted(cur_children - prev_children)
+    removed_children = sorted(prev_children - cur_children)
+    child_charter_paths = [f"{d}/{CHARTER}" for d in (*added_children, *removed_children)]
+
     code_changed_paths = sorted({
         *(p for p in added_paths if _entry_is_code(p, cf[p])),
         *(p for p in modified_paths if _entry_is_code(p, cf[p]) or _entry_is_code(p, pf[p])),
         *(p for p in removed_paths if _entry_is_code(p, pf[p])),
+        *child_charter_paths,
     })
 
     cache_dir = (thread.store / "snapshot_cache") if thread is not None else None
@@ -993,10 +1125,20 @@ def diff_snapshots(prev: dict, cur: dict, thread: Thread | None = None) -> dict:
         reduced.append("smaller code")
     if cur.get("scratch_bytes", 0) < prev.get("scratch_bytes", 0):
         reduced.append("smaller scratch/")
+    if (
+        not cur.get("ignored_capped")
+        and not prev.get("ignored_capped")
+        and cur.get("ignored_bytes", 0) < prev.get("ignored_bytes", 0)
+    ):
+        reduced.append("less ignored data")
     if cur.get("thread_bytes") is not None and prev.get("thread_bytes") is not None \
             and cur["thread_bytes"] < prev["thread_bytes"]:
         reduced.append("less thread disk usage")
-    if cur.get("disk", 0) < prev.get("disk", 0):
+    if cur.get("disk", 0) < prev.get("disk", 0) or (
+        cur.get("disk_free") is not None
+        and prev.get("disk_free") is not None
+        and (cur["disk_free"] - prev["disk_free"]) >= 2 ** 20
+    ):
         reduced.append("less disk used")
     return {
         "added": len(added_paths),
@@ -1012,6 +1154,8 @@ def diff_snapshots(prev: dict, cur: dict, thread: Thread | None = None) -> dict:
         "removed_paths": removed_paths,
         "modified_paths": modified_paths,
         "code_changed_paths": code_changed_paths,
+        "added_child_threads": added_children,
+        "removed_child_threads": removed_children,
         "reduced": reduced,
     }
 
@@ -1039,11 +1183,12 @@ def run_verify_cmd(thread: Thread, config: dict) -> tuple[bool, str]:
     env["LOOM_THREAD"] = thread.root.name
     env["LOOM_ROOT"] = str(thread.root)
     env["LOOM_SCRATCH"] = str(thread.root / config["resources"]["scratch"])
+    env["LOOM_IN_VERIFY"] = "1"
     try:
         rc, output, timed_out = _agents._run_subprocess(
             cmd, thread.root, env,
             timeout=timeout if timeout > 0 else None,
-            capture=True, devnull_stdin=True,
+            capture=True, devnull_stdin=True, reap_group=True,
         )
     except OSError as exc:
         return False, f"verify_cmd could not run: {exc}"
@@ -1063,6 +1208,9 @@ def _path_is_excluded_for_commit(rel_path: str, thread: Thread, config: dict) ->
     skipped = _normalized_ignores(config) | {STORE}
     cur = Path(".")
     for idx, part in enumerate(parts):
+        part_low = part.lower()
+        if part_low in AUTO_COMMIT_EXCLUDED_NAMES or part_low.startswith(".env."):
+            return True
         cur = cur / part
         if cur.as_posix() in skipped or part == STORE:
             return True
@@ -1079,10 +1227,13 @@ def auto_commit_cycle(
     if not git:
         return None, "auto_commit skipped: git not found"
 
+    git_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+
     def _git(cwd: Path, args: list[str], *, text: bool = True) -> subprocess.CompletedProcess:
         return subprocess.run(
             [git, "-C", str(cwd), *args],
-            capture_output=True, text=text, timeout=30,
+            stdin=subprocess.DEVNULL,
+            capture_output=True, text=text, timeout=30, env=git_env,
         )
 
     try:
@@ -1111,12 +1262,20 @@ def auto_commit_cycle(
         return None, "auto_commit skipped: thread path is outside git worktree"
 
     commit_lock = common_dir / "loom-commit.lock"
-    commit_lock.parent.mkdir(parents=True, exist_ok=True)
-    with commit_lock.open("a+", encoding="utf-8") as lock_handle:
+    with _open_lockfile(commit_lock) as lock_handle:
         fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
         staged = False
         has_head = False
         stage_repo_paths: list[str] = []
+
+        def _unstage(paths: list[str]) -> None:
+            if not paths:
+                return
+            if has_head:
+                _git(toplevel, ["reset", "-q", "--", *paths])
+            else:
+                _git(toplevel, ["rm", "--cached", "-q", "--", *paths])
+
         try:
             has_head = _git(toplevel, ["rev-parse", "--verify", "HEAD"]).returncode == 0
             if has_head:
@@ -1171,18 +1330,35 @@ def auto_commit_cycle(
                 return None, f"auto_commit skipped: git add failed ({clip(add_res.stderr.strip(), 120)})"
             staged = True
 
-            commit_cmd = []
+            # Verify every staged path falls inside thread_prefix before committing.
+            staged_check = _git(toplevel, ["diff", "--cached", "--name-only", "-z"], text=False)
+            if staged_check.returncode != 0 and not has_head:
+                staged_check = _git(toplevel, ["ls-files", "--cached", "-z"], text=False)
+            if staged_check.returncode != 0:
+                _unstage(stage_repo_paths)
+                return None, "auto_commit aborted: could not verify staged paths"
+            staged_paths = [
+                tok.decode("utf-8", errors="surrogateescape")
+                for tok in staged_check.stdout.split(b"\x00")
+                if tok
+            ]
+            if thread_prefix != Path("."):
+                for sp in staged_paths:
+                    try:
+                        Path(sp).relative_to(thread_prefix)
+                    except ValueError:
+                        _unstage(list(dict.fromkeys([*stage_repo_paths, *staged_paths])))
+                        return None, f"auto_commit aborted: staged path outside thread ({sp})"
+
+            commit_cmd = ["-c", "commit.gpgsign=false"]
             if _git(toplevel, ["config", "user.name"]).returncode != 0:
                 commit_cmd.extend(["-c", "user.name=Loom"])
             if _git(toplevel, ["config", "user.email"]).returncode != 0:
                 commit_cmd.extend(["-c", "user.email=loom@local"])
-            commit_cmd.extend(["commit", "-m", f"loom: cycle {number} ({kind})", "-m", note])
+            commit_cmd.extend(["commit", "--no-verify", "-m", f"loom: cycle {number} ({kind})", "-m", note])
             commit_res = _git(toplevel, commit_cmd)
             if commit_res.returncode != 0:
-                if has_head:
-                    _git(toplevel, ["reset", "-q", "--", *stage_repo_paths])
-                else:
-                    _git(toplevel, ["rm", "--cached", "-q", "--", *stage_repo_paths])
+                _unstage(stage_repo_paths)
                 err = clip((commit_res.stderr or commit_res.stdout).strip(), 140)
                 return None, f"auto_commit failed: {err}"
 
@@ -1192,10 +1368,7 @@ def auto_commit_cycle(
         except (OSError, subprocess.SubprocessError) as exc:
             if staged and stage_repo_paths:
                 try:
-                    if has_head:
-                        _git(toplevel, ["reset", "-q", "--", *stage_repo_paths])
-                    else:
-                        _git(toplevel, ["rm", "--cached", "-q", "--", *stage_repo_paths])
+                    _unstage(stage_repo_paths)
                 except (OSError, subprocess.SubprocessError):
                     pass
             return None, f"auto_commit failed: {clip(str(exc), 140)}"
@@ -1283,6 +1456,7 @@ def inspect(thread: Thread) -> dict:
         "untidy": untidy,
         "facts": facts,
         "disk": used,
+        "disk_free": free,
         "stop_at": config["resources"]["disk_stop_at"],
         "thread_bytes": thread_bytes,
         "thread_gb": thread_gb,
@@ -1404,7 +1578,7 @@ def cmd_seal(args) -> int:
         return 1
     thread.config()  # a broken loom.toml should fail here, not in the middle of a run
     atomic_write(thread.store / "seal.json",
-                 json.dumps({"ts": now(), "sha": thread.fingerprint()}) + "\n")
+                 json.dumps({"ts": now(), "sha": thread.fingerprint(), "snapshot": True}) + "\n")
     clear_cleanup_baseline(thread)
     save_snapshot(thread, take_snapshot(thread, cache_text=True))
     print(f"Sealed. Agents can read {CHARTER} and {CONFIG}; a change to either now shows up "
@@ -1447,6 +1621,8 @@ def _non_flatten_additions(base_snap: dict, cur_snap: dict, cdiff: dict) -> list
 
 
 def cmd_done(args) -> int:
+    if os.environ.get("LOOM_IN_VERIFY") == "1":
+        raise LoomError("cannot run `loom done` inside cycle.verify_cmd")
     thread = Thread(args.home)
     config = thread.config()
     kind, note = args.kind, flat(args.note)
@@ -1455,6 +1631,7 @@ def cmd_done(args) -> int:
     cleanup_base = load_cleanup_baseline(thread)
     cur_snap = take_snapshot(thread, report=report, cache_text=True)
     diff = diff_snapshots(prev_snap, cur_snap, thread=thread) if prev_snap is not None else None
+    cycles = thread.cycles()
     refusal = []
     if len(note.split()) < 3:
         refusal.append("Say in one sentence how this cycle moved toward the goal.")
@@ -1479,31 +1656,72 @@ def cmd_done(args) -> int:
             empty_host_disk = (
                 base_for_cleanup.get("file_count", 0) == 0
                 and base_for_cleanup.get("scratch_bytes", 0) == 0
+                and base_for_cleanup.get("ignored_bytes", 0) == 0
+                and not base_for_cleanup.get("ignored_capped", False)
                 and base_for_cleanup.get("state_lines", 0) <= config["budget"]["state_lines"]
                 and float(config["resources"]["thread_gb"]) == 0
                 and report["disk"] >= config["resources"]["disk_clean_at"]
             )
             extra_added = _non_flatten_additions(base_for_cleanup, cur_snap, cdiff)
-            if extra_added:
+            if extra_added or cdiff.get("added_child_threads"):
                 refusal.append("Cleanup cannot add new files; delete or merge existing ones instead.")
             elif cur_snap["code_bytes"] > base_for_cleanup.get("code_bytes", 0):
                 refusal.append("Cleanup cannot increase code size; delete or merge code instead.")
-            if not empty_host_disk and not cdiff["reduced"]:
+            if cur_snap.get("scratch_bytes", 0) > base_for_cleanup.get("scratch_bytes", 0):
+                refusal.append(
+                    f"Cleanup cannot move or add files into {config['resources']['scratch']}/; "
+                    "delete or merge files instead."
+                )
+            elif (
+                not cur_snap.get("ignored_capped")
+                and not base_for_cleanup.get("ignored_capped")
+                and cur_snap.get("ignored_bytes", 0) > base_for_cleanup.get("ignored_bytes", 0)
+            ):
+                refusal.append(
+                    "Cleanup cannot move or add files into ignored folders; "
+                    "delete or merge files instead."
+                )
+            disk_only_cleanup = bool(
+                report["disk_problems"] and not report["budget_problems"] and not empty_host_disk
+            )
+            if disk_only_cleanup:
+                space_reduced = [r for r in cdiff["reduced"] if r in SPACE_REDUCTIONS]
+                if not space_reduced:
+                    refusal.append(
+                        "Disk cleanup must actually free space (smaller code, smaller scratch/, "
+                        "less ignored data, less thread disk usage, or less disk used); "
+                        "shortening STATE.md alone is not enough."
+                    )
+            elif not empty_host_disk and not cdiff["reduced"]:
                 refusal.append(
                     "Cleanup must measurably reduce something (fewer files, shallower folders, "
                     "shorter STATE.md, smaller code/scratch, or less disk used)."
                 )
     elif kind in ("stepback", "finished"):
         refusal += report["untidy"]
-    if kind == "stepback" and diff is not None:
-        changed_code = diff["code_changed_paths"]
-        if changed_code:
-            sample = ", ".join(changed_code[:5]) + ("..." if len(changed_code) > 5 else "")
-            refusal.append(
-                f"Step-back cycles allow no code changes (only {STATE} and notes may change); "
-                f"revert code edits first (changed: {sample})."
-            )
-    cycles = thread.cycles()
+    if kind == "stepback":
+        if diff is None:
+            seal_path = thread.store / "seal.json"
+            seal_has_snap = False
+            if seal_path.is_file():
+                try:
+                    seal_data = json.loads(seal_path.read_text(encoding="utf-8"))
+                    seal_has_snap = bool(isinstance(seal_data, dict) and seal_data.get("snapshot"))
+                except (OSError, json.JSONDecodeError):
+                    pass
+            if seal_path.is_file() and (len(cycles) > 0 or seal_has_snap):
+                refusal.append(
+                    f"Cannot verify step-back no-code rule: {STORE}/snapshot.json is missing. "
+                    "Restore it or have the researcher run `loom seal`."
+                )
+        else:
+            changed_code = diff["code_changed_paths"]
+            if changed_code:
+                sample = ", ".join(changed_code[:5]) + ("..." if len(changed_code) > 5 else "")
+                refusal.append(
+                    f"Step-back cycles allow no code changes (only {STATE} and notes may change); "
+                    f"revert code edits first (changed: {sample})."
+                )
     previous = cycles[-1].get("next") if cycles else \
         hashlib.sha256(flat(sections(STATE_TEMPLATE)["next"]).encode()).hexdigest()[:12]
     if kind in (*WORK, "stepback") and report["has_state"] and not report["next_problem"] \
@@ -1520,44 +1738,56 @@ def cmd_done(args) -> int:
         else:
             verified = True
     if refusal:
-        if report["untidy"]:
+        if report["untidy"] and (
+            kind != "cleanup"
+            or prev_snap is None
+            or bool(report["budget_problems"] or report["thread_quota_problem"])
+        ):
             ensure_cleanup_baseline(thread, cur_snap)
         print("Not recorded.")
         for line in refusal:
             print(f"- {line}")
         return 1
-    number = len(cycles) + 1
-    entry = {"n": number, "ts": now(), "kind": kind, "note": note,
-             "disk": report["disk"], "next": next_step(thread)}
-    if diff is not None:
-        entry["diff"] = {
-            "added": diff["added"],
-            "removed": diff["removed"],
-            "modified": diff["modified"],
-            "code_changed": diff["code_changed"],
-            "loc_delta": diff["loc_delta"],
-            "lines_added": diff["lines_added"],
-            "lines_deleted": diff["lines_deleted"],
-            "bytes_delta": diff["bytes_delta"],
-            "state_delta": diff["state_delta"],
-        }
-    else:
-        entry["diff"] = {"baseline_missing": True}
-    if kind == "finished":
-        entry["charter"] = thread.charter_hash()
-        if verified:
-            entry["verified"] = True
-    agent_label = os.environ.get("LOOM_CYCLE_AGENT", "").strip()
-    if agent_label:
-        entry["agent"] = agent_label
+
     commit_sha, commit_warn = None, None
-    if config["cycle"].get("auto_commit"):
-        commit_sha, commit_warn = auto_commit_cycle(thread, config, number, kind, note)
-        if commit_sha:
-            entry["commit"] = commit_sha
-    append_jsonl(thread.store / "cycles.jsonl", entry)
-    save_snapshot(thread, cur_snap)
-    clear_cleanup_baseline(thread)
+    done_lock = thread.store / "done.lock"
+    with _open_lockfile(done_lock) as done_handle:
+        fcntl.flock(done_handle.fileno(), fcntl.LOCK_EX)
+        try:
+            cycles = thread.cycles()
+            number = len(cycles) + 1
+            entry = {"n": number, "ts": now(), "kind": kind, "note": note,
+                     "disk": report["disk"], "next": next_step(thread)}
+            if diff is not None:
+                entry["diff"] = {
+                    "added": diff["added"],
+                    "removed": diff["removed"],
+                    "modified": diff["modified"],
+                    "code_changed": diff["code_changed"],
+                    "loc_delta": diff["loc_delta"],
+                    "lines_added": diff["lines_added"],
+                    "lines_deleted": diff["lines_deleted"],
+                    "bytes_delta": diff["bytes_delta"],
+                    "state_delta": diff["state_delta"],
+                }
+            else:
+                entry["diff"] = {"baseline_missing": True}
+            if kind == "finished":
+                entry["charter"] = thread.charter_hash()
+                if verified:
+                    entry["verified"] = True
+            agent_label = os.environ.get("LOOM_CYCLE_AGENT", "").strip()
+            if agent_label:
+                entry["agent"] = agent_label
+            if config["cycle"].get("auto_commit"):
+                commit_sha, commit_warn = auto_commit_cycle(thread, config, number, kind, note)
+                if commit_sha:
+                    entry["commit"] = commit_sha
+            append_jsonl(thread.store / "cycles.jsonl", entry)
+            save_snapshot(thread, cur_snap)
+            clear_cleanup_baseline(thread)
+        finally:
+            fcntl.flock(done_handle.fileno(), fcntl.LOCK_UN)
     extra = f" [commit {commit_sha}]" if commit_sha else ""
     print(f"Cycle {number} recorded ({kind}){extra}.")
     if commit_warn:
@@ -1780,12 +2010,20 @@ def _spawn_background(thread: Thread, args) -> int:
         cmd.append("--")
         cmd.extend(raw_cmd)
 
+    child_env = dict(os.environ)
+    for key in ("LOOM_THREAD", "LOOM_ROOT", "LOOM_SCRATCH", "LOOM_CYCLE_AGENT", "LOOM_GPU", "LOOM_IN_VERIFY"):
+        child_env.pop(key, None)
+    eff_gpu_raw = args.gpu if args.gpu is not None else thread.config()["resources"].get("gpu", "")
+    if parse_gpu_spec(eff_gpu_raw):
+        child_env.pop("CUDA_VISIBLE_DEVICES", None)
+
     with log_path.open("a", encoding="utf-8") as log_handle:
         log_handle.write(f"\n--- loom run started {now()} ---\n")
         log_handle.flush()
         proc = subprocess.Popen(
             cmd,
             cwd=str(thread.root),
+            env=child_env,
             stdin=subprocess.DEVNULL,
             stdout=log_handle,
             stderr=subprocess.STDOUT,
@@ -1994,7 +2232,8 @@ def cmd_run(args) -> int:
                 soonest_spec, min_rem, _ = min(cooldown_checks, key=lambda item: item[1])
                 say(f"cycle {before + 1}: all providers are in cooldown; waiting "
                     f"{int(math.ceil(min_rem))}s for {soonest_spec.label}...")
-                why_stop = _sleep_interruptible(min_rem + 0.05, stop_file, hours_deadline)
+                jitter = random.uniform(0.05, min(2.0, max(0.1, min_rem * 0.1)))
+                why_stop = _sleep_interruptible(min_rem + jitter, stop_file, hours_deadline)
                 if why_stop == "stop":
                     say("stopped: .loom/STOP is present.")
                     return 0
@@ -2071,8 +2310,12 @@ def cmd_run(args) -> int:
                     env["LOOM_SCRATCH"] = str(thread.root / config["resources"]["scratch"])
                     env["LOOM_CYCLE_AGENT"] = spec.label
                     if cycle_gpu:
-                        env["LOOM_GPU"] = cycle_gpu
-                        env["CUDA_VISIBLE_DEVICES"] = "" if cycle_gpu.lower() == "none" else cycle_gpu
+                        if cycle_gpu.lower() == "none":
+                            env.pop("LOOM_GPU", None)
+                            env["CUDA_VISIBLE_DEVICES"] = ""
+                        else:
+                            env["LOOM_GPU"] = cycle_gpu
+                            env["CUDA_VISIBLE_DEVICES"] = cycle_gpu
 
                     lock.update({"pid": os.getpid(), "agent": spec.label, "started": now(),
                                  "cycle": before + 1, "gpu": cycle_gpu, "gpu_mode": gpu_mode})
@@ -2123,8 +2366,9 @@ def cmd_run(args) -> int:
                             reason=result.reason,
                             by=thread.root.name,
                         )
-                        say(f"cycle {before + 1}: {spec.label} rate-limited; cooling down "
-                            f"provider '{spec.provider}' for {int(round(dur))}s")
+                        if dur > 0:
+                            say(f"cycle {before + 1}: {spec.label} rate-limited; cooling down "
+                                f"provider '{spec.provider}' for {int(round(dur))}s")
 
                     why = f" ({result.reason})" if result.reason else ""
                     if attempt_idx + 1 < len(specs):
@@ -2147,7 +2391,8 @@ def cmd_run(args) -> int:
                     soonest_spec, min_rem = min(active_rem, key=lambda item: item[1])
                     say(f"cycle {before + 1}: all available providers are in cooldown; waiting "
                         f"{int(math.ceil(min_rem))}s for {soonest_spec.label}...")
-                    why_stop = _sleep_interruptible(min_rem + 0.05, stop_file, hours_deadline)
+                    jitter = random.uniform(0.05, min(2.0, max(0.1, min_rem * 0.1)))
+                    why_stop = _sleep_interruptible(min_rem + jitter, stop_file, hours_deadline)
                     if why_stop == "stop":
                         say("stopped: .loom/STOP is present.")
                         return 0

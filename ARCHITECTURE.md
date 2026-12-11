@@ -83,7 +83,7 @@ and terminates hung process groups cleanly on timeout or `SIGTERM`.
   interactive GUI app handoff (`app`), role overrides (`--stepback-agent`,
   `--cleanup-agent`), user aliases (`~/.loom/agents.toml`), and raw `-- <cmd>`.
 - **Shared Rate-Limit Cooldown Pool (`~/.loom/cooldown.json`):** Protected by
-  `cooldown.lock` (`flock`) + atomic `os.replace`. When an API call hits HTTP
+  `<cooldown>.lock` (`flock`) + atomic `os.replace`. When an API call hits HTTP
   `429`/`503`/`529` or a CLI exits non-zero with rate-limit output (captured via
   live-streamed output tee), Loom records an exponential-backoff cooldown (or
   honors `Retry-After`). Parallel threads automatically skip cooled-down
@@ -121,13 +121,15 @@ and terminates hung process groups cleanly on timeout or `SIGTERM`.
 
 ## 2. Lock Ordering Invariant
 
-All `fcntl.flock` locks follow a strict acquisition hierarchy to rule out deadlocks:
+All `fcntl.flock` locks are opened non-inheritable and follow a strict acquisition hierarchy to rule out deadlocks:
 
 1. `.loom/run.lock` (per-thread runner lock)
-2. `gpu-<id>.lock` (dynamic GPU pool lease, `LOCK_EX | LOCK_NB`)
-3. `cooldown.lock` (sub-millisecond read/update of `cooldown.json`)
-4. `<git-common-dir>/loom-commit.lock` (scoped `auto_commit` only, inside `loom done`)
-5. `.loom/cycles.jsonl` / `.loom/log.jsonl` (single-line append + `fsync`)
+2. `pool.lock` (brief mutex serializing multi-GPU probing in `GpuPool.try_acquire`, released immediately before returning)
+3. `gpu-<id>.lock` (dynamic GPU pool lease, `LOCK_EX | LOCK_NB`)
+4. `<cooldown>.lock` (sub-millisecond read/update of the shared cooldown file)
+5. `.loom/done.lock` (brief final close serialization in `loom done`, never held during `verify_cmd`)
+6. `<git-common-dir>/loom-commit.lock` (scoped `auto_commit` only, inside `loom done`)
+7. `.loom/cycles.jsonl` / `.loom/log.jsonl` (single-line append + `fsync`)
 
 ## 3. Module Map
 

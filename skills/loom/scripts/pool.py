@@ -68,13 +68,18 @@ def parse_gpu_spec(raw) -> str:
         if not ids:
             raise PoolError(f"invalid GPU auto spec {raw!r}: expected 'auto' or 'auto:0,1,...'")
         return "auto:" + ",".join(ids)
+    out: list[str] = []
+    seen: set[str] = set()
     for part in parts:
         low = part.lower()
         if low in ("none", "auto") or low.startswith(("pool", "auto:")):
             raise PoolError(f"cannot combine {part!r} with explicit GPU IDs in {raw!r}")
         if not _valid_gpu_id(part):
             raise PoolError(f"invalid GPU ID {part!r}")
-    return ",".join(parts)
+        if part not in seen:
+            seen.add(part)
+            out.append(part)
+    return ",".join(out)
 
 
 def is_pool_spec(gpu_spec: str) -> bool:
@@ -143,10 +148,28 @@ def default_pool_dir(start: Path | None = None) -> Path:
     return Path.home() / ".loom" / "gpus"
 
 
+def _open_lockfile(path: Path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o666)
+    try:
+        os.set_inheritable(fd, False)
+        return os.fdopen(fd, "r+", encoding="utf-8")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def _read_json(path: Path) -> dict:
     try:
         text = path.read_text(encoding="utf-8").strip()
-        return json.loads(text) if text else {}
+        if not text:
+            return {}
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError:
+            first_line = text.splitlines()[0].strip()
+            data = json.loads(first_line) if first_line else {}
+        return data if isinstance(data, dict) else {}
     except (OSError, json.JSONDecodeError):
         return {}
 
@@ -170,9 +193,9 @@ class GpuLease:
             payload = {**meta, "gpu": idx}
             try:
                 handle.seek(0)
-                handle.truncate(0)
                 handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
                 handle.flush()
+                handle.truncate(handle.tell())
                 os.fsync(handle.fileno())
             except OSError:
                 pass
@@ -264,27 +287,51 @@ class GpuPool:
         self.pool_dir.mkdir(parents=True, exist_ok=True)
         acquired_ids: list[str] = []
         acquired_handles = []
+        pool_handle = _open_lockfile(self.pool_dir / "pool.lock")
         try:
-            for gid in self._ordered_candidates(gpus_info):
-                path = self._lock_path(gid)
-                handle = path.open("a+", encoding="utf-8")
+            fcntl.flock(pool_handle.fileno(), fcntl.LOCK_EX)
+            try:
+                for gid in self._ordered_candidates(gpus_info):
+                    handle = _open_lockfile(self._lock_path(gid))
+                    try:
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        handle.close()
+                        continue
+                    except BaseException:
+                        handle.close()
+                        raise
+                    acquired_ids.append(gid)
+                    acquired_handles.append(handle)
+                    if len(acquired_ids) == count:
+                        break
+                if len(acquired_ids) < count:
+                    # Not enough free GPUs right now: release every partial lock before
+                    # releasing pool.lock so sibling contenders see a clean state.
+                    GpuLease(acquired_ids, self.pool_dir, acquired_handles).release()
+                    acquired_ids, acquired_handles = [], []
+            except BaseException:
+                GpuLease(acquired_ids, self.pool_dir, acquired_handles).release()
+                raise
+            finally:
                 try:
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    handle.close()
-                    continue
-                acquired_ids.append(gid)
-                acquired_handles.append(handle)
-                if len(acquired_ids) == count:
-                    lease = GpuLease(acquired_ids, self.pool_dir, acquired_handles)
-                    lease.update({**meta, "acquired": _now()})
-                    return lease
-        except BaseException:
-            GpuLease(acquired_ids, self.pool_dir, acquired_handles).release()
-            raise
+                    fcntl.flock(pool_handle.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+        finally:
+            try:
+                pool_handle.close()
+            except OSError:
+                pass
 
-        # Not enough free GPUs right now: release every partial lock immediately.
-        GpuLease(acquired_ids, self.pool_dir, acquired_handles).release()
+        if len(acquired_ids) == count:
+            lease = GpuLease(acquired_ids, self.pool_dir, acquired_handles)
+            try:
+                lease.update({**meta, "acquired": _now()})
+            except BaseException:
+                lease.release()
+                raise
+            return lease
         return None
 
     def acquire(
@@ -311,13 +358,22 @@ class GpuPool:
             )
         wait_deadline = (time.monotonic() + wait_timeout) if wait_timeout and wait_timeout > 0 else None
         waited = False
+        cached_info: list[dict] | None = None
+        cached_at = -1.0
+        info_ttl = 2.0
+        cur_poll = max(0.01, float(poll_interval))
+        max_poll = max(cur_poll, 1.5)
         while True:
             if stop_check and stop_check():
                 return None
             if deadline is not None and time.monotonic() >= deadline:
                 return None
-            info = gpus_info_fn() if gpus_info_fn else None
-            lease = self.try_acquire(count, meta, gpus_info=info)
+            if gpus_info_fn is not None:
+                now_mono = time.monotonic()
+                if cached_at < 0 or (now_mono - cached_at) >= info_ttl:
+                    cached_info = gpus_info_fn()
+                    cached_at = time.monotonic()
+            lease = self.try_acquire(count, meta, gpus_info=cached_info)
             if lease is not None:
                 return lease
             if wait_deadline is not None and time.monotonic() >= wait_deadline:
@@ -329,13 +385,14 @@ class GpuPool:
                 waited = True
                 if on_wait:
                     on_wait()
-            sleep_for = poll_interval + random.uniform(0.0, min(0.15, poll_interval * 0.3))
+            sleep_for = cur_poll + random.uniform(0.0, min(0.15, cur_poll * 0.3))
             if deadline is not None:
                 sleep_for = min(sleep_for, max(0.0, deadline - time.monotonic()))
             if wait_deadline is not None:
                 sleep_for = min(sleep_for, max(0.0, wait_deadline - time.monotonic()))
             if sleep_for > 0:
                 time.sleep(sleep_for)
+            cur_poll = min(max_poll, cur_poll * 1.25)
 
 
 def pool_status(pool_dir: Path, gpu_ids: list[str] | None = None) -> dict[str, dict | None]:
@@ -354,6 +411,7 @@ def pool_status(pool_dir: Path, gpu_ids: list[str] | None = None) -> dict[str, d
             continue
         try:
             handle = path.open("r", encoding="utf-8")
+            os.set_inheritable(handle.fileno(), False)
         except OSError:
             status[gid] = None
             continue
