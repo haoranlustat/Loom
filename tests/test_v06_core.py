@@ -624,17 +624,25 @@ class TestClaimsHygieneParity(V06CoreBase):
         self.assertEqual(seen_inheritable, [False])
 
     def test_examples_claims_replay_matches_expected_byte_for_byte(self):
+        expected_dir = REPO_ROOT / "examples" / "claims" / "expected"
+        before = {
+            p.relative_to(expected_dir).as_posix(): p.read_bytes()
+            for p in sorted(expected_dir.rglob("*"))
+            if p.is_file()
+        }
+        self.assertTrue(before, f"no expected files found in {expected_dir}")
         res = subprocess.run(
             ["bash", str(REPO_ROOT / "examples" / "claims" / "run.sh")],
             cwd=str(REPO_ROOT),
             capture_output=True, text=True, check=False,
         )
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        diff = subprocess.run(
-            ["git", "-C", str(REPO_ROOT), "diff", "--exit-code", "--", "examples/claims/expected"],
-            capture_output=True, text=True, check=False,
-        )
-        self.assertEqual(diff.returncode, 0, diff.stdout + diff.stderr)
+        after = {
+            p.relative_to(expected_dir).as_posix(): p.read_bytes()
+            for p in sorted(expected_dir.rglob("*"))
+            if p.is_file()
+        }
+        self.assertEqual(before, after, "examples/claims/expected changed after replay")
 
     def test_gpu_pool_skips_externally_busy_and_high_vram_gpus(self):
         pool_dir = Path(os.environ["LOOM_GPU_POOL_DIR"])

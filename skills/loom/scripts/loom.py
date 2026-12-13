@@ -48,7 +48,7 @@ import time
 import tomllib
 from pathlib import Path
 
-__version__ = "0.9.0"
+__version__ = "1.0.0"
 
 STORE = ".loom"
 
@@ -242,6 +242,9 @@ Nothing.
 
 CONFIG_TEMPLATE = """# Loom budget for this thread. Only the researcher edits it; then run `loom seal`.
 
+# Folders that hold data and outputs, not code. They are not counted against the budget.
+ignore = ["data", "results", "checkpoints", "wandb", "venv", "node_modules"]
+
 [budget]
 files = 12          # files the project may hold (loom's own files and ignored folders excluded)
 depth = 2           # folder levels below the project root
@@ -269,9 +272,6 @@ scratch = "scratch" # temporary files go here and may be deleted at any time
 # work = "claude,codex,deepseek"
 # stepback = "opus@claude"
 # cleanup = "deepseek"
-
-# Folders that hold data and outputs, not code. They are not counted against the budget.
-ignore = ["data", "results", "checkpoints", "wandb", "venv", "node_modules"]
 """
 
 STEPBACK_TEXT = """Write no code and run no experiments in this cycle.
@@ -572,10 +572,61 @@ def _req_num(section: str, name: str, value, minimum: float) -> float:
     return num
 
 
+_CONFIG_SECTION_HINTS: dict[tuple[str, str], str] = {
+    ("resources", "ignore"): "did you mean top-level ignore = [...] before [budget]?",
+    ("cycle", "verify"): "did you mean cycle.verify_cmd?",
+    ("cycle", "verify_timeout"): "did you mean cycle.verify_timeout_seconds?",
+    ("cycle", "timeout"): "did you mean cycle.timeout_seconds?",
+    ("budget", "max_files"): "did you mean budget.files?",
+    ("budget", "max_depth"): "did you mean budget.depth?",
+    ("budget", "max_state_lines"): "did you mean budget.state_lines?",
+    ("resources", "gpu_wait"): "did you mean resources.gpu_wait_seconds?",
+}
+
+
+def _unknown_top_key_hint(key: str) -> str:
+    allowed = sorted(DEFAULTS)
+    for sec in ("budget", "cycle", "resources"):
+        if key in DEFAULTS[sec]:
+            return f"did you mean [{sec}] {key} = ...?"
+    close = difflib.get_close_matches(key, allowed, n=1, cutoff=0.6)
+    if close:
+        suggestion = f"[{close[0]}]" if isinstance(DEFAULTS[close[0]], dict) else close[0]
+        return f"did you mean {suggestion}?"
+    return f"valid top-level keys: {', '.join(allowed)}"
+
+
+def _unknown_section_key_hint(section: str, key: str) -> str:
+    explicit = _CONFIG_SECTION_HINTS.get((section, key))
+    if explicit:
+        return explicit
+    if key == "ignore":
+        return "did you mean top-level ignore = [...] before [budget]?"
+    for other in ("budget", "cycle", "resources"):
+        if other != section and key in DEFAULTS[other]:
+            return f"did you mean {other}.{key}?"
+    allowed = sorted(DEFAULTS[section])
+    close = difflib.get_close_matches(key, allowed, n=1, cutoff=0.6)
+    if close:
+        return f"did you mean {section}.{close[0]}?"
+    return f"valid keys in [{section}]: {', '.join(allowed)}"
+
+
 def _validate_config(config: dict) -> None:
+    allowed_top = set(DEFAULTS)
+    for key in sorted(config):
+        if key not in allowed_top:
+            raise LoomError(f"{CONFIG}: unknown top-level key {key!r} ({_unknown_top_key_hint(key)})")
     for table in ("budget", "cycle", "resources", "agents"):
         if not isinstance(config.get(table), dict):
             raise LoomError(f"{CONFIG}: [{table}] must be a table")
+    for table in ("budget", "cycle", "resources"):
+        allowed_keys = set(DEFAULTS[table])
+        for key in sorted(config[table]):
+            if key not in allowed_keys:
+                raise LoomError(
+                    f"{CONFIG}: unknown key {table}.{key} ({_unknown_section_key_hint(table, key)})"
+                )
     budget = config["budget"]
     cycle = config["cycle"]
     resources = config["resources"]

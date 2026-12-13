@@ -1647,6 +1647,30 @@ def _run_api(
             _reap_process_group(pgid, grace=1.0)
 
 
+OPENAI_COMPLETION_TOKENS_MODEL_RE = re.compile(r"^(?:o[134](?:$|[-.])|gpt-5(?:$|[-.]))")
+
+
+def _uses_max_completion_tokens(spec: AgentSpec) -> bool:
+    """Return True when an OpenAI reasoning/new-gen model requires max_completion_tokens."""
+    model = (spec.api_model or "").strip().lower()
+    if not model:
+        return False
+    explicit_openai_prefix = model.startswith("openai/")
+    if explicit_openai_prefix:
+        model = model[len("openai/"):]
+    host = (urllib.parse.urlparse(spec.api_base).hostname or "").lower()
+    is_openai_target = (
+        spec.provider == "openai"
+        or host == "api.openai.com"
+        or host.endswith(".openai.com")
+        or host.endswith(".openai.azure.com")
+        or explicit_openai_prefix
+    )
+    if not is_openai_target:
+        return False
+    return bool(OPENAI_COMPLETION_TOKENS_MODEL_RE.match(model))
+
+
 def _loop_openai(
     spec: AgentSpec,
     api_key: str,
@@ -1678,7 +1702,8 @@ def _loop_openai(
         try:
             req_payload: dict = {"model": spec.api_model, "messages": messages, "tools": tools}
             if spec.max_tokens is not None:
-                req_payload["max_tokens"] = spec.max_tokens
+                tok_key = "max_completion_tokens" if _uses_max_completion_tokens(spec) else "max_tokens"
+                req_payload[tok_key] = spec.max_tokens
             data = _http_post_json(
                 url,
                 req_payload,

@@ -57,6 +57,8 @@ All 3 cycles are recorded in experiment.py and the thread closes as finished.
 Extra helper modules or multi-directory sprawl.
 EOF
   cat > "$tdir/loom.toml" <<'EOF'
+ignore = ["data", "results", "checkpoints", "wandb", "venv", "node_modules"]
+
 [budget]
 files = 12
 depth = 2
@@ -71,8 +73,6 @@ auto_commit = true
 disk_clean_at = 101
 disk_stop_at = 101
 scratch = "scratch"
-
-ignore = ["data", "results", "checkpoints", "wandb", "venv", "node_modules"]
 EOF
   loom seal --home "$tdir" >/dev/null
 done

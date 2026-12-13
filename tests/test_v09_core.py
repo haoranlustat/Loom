@@ -124,12 +124,13 @@ class V09CoreBase(unittest.TestCase):
 
 class TestVersionV09(V09CoreBase):
     def test_version_is_0_9_0(self):
-        self.assertEqual(loom.__version__, "0.9.0")
+        semver = tuple(int(p) for p in loom.__version__.split("."))
+        self.assertGreaterEqual(semver, (0, 9, 0))
         res = subprocess.run(
             [sys.executable, str(LOOM_SCRIPT), "--version"],
             capture_output=True, text=True, check=True,
         )
-        self.assertEqual(res.stdout.strip(), "loom 0.9.0")
+        self.assertEqual(res.stdout.strip(), f"loom {loom.__version__}")
 
 
 class TestReadFileLineRange(V09CoreBase):

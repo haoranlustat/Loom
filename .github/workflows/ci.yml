@@ -9,18 +9,117 @@ permissions:
   contents: read
 
 jobs:
-  test:
+  hygiene:
     runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Compile, Python 3.11 AST, stdlib-only, shell syntax, hygiene & README check
+        run: |
+          python -m py_compile skills/loom/scripts/*.py tests/*.py
+          bash -n install.sh examples/*/run.sh
+          python - <<'PY'
+          import ast
+          import pathlib
+          import re
+          import sys
+
+          scripts = sorted(pathlib.Path("skills/loom/scripts").glob("*.py"))
+          tests = sorted(pathlib.Path("tests").glob("*.py"))
+          siblings = {p.stem for p in scripts}
+          stdlib = set(sys.stdlib_module_names)
+          cjk = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
+          errors: list[str] = []
+
+          for path in scripts:
+              text = path.read_text(encoding="utf-8")
+              try:
+                  tree = ast.parse(text, filename=str(path), feature_version=(3, 11))
+              except SyntaxError as exc:
+                  errors.append(f"{path}: Python 3.11 syntax error: {exc}")
+                  continue
+              for node in ast.walk(tree):
+                  if isinstance(node, ast.Import):
+                      for alias in node.names:
+                          root = alias.name.split(".")[0]
+                          if root not in stdlib and root not in siblings:
+                              errors.append(f"{path}: non-stdlib import {alias.name!r}")
+                  elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                      root = node.module.split(".")[0]
+                      if root not in stdlib and root not in siblings:
+                          errors.append(f"{path}: non-stdlib import {node.module!r}")
+
+          for path in tests:
+              text = path.read_text(encoding="utf-8")
+              try:
+                  ast.parse(text, filename=str(path), feature_version=(3, 11))
+              except SyntaxError as exc:
+                  errors.append(f"{path}: Python 3.11 syntax error: {exc}")
+
+          text_files = [
+              *scripts,
+              *tests,
+              pathlib.Path("README.md"),
+              pathlib.Path("ARCHITECTURE.md"),
+              pathlib.Path("skills/loom/SKILL.md"),
+              pathlib.Path("install.sh"),
+              pathlib.Path(".claude-plugin/plugin.json"),
+          ]
+          for path in text_files:
+              text = path.read_text(encoding="utf-8")
+              if cjk.search(text):
+                  errors.append(f"{path}: contains CJK characters")
+              for lineno, line in enumerate(text.splitlines(), 1):
+                  if line != line.rstrip(" \t"):
+                      errors.append(f"{path}:{lineno}: trailing whitespace")
+
+          readme = pathlib.Path("README.md").read_text(encoding="utf-8")
+          expected_title = "# Loom: One Researcher, Ten Agent Research Threads"
+          if expected_title not in readme.splitlines():
+              errors.append(f"README.md: missing exact title {expected_title!r}")
+          expected_figs = (
+              "loom-hero.png",
+              "fig-problem.png",
+              "fig-goal.png",
+              "fig-loop.png",
+              "fig-budget.png",
+              "fig-resources.png",
+          )
+          for fig in expected_figs:
+              if not (pathlib.Path("assets") / fig).is_file():
+                  errors.append(f"assets/{fig}: missing figure file")
+              if f"assets/{fig}" not in readme:
+                  errors.append(f"README.md: missing reference to assets/{fig}")
+
+          if errors:
+              print("HYGIENE FAILED:\n" + "\n".join(errors))
+              raise SystemExit(1)
+          print(f"HYGIENE OK ({len(scripts)} scripts, {len(tests)} tests, 6 README figures)")
+          PY
+
+  test:
+    runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12", "3.13"]
+        include:
+          - os: ubuntu-latest
+            python-version: "3.11"
+          - os: ubuntu-latest
+            python-version: "3.12"
+          - os: ubuntu-latest
+            python-version: "3.13"
+          - os: macos-latest
+            python-version: "3.12"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
       - name: Unit tests
-        run: python -m unittest discover -s tests -v
+        run: python -W default -m unittest discover -s tests -v
       - name: Run one thread from start to stop
         run: ./examples/thread/run.sh
       - name: Replay the claims walkthrough and check it still matches
