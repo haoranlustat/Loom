@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""Native interactive lifecycle hooks for Loom (Claude Code PreToolUse, Stop, SessionStart).
+"""Native interactive lifecycle hooks for Loom (Claude Code & Antigravity).
 
 Standard library only, Python 3.11+. Enforces the same core invariants in
-interactive Claude Code App/CLI sessions as headless `loom run`:
+interactive Claude Code and Antigravity sessions as headless `loom run`:
   - PreToolUse: blocks direct edits/writes/deletes to sealed CHARTER.md,
     sealed loom.toml, and .loom/ state; enforces stepback no-code and
     over-budget cleanup guards.
   - Stop: reminds the agent to update STATE.md and close the cycle with
-    `loom done` when code changed or budget checks fail (with a strict
-    `stop_hook_active` guard so it can never loop).
+    `loom done` when code changed or budget checks fail (with strict loop
+    and non-normal termination guards).
   - SessionStart: records per-session baseline in `.loom/hook_session.json`
-    and prints the current cycle brief.
+    and returns the current cycle brief.
 """
 from __future__ import annotations
 
@@ -29,12 +29,46 @@ from pathlib import Path
 MAX_HOOK_SESSIONS = 16
 
 HOOK_MARKER = "scripts/hooks.py"
+ANTIGRAVITY_HOOK_KEY = "loom"
+ANTIGRAVITY_PRE_TOOL_MATCHER = (
+    "write_to_file|replace_file_content|multi_replace_file_content|"
+    "write_file|edit_file|run_command"
+)
+VALID_CONFIG_CLIENTS = ("claude", "antigravity")
+VALID_EXEC_CLIENTS = ("auto", "claude", "antigravity")
+ANTIGRAVITY_PAYLOAD_KEYS = frozenset({
+    "toolCall",
+    "conversationId",
+    "continuationActive",
+    "terminationReason",
+    "workspacePaths",
+    "hookEventName",
+    "transcriptPath",
+    "artifactDirectoryPath",
+    "stepIdx",
+    "executionNum",
+})
+FILE_TARGET_KEYS_LOWER = frozenset({
+    "path",
+    "targetfile",
+    "targetfilepath",
+    "filepath",
+    "file_path",
+    "notebook_path",
+    "target_file",
+})
+_LOOM_HOOK_CMD_RE = re.compile(
+    r"(?:^|[/\\])hooks\.py['\"]?\s+"
+    r"(?:--client(?:=|\s+)(?:auto|claude|antigravity)\s+)?"
+    r"(?:pre-tool(?:-use)?|stop|session-start)\b"
+)
 FILE_WRITE_TOOLS = {
     "edit",
     "write",
     "multiedit",
     "notebookedit",
     "write_file",
+    "write_to_file",
     "edit_file",
     "replace_file_content",
     "multi_replace_file_content",
@@ -79,17 +113,9 @@ def _same_inode_as_sealed(target: Path, root: Path) -> str | None:
     return None
 
 
-def _protected_reason(
-    target_raw: str, cwd: Path, root: Path, is_sealed: bool, *, protect_root: bool = False,
+def _protected_reason_in_root(
+    raw: str, target: Path, root: Path, is_sealed: bool, *, protect_root: bool = False,
 ) -> str | None:
-    raw = target_raw.strip().strip("'\"")
-    if not raw or raw.startswith("-"):
-        return None
-    try:
-        candidate = Path(raw).expanduser()
-        target = (candidate if candidate.is_absolute() else cwd / candidate).resolve()
-    except OSError:
-        return None
     if protect_root and (target == root or root.is_relative_to(target)):
         return "Loom guard: cannot remove or move the thread root directory."
     if is_sealed and target.exists():
@@ -110,6 +136,33 @@ def _protected_reason(
             f"Loom guard: {rel} is sealed. Only the researcher edits CHARTER.md or "
             "loom.toml (and then runs `loom seal`)."
         )
+    return None
+
+
+def _find_thread_root_for_target(target: Path) -> Path | None:
+    probe = target if target.is_dir() else target.parent
+    return _find_thread_root(probe)
+
+
+def _protected_reason(
+    target_raw: str, cwd: Path, root: Path | None, is_sealed: bool, *, protect_root: bool = False,
+) -> str | None:
+    raw = target_raw.strip().strip("'\"")
+    if not raw or raw.startswith("-"):
+        return None
+    try:
+        candidate = Path(raw).expanduser()
+        target = (candidate if candidate.is_absolute() else cwd / candidate).resolve()
+    except OSError:
+        return None
+    if root is not None:
+        reason = _protected_reason_in_root(raw, target, root, is_sealed, protect_root=protect_root)
+        if reason:
+            return reason
+    other_root = _find_thread_root_for_target(target)
+    if other_root is not None and other_root != root:
+        other_sealed = (other_root / ".loom" / "seal.json").is_file()
+        return _protected_reason_in_root(raw, target, other_root, other_sealed, protect_root=protect_root)
     return None
 
 
@@ -302,7 +355,7 @@ def _extract_redirect_targets(segment: str) -> list[str]:
     return targets
 
 
-def _bash_protected_reason(command: str, cwd: Path, root: Path, is_sealed: bool) -> str | None:
+def _bash_protected_reason(command: str, cwd: Path, root: Path | None, is_sealed: bool) -> str | None:
     if not command.strip():
         return None
     cur_cwd = cwd
@@ -387,21 +440,136 @@ def _bash_protected_reason(command: str, cwd: Path, root: Path, is_sealed: bool)
     return None
 
 
+def _normalize_config_client(client: str) -> str:
+    norm = str(client or "claude").strip().lower()
+    if norm not in VALID_CONFIG_CLIENTS:
+        raise HookError(f"unsupported hooks client: {client!r} (expected claude or antigravity)")
+    return norm
+
+
+def _resolve_client(payload: dict | None, client: str = "auto") -> str:
+    norm = str(client or "auto").strip().lower()
+    if norm in VALID_CONFIG_CLIENTS:
+        return norm
+    if norm != "auto":
+        raise HookError(f"unsupported hooks client: {client!r} (expected auto, claude, or antigravity)")
+    if isinstance(payload, dict) and any(k in payload for k in ANTIGRAVITY_PAYLOAD_KEYS):
+        return "antigravity"
+    return "claude"
+
+
+def _workspace_paths(payload: dict) -> list[Path]:
+    raw = payload.get("workspacePaths")
+    if not isinstance(raw, list):
+        return []
+    paths: list[Path] = []
+    for item in raw:
+        if isinstance(item, str) and item.strip():
+            try:
+                paths.append(Path(item.strip()).expanduser().resolve())
+            except OSError:
+                continue
+    return paths
+
+
+def _resolve_cwd_and_root(payload: dict) -> tuple[Path, Path | None]:
+    raw_cwd = payload.get("cwd")
+    has_cwd = isinstance(raw_cwd, str) and bool(raw_cwd.strip())
+    ws_paths = _workspace_paths(payload)
+
+    if has_cwd:
+        cwd = Path(raw_cwd.strip()).expanduser().resolve()
+        root = _find_thread_root(cwd)
+        if root is not None:
+            return cwd, root
+        for ws in ws_paths:
+            if ws.exists():
+                ws_root = _find_thread_root(ws)
+                if ws_root is not None:
+                    return cwd, ws_root
+        return cwd, None
+
+    if ws_paths:
+        for ws in ws_paths:
+            if ws.exists():
+                ws_root = _find_thread_root(ws)
+                if ws_root is not None:
+                    return ws, ws_root
+        first_existing = next((ws for ws in ws_paths if ws.exists()), ws_paths[0])
+        return first_existing, None
+
+    cwd = Path(os.getcwd()).expanduser().resolve()
+    return cwd, _find_thread_root(cwd)
+
+
+def _extract_session_id(payload: dict) -> str:
+    for key in ("conversationId", "session_id"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def _extract_tool_call(payload: dict) -> tuple[str, dict | None]:
+    tool_call = payload.get("toolCall")
+    if isinstance(tool_call, dict):
+        name = str(tool_call.get("name") or "").strip().lower()
+        args = tool_call.get("args")
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except json.JSONDecodeError:
+                args = None
+        return name, args if isinstance(args, dict) else None
+    name = str(payload.get("tool_name") or "").strip().lower()
+    tool_input = payload.get("tool_input")
+    return name, tool_input if isinstance(tool_input, dict) else None
+
+
 def _extract_file_targets(tool_input: dict) -> list[str]:
     targets: list[str] = []
-    for key in ("file_path", "notebook_path", "path", "target_file", "TargetFile"):
+    seen: set[str] = set()
+
+    def _collect(mapping: dict) -> None:
+        for key, val in mapping.items():
+            if not isinstance(key, str):
+                continue
+            if key.lower() in FILE_TARGET_KEYS_LOWER and isinstance(val, str):
+                cleaned = val.strip()
+                if cleaned and cleaned not in seen:
+                    seen.add(cleaned)
+                    targets.append(cleaned)
+
+    _collect(tool_input)
+    for key, val in tool_input.items():
+        if isinstance(key, str) and key.lower() == "edits" and isinstance(val, list):
+            for item in val:
+                if isinstance(item, dict):
+                    _collect(item)
+    return targets
+
+
+def _extract_shell_command(tool_input: dict) -> str:
+    for key in ("command", "CommandLine"):
         val = tool_input.get(key)
         if isinstance(val, str) and val.strip():
-            targets.append(val.strip())
-    edits = tool_input.get("edits")
-    if isinstance(edits, list):
-        for item in edits:
-            if isinstance(item, dict):
-                for key in ("file_path", "path", "target_file", "TargetFile"):
-                    val = item.get(key)
-                    if isinstance(val, str) and val.strip() and val.strip() not in targets:
-                        targets.append(val.strip())
-    return targets
+            return val
+    for key, val in tool_input.items():
+        if isinstance(key, str) and key.lower() in ("command", "commandline") and isinstance(val, str):
+            if val.strip():
+                return val
+    return ""
+
+
+def _extract_shell_cwd(tool_input: dict, default_cwd: Path) -> Path:
+    for key, val in tool_input.items():
+        if isinstance(key, str) and key.lower() == "cwd" and isinstance(val, str) and val.strip():
+            try:
+                cand = Path(val.strip()).expanduser()
+                return (cand if cand.is_absolute() else default_cwd / cand).resolve()
+            except OSError:
+                return default_cwd
+    return default_cwd
 
 
 def _load_loom_module():
@@ -494,7 +662,15 @@ def _ensure_session_baseline(loom, thread, session_id: str, overwrite: bool = Fa
             fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
 
 
-def _deny_json(reason: str) -> str:
+def _pre_tool_allow_json(client: str = "claude") -> str:
+    if client == "antigravity":
+        return json.dumps({"decision": "allow"}, ensure_ascii=False)
+    return ""
+
+
+def _deny_json(reason: str, client: str = "claude") -> str:
+    if client == "antigravity":
+        return json.dumps({"decision": "deny", "reason": reason}, ensure_ascii=False)
     return json.dumps({
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
@@ -504,119 +680,176 @@ def _deny_json(reason: str) -> str:
     }, ensure_ascii=False)
 
 
-def _block_json(reason: str) -> str:
+def _stop_allow_json(client: str = "claude") -> str:
+    if client == "antigravity":
+        return "{}"
+    return ""
+
+
+def _block_json(reason: str, client: str = "claude") -> str:
+    if client == "antigravity":
+        return json.dumps({"decision": "continue", "reason": reason}, ensure_ascii=False)
     return json.dumps({"decision": "block", "reason": reason}, ensure_ascii=False)
 
 
-def handle_pre_tool_use(payload: dict) -> tuple[int, str]:
-    """Return (exit_code, stdout_json_or_empty) for a Claude Code PreToolUse event."""
-    raw_cwd = payload.get("cwd") or os.getcwd()
-    cwd = Path(str(raw_cwd)).expanduser().resolve()
-    root = _find_thread_root(cwd)
-    if root is None:
-        return 0, ""
-    is_sealed = (root / ".loom" / "seal.json").is_file()
-    tool_name = str(payload.get("tool_name") or "").strip().lower()
-    tool_input = payload.get("tool_input")
+def _session_start_json(brief: str, client: str = "claude") -> str:
+    if client == "antigravity":
+        if not brief:
+            return "{}"
+        return json.dumps(
+            {"injectSteps": [{"systemMessage": {"systemMessage": brief}}]},
+            ensure_ascii=False,
+        )
+    return brief
+
+
+def _fail_open_output(event: str, client: str) -> str:
+    if client != "antigravity":
+        return ""
+    if event in ("pre-tool", "pre-tool-use"):
+        return _pre_tool_allow_json("antigravity")
+    return "{}"
+
+
+def handle_pre_tool_use(payload: dict, *, client: str = "auto") -> tuple[int, str]:
+    """Return (exit_code, stdout_json_or_empty) for a PreToolUse event."""
+    resolved_client = _resolve_client(payload, client)
+    allow_out = _pre_tool_allow_json(resolved_client)
+    cwd, root = _resolve_cwd_and_root(payload)
+    is_sealed = (root / ".loom" / "seal.json").is_file() if root is not None else False
+    tool_name, tool_input = _extract_tool_call(payload)
     if not isinstance(tool_input, dict):
-        return 0, ""
+        return 0, allow_out
 
     if tool_name in FILE_WRITE_TOOLS:
         targets = _extract_file_targets(tool_input)
         for raw_target in targets:
             reason = _protected_reason(raw_target, cwd, root, is_sealed)
             if reason:
-                return 0, _deny_json(reason)
-        if not is_sealed:
-            return 0, ""
-        # Enforce Layer 1-2 cycle-mode guards (seal integrity, disk stop, stepback, cleanup).
-        try:
-            loom = _load_loom_module()
-            thread = loom.Thread(str(root))
-            session_id = str(payload.get("session_id") or "").strip() or "default"
-            _ensure_session_baseline(loom, thread, session_id, overwrite=False)
-            report = loom.inspect(thread)
-            mode = loom.cycle_mode(thread, report)
-            config = thread.config()
-            scratch_name = config["resources"]["scratch"]
-        except Exception:
-            return 0, ""
+                return 0, _deny_json(reason, resolved_client)
 
-        if report["sealed"] == "changed":
-            return 0, _deny_json(report["blocking"][0])
-        if report["disk"] >= report["stop_at"]:
-            return 0, _deny_json(
-                f"Loom guard: disk is {report['disk']}% full (stop mark {report['stop_at']}%). "
-                "Free disk space before writing files."
-            )
-
-        ignored_dirs = loom._normalized_ignores(config)
+        roots_to_targets: dict[Path, list[Path]] = {}
+        if root is not None and is_sealed:
+            roots_to_targets[root] = []
         for raw_target in targets:
             try:
                 cand = Path(raw_target).expanduser()
                 target = (cand if cand.is_absolute() else cwd / cand).resolve()
             except OSError:
                 continue
-            if not target.is_relative_to(root):
+            t_root = _find_thread_root_for_target(target) or (
+                root if root is not None and target.is_relative_to(root) else None
+            )
+            if t_root is None or not target.is_relative_to(t_root):
                 continue
-            rel = target.relative_to(root)
-            rel_posix = rel.as_posix()
-            if rel_posix.lower() == "state.md":
+            if not (t_root / ".loom" / "seal.json").is_file():
                 continue
-            if rel.parts and (
-                rel.parts[0] == scratch_name
-                or any(Path(*rel.parts[:i]).as_posix() in ignored_dirs for i in range(1, len(rel.parts) + 1))
-            ):
-                continue
-            if mode == "stepback" and loom.is_code_file(root, rel):
-                return 0, _deny_json(
-                    f"Loom guard: this cycle is a step back ({loom.step_back_due(thread)}). "
-                    f"No code edits allowed ({rel_posix}); update STATE.md and run `loom done stepback`."
-                )
-            if mode == "cleanup" and report["budget_problems"] and not target.exists():
-                return 0, _deny_json(
-                    f"Loom guard: project is over budget ({report['budget_problems'][0]}). "
-                    f"Delete or merge files instead of creating {rel_posix}."
-                )
-        return 0, ""
+            roots_to_targets.setdefault(t_root, []).append(target)
 
-    if tool_name in SHELL_TOOLS:
-        command = str(tool_input.get("command") or "")
-        reason = _bash_protected_reason(command, cwd, root, is_sealed)
-        if reason:
-            return 0, _deny_json(reason)
-        if is_sealed:
+        if not roots_to_targets:
+            return 0, allow_out
+
+        # Enforce Layer 1-2 cycle-mode guards (seal integrity, disk stop, stepback, cleanup).
+        session_id = _extract_session_id(payload) or "default"
+        for t_root, t_targets in roots_to_targets.items():
             try:
                 loom = _load_loom_module()
-                thread = loom.Thread(str(root))
-                session_id = str(payload.get("session_id") or "").strip() or "default"
+                thread = loom.Thread(str(t_root))
+                _ensure_session_baseline(loom, thread, session_id, overwrite=False)
+                report = loom.inspect(thread)
+                mode = loom.cycle_mode(thread, report)
+                config = thread.config()
+                scratch_name = config["resources"]["scratch"]
+            except Exception:
+                continue
+
+            if report["sealed"] == "changed":
+                return 0, _deny_json(report["blocking"][0], resolved_client)
+            if report["disk"] >= report["stop_at"]:
+                return 0, _deny_json(
+                    f"Loom guard: disk is {report['disk']}% full (stop mark {report['stop_at']}%). "
+                    "Free disk space before writing files.",
+                    resolved_client,
+                )
+
+            ignored_dirs = loom._normalized_ignores(config)
+            for target in t_targets:
+                rel = target.relative_to(t_root)
+                rel_posix = rel.as_posix()
+                if rel_posix.lower() == "state.md":
+                    continue
+                if rel.parts and (
+                    rel.parts[0] == scratch_name
+                    or any(Path(*rel.parts[:i]).as_posix() in ignored_dirs for i in range(1, len(rel.parts) + 1))
+                ):
+                    continue
+                if mode == "stepback" and loom.is_code_file(t_root, rel):
+                    return 0, _deny_json(
+                        f"Loom guard: this cycle is a step back ({loom.step_back_due(thread)}). "
+                        f"No code edits allowed ({rel_posix}); update STATE.md and run `loom done stepback`.",
+                        resolved_client,
+                    )
+                if mode == "cleanup" and report["budget_problems"] and not target.exists():
+                    return 0, _deny_json(
+                        f"Loom guard: project is over budget ({report['budget_problems'][0]}). "
+                        f"Delete or merge files instead of creating {rel_posix}.",
+                        resolved_client,
+                    )
+        return 0, allow_out
+
+    if tool_name in SHELL_TOOLS:
+        command = _extract_shell_command(tool_input)
+        shell_cwd = _extract_shell_cwd(tool_input, cwd)
+        shell_root = _find_thread_root(shell_cwd) or root
+        shell_sealed = (shell_root / ".loom" / "seal.json").is_file() if shell_root is not None else False
+        reason = _bash_protected_reason(command, shell_cwd, shell_root, shell_sealed)
+        if reason:
+            return 0, _deny_json(reason, resolved_client)
+        if shell_root is not None and shell_sealed:
+            try:
+                loom = _load_loom_module()
+                thread = loom.Thread(str(shell_root))
+                session_id = _extract_session_id(payload) or "default"
                 _ensure_session_baseline(loom, thread, session_id, overwrite=False)
             except Exception:
                 pass
-        return 0, ""
+        return 0, allow_out
 
-    return 0, ""
+    return 0, allow_out
 
 
-def handle_stop(payload: dict) -> tuple[int, str]:
-    """Return (exit_code, stdout_json_or_empty) for a Claude Code Stop event."""
-    if payload.get("stop_hook_active"):
-        return 0, ""
-    raw_cwd = payload.get("cwd") or os.getcwd()
-    cwd = Path(str(raw_cwd)).expanduser().resolve()
-    root = _find_thread_root(cwd)
+def handle_stop(payload: dict, *, client: str = "auto") -> tuple[int, str]:
+    """Return (exit_code, stdout_json_or_empty) for a Stop event."""
+    resolved_client = _resolve_client(payload, client)
+    allow_out = _stop_allow_json(resolved_client)
+
+    if payload.get("stop_hook_active") or payload.get("continuationActive"):
+        return 0, allow_out
+
+    term_reason = payload.get("terminationReason")
+    if term_reason is not None:
+        if not isinstance(term_reason, str):
+            return 0, allow_out
+        term_str = term_reason.strip()
+        if term_str and term_str != "NO_TOOL_CALL":
+            return 0, allow_out
+
+    _cwd, root = _resolve_cwd_and_root(payload)
     if root is None:
-        return 0, ""
+        return 0, allow_out
+
+    if (root / ".loom" / "STOP").exists():
+        return 0, allow_out
 
     try:
         loom = _load_loom_module()
         thread = loom.Thread(str(root))
         sealed_state = thread.seal()
     except Exception:
-        return 0, ""
+        return 0, allow_out
 
     if sealed_state == "unsealed":
-        return 0, ""
+        return 0, allow_out
 
     try:
         report = loom.inspect(thread)
@@ -624,9 +857,10 @@ def handle_stop(payload: dict) -> tuple[int, str]:
         if sealed_state == "changed":
             return 0, _block_json(
                 "Loom reminder: CHARTER.md or loom.toml changed after it was sealed "
-                f"({exc}). Put the change back, or the researcher runs `loom seal`."
+                f"({exc}). Put the change back, or the researcher runs `loom seal`.",
+                resolved_client,
             )
-        return 0, ""
+        return 0, allow_out
 
     reasons: list[str] = []
     if report["sealed"] == "changed":
@@ -636,7 +870,7 @@ def handle_stop(payload: dict) -> tuple[int, str]:
     if report["next_problem"] and not report["finished"]:
         reasons.append(report["next_problem"])
 
-    raw_session_id = str(payload.get("session_id") or "").strip()
+    raw_session_id = _extract_session_id(payload)
     has_session_id = bool(raw_session_id)
     session_id = raw_session_id or "default"
     sessions = _load_hook_sessions(thread.store)
@@ -668,35 +902,38 @@ def handle_stop(payload: dict) -> tuple[int, str]:
                 reasons.append(f"unclosed code changes since last cycle ({sample})")
 
     if not reasons:
-        return 0, ""
+        return 0, allow_out
 
     msg = (
         "Loom reminder: " + " | ".join(reasons) + ". "
         "Update STATE.md and close the cycle with `loom done KIND \"one sentence\"` "
         "(or resolve check issues) before stopping."
     )
-    return 0, _block_json(msg)
+    return 0, _block_json(msg, resolved_client)
 
 
-def handle_session_start(payload: dict) -> tuple[int, str]:
+def handle_session_start(payload: dict, *, client: str = "auto") -> tuple[int, str]:
     """Record per-session baseline and return concise cycle brief context."""
-    raw_cwd = payload.get("cwd") or os.getcwd()
-    cwd = Path(str(raw_cwd)).expanduser().resolve()
-    root = _find_thread_root(cwd)
+    resolved_client = _resolve_client(payload, client)
+    empty_out = "{}" if resolved_client == "antigravity" else ""
+    _cwd, root = _resolve_cwd_and_root(payload)
     if root is None:
-        return 0, ""
+        return 0, empty_out
     try:
         loom = _load_loom_module()
         thread = loom.Thread(str(root))
-        session_id = str(payload.get("session_id") or "").strip() or "default"
+        if resolved_client == "antigravity" and thread.seal() == "unsealed":
+            return 0, empty_out
+        session_id = _extract_session_id(payload) or "default"
         _ensure_session_baseline(loom, thread, session_id, overwrite=True)
-        return 0, loom.render_brief(thread)
+        brief = loom.render_brief(thread)
+        return 0, _session_start_json(brief, resolved_client)
     except Exception:
-        return 0, ""
+        return 0, empty_out
 
 
 # ---------------------------------------------------------------------------
-# Claude Code settings.json generation & non-destructive installer
+# Claude Code & Antigravity hook config generation and installers
 # ---------------------------------------------------------------------------
 
 def hooks_script_path() -> Path:
@@ -732,24 +969,73 @@ def build_claude_hooks(script_path: Path | None = None) -> dict:
     }
 
 
+def build_antigravity_hooks(script_path: Path | None = None) -> dict:
+    script = (script_path or hooks_script_path()).resolve()
+    py = shlex.quote(sys.executable)
+    target = shlex.quote(str(script))
+    return {
+        ANTIGRAVITY_HOOK_KEY: {
+            "PreToolUse": [
+                {
+                    "matcher": ANTIGRAVITY_PRE_TOOL_MATCHER,
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": f"{py} {target} --client antigravity pre-tool-use",
+                            "timeout": 15,
+                        }
+                    ],
+                }
+            ],
+            "Stop": [
+                {
+                    "type": "command",
+                    "command": f"{py} {target} --client antigravity stop",
+                    "timeout": 15,
+                }
+            ],
+        }
+    }
+
+
+def _is_loom_hook_command(cmd: str) -> bool:
+    return (
+        HOOK_MARKER in cmd
+        or "hooks.py pre-tool" in cmd
+        or "hooks.py stop" in cmd
+        or "hooks.py session-start" in cmd
+        or bool(_LOOM_HOOK_CMD_RE.search(cmd))
+    )
+
+
+def _is_loom_handler(item: dict) -> bool:
+    if not isinstance(item, dict):
+        return False
+    cmd = str(item.get("command", ""))
+    return _is_loom_hook_command(cmd)
+
+
 def _is_loom_hook_entry(entry: dict) -> bool:
     if not isinstance(entry, dict):
         return False
     hooks = entry.get("hooks")
     if not isinstance(hooks, list):
         return False
-    for item in hooks:
-        if isinstance(item, dict):
-            cmd = str(item.get("command", ""))
-            if HOOK_MARKER in cmd or "hooks.py pre-tool" in cmd or "hooks.py stop" in cmd \
-                    or "hooks.py session-start" in cmd:
-                return True
-    return False
+    return any(_is_loom_handler(item) for item in hooks)
 
 
-def resolve_settings_path(scope: str, explicit: str | None, home: str | None = None) -> Path:
+def resolve_settings_path(
+    scope: str, explicit: str | None, home: str | None = None, *, client: str = "claude",
+) -> Path:
+    norm_client = _normalize_config_client(client)
     if explicit:
         return Path(explicit).expanduser().resolve()
+    if norm_client == "antigravity":
+        if scope == "user":
+            return Path.home() / ".gemini" / "config" / "hooks.json"
+        base = Path(home).expanduser().resolve() if home else Path.cwd().resolve()
+        root = _find_thread_root(base) or base
+        return root / ".agents" / "hooks.json"
     if scope == "user":
         return Path.home() / ".claude" / "settings.json"
     base = Path(home).expanduser().resolve() if home else Path.cwd().resolve()
@@ -836,13 +1122,51 @@ def uninstall_claude_hooks(settings_path: Path) -> bool:
     return True
 
 
-def hooks_installed(settings_path: Path) -> list[str]:
+def install_antigravity_hooks(settings_path: Path, script_path: Path | None = None) -> Path:
+    data = _read_settings(settings_path)
+    existing_loom = data.get(ANTIGRAVITY_HOOK_KEY)
+    if existing_loom is not None and not isinstance(existing_loom, dict):
+        raise HookError(f"{settings_path}: `{ANTIGRAVITY_HOOK_KEY}` must be a JSON object")
+    built = build_antigravity_hooks(script_path)
+    merged = dict(data)
+    merged[ANTIGRAVITY_HOOK_KEY] = built[ANTIGRAVITY_HOOK_KEY]
+    _atomic_write_json(settings_path, merged)
+    return settings_path
+
+
+def uninstall_antigravity_hooks(settings_path: Path) -> bool:
+    if not settings_path.is_file():
+        return False
+    data = _read_settings(settings_path)
+    if ANTIGRAVITY_HOOK_KEY not in data:
+        return False
+    merged = dict(data)
+    merged.pop(ANTIGRAVITY_HOOK_KEY, None)
+    _atomic_write_json(settings_path, merged)
+    return True
+
+
+def hooks_installed(settings_path: Path, *, client: str = "claude") -> list[str]:
+    norm_client = _normalize_config_client(client)
     if not settings_path.is_file():
         return []
     try:
         data = _read_settings(settings_path)
     except HookError:
         return []
+    if norm_client == "antigravity":
+        entry = data.get(ANTIGRAVITY_HOOK_KEY)
+        if not isinstance(entry, dict) or entry.get("enabled") is False:
+            return []
+        found: list[str] = []
+        pre_entries = entry.get("PreToolUse")
+        if isinstance(pre_entries, list) and any(_is_loom_hook_entry(e) for e in pre_entries):
+            found.append("PreToolUse")
+        stop_entries = entry.get("Stop")
+        if isinstance(stop_entries, list) and any(_is_loom_handler(e) for e in stop_entries):
+            found.append("Stop")
+        return found
+
     existing_hooks = data.get("hooks")
     if not isinstance(existing_hooks, dict):
         return []
@@ -856,18 +1180,30 @@ def hooks_installed(settings_path: Path) -> list[str]:
 
 def cmd_hooks(args) -> int:
     action = args.action
+    raw_client = getattr(args, "client", None)
+    if action in ("show", "install", "uninstall", "status"):
+        if raw_client == "auto":
+            raise HookError(f"--client auto is only supported for hook events; use claude or antigravity for `{action}`")
+        client = _normalize_config_client(raw_client or "claude")
+    else:
+        client = raw_client or "auto"
+
     if action == "show":
-        snippet = {"hooks": build_claude_hooks()}
+        snippet = build_antigravity_hooks() if client == "antigravity" else {"hooks": build_claude_hooks()}
         print(json.dumps(snippet, indent=2, ensure_ascii=False))
         return 0
     if action == "install":
-        path = resolve_settings_path(args.scope, args.settings, getattr(args, "home", None))
-        install_claude_hooks(path)
-        print(f"Installed Loom Claude Code hooks (PreToolUse, Stop) in {path}")
+        path = resolve_settings_path(args.scope, args.settings, getattr(args, "home", None), client=client)
+        if client == "antigravity":
+            install_antigravity_hooks(path)
+            print(f"Installed Loom Antigravity hooks (PreToolUse, Stop) in {path}")
+        else:
+            install_claude_hooks(path)
+            print(f"Installed Loom Claude Code hooks (PreToolUse, Stop) in {path}")
         return 0
     if action == "uninstall":
-        path = resolve_settings_path(args.scope, args.settings, getattr(args, "home", None))
-        removed = uninstall_claude_hooks(path)
+        path = resolve_settings_path(args.scope, args.settings, getattr(args, "home", None), client=client)
+        removed = uninstall_antigravity_hooks(path) if client == "antigravity" else uninstall_claude_hooks(path)
         if removed:
             print(f"Removed Loom hooks from {path}")
         else:
@@ -878,20 +1214,21 @@ def cmd_hooks(args) -> int:
             paths = [("custom", Path(args.settings).expanduser().resolve())]
         else:
             paths = [
-                ("project", resolve_settings_path("project", None, getattr(args, "home", None))),
-                ("user", resolve_settings_path("user", None, getattr(args, "home", None))),
+                ("project", resolve_settings_path("project", None, getattr(args, "home", None), client=client)),
+                ("user", resolve_settings_path("user", None, getattr(args, "home", None), client=client)),
             ]
         for label, path in paths:
-            found = hooks_installed(path)
+            found = hooks_installed(path, client=client)
             state = ", ".join(found) if found else "not installed"
             print(f"{label:<8} {path}: {state}")
         return 0
     if action in ("pre-tool", "pre-tool-use", "stop", "session-start"):
-        return _run_hook_from_stdin(action, getattr(args, "home", None))
+        return _run_hook_from_stdin(action, getattr(args, "home", None), client=client)
     raise HookError(f"unknown hooks action: {action}")
 
 
-def _run_hook_from_stdin(event: str, home: str | None = None) -> int:
+def _run_hook_from_stdin(event: str, home: str | None = None, *, client: str = "auto") -> int:
+    resolved_client = client if client in VALID_CONFIG_CLIENTS else "claude"
     try:
         raw = sys.stdin.read().strip()
         if raw:
@@ -899,24 +1236,34 @@ def _run_hook_from_stdin(event: str, home: str | None = None) -> int:
                 payload = json.loads(raw)
             except json.JSONDecodeError:
                 print("loom hook: malformed JSON on stdin (failing open)", file=sys.stderr)
+                fallback = _fail_open_output(event, resolved_client)
+                if fallback:
+                    print(fallback)
                 return 0
         else:
             payload = {}
         if not isinstance(payload, dict):
+            fallback = _fail_open_output(event, resolved_client)
+            if fallback:
+                print(fallback)
             return 0
+        resolved_client = _resolve_client(payload, client)
         if home and "cwd" not in payload:
             payload["cwd"] = home
         if event in ("pre-tool", "pre-tool-use"):
-            code, out = handle_pre_tool_use(payload)
+            code, out = handle_pre_tool_use(payload, client=resolved_client)
         elif event == "stop":
-            code, out = handle_stop(payload)
+            code, out = handle_stop(payload, client=resolved_client)
         else:
-            code, out = handle_session_start(payload)
+            code, out = handle_session_start(payload, client=resolved_client)
         if out:
             print(out)
         return code
     except Exception as exc:
         print(f"loom hook: unexpected error in {event} ({exc}); failing open", file=sys.stderr)
+        fallback = _fail_open_output(event, resolved_client)
+        if fallback:
+            print(fallback)
         return 0
 
 
@@ -926,34 +1273,47 @@ def register(sub, parents=None) -> None:
         "hooks",
         aliases=["hook"],
         parents=shared,
-        help="show, install, or run interactive lifecycle hooks (Claude Code PreToolUse & Stop)",
+        help="show, install, or run interactive lifecycle hooks (Claude Code & Antigravity)",
     )
     command.add_argument(
         "action",
         nargs="?",
         default="show",
         choices=["show", "install", "uninstall", "status", "pre-tool", "pre-tool-use", "stop", "session-start"],
-        help="show JSON template (default), install/uninstall/status in settings.json, or run hook event",
+        help="show JSON template (default), install/uninstall/status, or run hook event",
+    )
+    command.add_argument(
+        "--client",
+        choices=list(VALID_EXEC_CLIENTS),
+        default=None,
+        help="client format: claude (default for config), antigravity, or auto (default for events)",
     )
     command.add_argument(
         "--scope",
         choices=["project", "user"],
         default="project",
-        help="where to install/uninstall Claude Code hooks (default: project .claude/settings.json)",
+        help="where to install/uninstall hooks (project: .claude/settings.json or .agents/hooks.json; "
+             "user: ~/.claude/settings.json or ~/.gemini/config/hooks.json)",
     )
     command.add_argument(
         "--settings",
         metavar="FILE",
-        help="explicit settings.json path (overrides --scope)",
+        help="explicit settings.json / hooks.json path (overrides --scope)",
     )
     command.set_defaults(func=cmd_hooks)
 
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="loom-hooks")
+    parser.add_argument(
+        "--client",
+        choices=list(VALID_EXEC_CLIENTS),
+        default="auto",
+        help="hook wire protocol: auto (default), claude, or antigravity",
+    )
     parser.add_argument("event", choices=["pre-tool", "pre-tool-use", "stop", "session-start"])
     args = parser.parse_args(argv)
-    return _run_hook_from_stdin(args.event)
+    return _run_hook_from_stdin(args.event, client=args.client)
 
 
 if __name__ == "__main__":

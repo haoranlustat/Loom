@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # Install the Loom skill for one or more coding agents.
 #
-#   ./install.sh claude            Claude Code
-#   ./install.sh claude --hooks    Claude Code + install user-level PreToolUse/Stop hooks
-#   ./install.sh codex             Codex
-#   ./install.sh antigravity       Antigravity
-#   ./install.sh grok              Grok Build
-#   ./install.sh all               all four
-#   ./install.sh /path/to/skills   any custom skills directory (e.g. DeepSeek Harness)
+#   ./install.sh claude              Claude Code
+#   ./install.sh claude --hooks      Claude Code + install user-level PreToolUse/Stop hooks
+#   ./install.sh codex               Codex
+#   ./install.sh antigravity         Antigravity
+#   ./install.sh antigravity --hooks Antigravity + install user-level PreToolUse/Stop hooks
+#   ./install.sh grok                Grok Build
+#   ./install.sh all                 all four
+#   ./install.sh all --hooks         all four + install Claude Code & Antigravity hooks
+#   ./install.sh /path/to/skills     any custom skills directory (e.g. DeepSeek Harness)
 #
 # The skill is copied into each agent's user-level skills folder, so it is
 # available in every project. Run it again to update.
@@ -47,6 +49,7 @@ agents=("${raw_agents[@]}")
 [ "${raw_agents[0]}" = "all" ] && agents=(claude codex antigravity grok)
 
 claude_installed=""
+antigravity_installed=""
 for agent in "${agents[@]}"; do
   if ! dir="$(skills_dir "$agent")"; then
     echo "unknown agent: $agent (expected claude, codex, antigravity, grok, all, or a path)" >&2
@@ -57,20 +60,39 @@ for agent in "${agents[@]}"; do
   cp -R "$src" "$dir/loom"
   find "$dir/loom" -name '__pycache__' -type d -exec rm -rf {} + 2>/dev/null || true
   echo "Loom installed for $agent: $dir/loom"
-  [ "$agent" = "claude" ] && claude_installed="$dir/loom"
+  if [ "$agent" = "claude" ]; then
+    claude_installed="$dir/loom"
+  elif [ "$agent" = "antigravity" ]; then
+    antigravity_installed="$dir/loom"
+  fi
 done
 
+hooks_target_installed=0
 if [ -n "$claude_installed" ]; then
+  hooks_target_installed=1
   if [ "$install_hooks" -eq 1 ]; then
-    python3 "$claude_installed/scripts/loom.py" hooks install --scope user
+    python3 "$claude_installed/scripts/loom.py" hooks install --client claude --scope user
   else
     echo
     echo "Optional: enforce Loom guards in interactive Claude Code sessions:"
     echo "  python3 \"$claude_installed/scripts/loom.py\" hooks install --scope user"
   fi
-elif [ "$install_hooks" -eq 1 ]; then
+fi
+
+if [ -n "$antigravity_installed" ]; then
+  hooks_target_installed=1
+  if [ "$install_hooks" -eq 1 ]; then
+    python3 "$antigravity_installed/scripts/loom.py" hooks install --client antigravity --scope user
+  else
+    echo
+    echo "Optional: enforce Loom guards in interactive Antigravity sessions:"
+    echo "  python3 \"$antigravity_installed/scripts/loom.py\" hooks install --client antigravity --scope user"
+  fi
+fi
+
+if [ "$hooks_target_installed" -eq 0 ] && [ "$install_hooks" -eq 1 ]; then
   echo
-  echo "Note: --hooks installs Claude Code hooks; run \`./install.sh claude --hooks\` or \`./install.sh all --hooks\`." >&2
+  echo "Note: --hooks installs Claude Code or Antigravity hooks; run \`./install.sh claude --hooks\`, \`./install.sh antigravity --hooks\`, or \`./install.sh all --hooks\`." >&2
 fi
 
 echo
