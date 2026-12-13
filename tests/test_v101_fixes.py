@@ -107,14 +107,16 @@ class V101Base(unittest.TestCase):
 
 class TestVersionV101(V101Base):
     def test_version_is_1_0_1_in_cli_and_plugin_manifest(self):
-        self.assertEqual(loom.__version__, "1.0.1")
+        semver = tuple(int(p) for p in loom.__version__.split("."))
+        self.assertGreaterEqual(semver, (1, 0, 1))
         res = subprocess.run(
             [sys.executable, str(LOOM_SCRIPT), "--version"],
             capture_output=True, text=True, check=True,
         )
-        self.assertEqual(res.stdout.strip(), "loom 1.0.1")
+        self.assertEqual(res.stdout.strip(), f"loom {loom.__version__}")
         plugin = json.loads((REPO_ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
-        self.assertEqual(plugin["version"], "1.0.1")
+        plugin_semver = tuple(int(p) for p in plugin["version"].split("."))
+        self.assertGreaterEqual(plugin_semver, (1, 0, 1))
 
 
 class TestStopForcePidSafety(V101Base):

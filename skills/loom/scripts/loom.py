@@ -41,6 +41,7 @@ import random
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -48,7 +49,7 @@ import time
 import tomllib
 from pathlib import Path
 
-__version__ = "1.0.1"
+__version__ = "1.0.2"
 
 STORE = ".loom"
 
@@ -120,9 +121,16 @@ def clip(value: str, limit: int = 240) -> str:
     return value if len(value) <= limit else value[: limit - 1] + "…"
 
 
+def _safe_is_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
 def load_toml(path: Path) -> dict:
     try:
-        return tomllib.loads(path.read_text(encoding="utf-8"))
+        return tomllib.loads(path.read_text(encoding="utf-8-sig"))
     except FileNotFoundError:
         raise LoomError(f"file not found: {path}")
     except (UnicodeDecodeError, OSError) as exc:
@@ -348,7 +356,7 @@ def me() -> str:
 
 def sections(text: str) -> dict[str, str]:
     found, name = {}, None
-    for line in text.splitlines():
+    for line in text.lstrip("\ufeff").splitlines():
         if line.startswith("## "):
             name = line[3:].strip().lower()
             found[name] = []
@@ -445,12 +453,12 @@ def gpus() -> list[dict]:
 def folder_size(path: Path) -> int:
     total = 0
     seen: set[tuple[int, int]] = set()
-    skip_nested = (path / CHARTER).is_file()
+    skip_nested = _safe_is_file(path / CHARTER)
     for folder, dirs, names in os.walk(path, onerror=lambda _error: None):
         if skip_nested:
             dirs[:] = [d for d in dirs
                        if os.path.islink(os.path.join(folder, d))
-                       or not (Path(folder) / d / CHARTER).is_file()]
+                       or not _safe_is_file(Path(folder) / d / CHARTER)]
         for name in names:
             try:
                 st = os.lstat(os.path.join(folder, name))
@@ -489,17 +497,17 @@ class Thread:
     def __init__(self, start: str | None = None):
         here = Path(start).expanduser().resolve() if start else Path.cwd().resolve()
         for folder in ([here] if start else [here, *here.parents]):
-            if (folder / CHARTER).is_file():
+            if _safe_is_file(folder / CHARTER):
                 self.root, self.store = folder, folder / STORE
                 return
         raise LoomError(f"no {CHARTER} here; run `loom init` to start a thread")
 
     def text(self, name: str) -> str:
         path = self.root / name
-        if not path.is_file():
+        if not _safe_is_file(path):
             return ""
         try:
-            return path.read_text(encoding="utf-8")
+            return path.read_text(encoding="utf-8-sig")
         except (UnicodeDecodeError, OSError) as exc:
             raise LoomError(f"{path} could not be read: {exc}")
 
@@ -561,7 +569,7 @@ class Thread:
         skipped = _normalized_ignores(config)
         found: list[Path] = []
         children: list[str] = []
-        for folder, dirs, names in os.walk(self.root):
+        for folder, dirs, names in os.walk(self.root, onerror=lambda _error: None):
             inside = Path(folder).relative_to(self.root)
             keep_dirs: list[str] = []
             for d in sorted(dirs):
@@ -570,7 +578,10 @@ class Thread:
                 rel_dir = (inside / d).as_posix()
                 if rel_dir in skipped:
                     continue
-                if (Path(folder) / d / CHARTER).is_file():
+                dpath = Path(folder) / d
+                if dpath.is_symlink():
+                    continue
+                if _safe_is_file(dpath / CHARTER):
                     children.append(rel_dir)
                     continue
                 keep_dirs.append(d)
@@ -895,12 +906,12 @@ def running_info(thread: Thread) -> dict | None:
 def load_last_run(thread: Thread) -> dict | None:
     """Load the latest `.loom/last_run.json` run-termination summary, or None."""
     path = thread.store / "last_run.json"
-    if not path.is_file():
+    if not _safe_is_file(path):
         return None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         return data if isinstance(data, dict) else None
-    except (OSError, json.JSONDecodeError):
+    except (UnicodeDecodeError, OSError, json.JSONDecodeError):
         return None
 
 
@@ -1022,7 +1033,7 @@ def is_code_file(thread_root: Path, rel_path: Path) -> bool:
     ext = rel_path.suffix.lower()
     full = thread_root / rel_path
     if ext in PROSE_EXTENSIONS:
-        if full.is_file() and not full.is_symlink():
+        if _safe_is_file(full) and not full.is_symlink():
             try:
                 if full.read_bytes()[:64].startswith(b"#!"):
                     return True
@@ -1057,9 +1068,14 @@ def _file_fingerprint(path: Path, cache_dir: Path | None = None) -> dict:
         sha = hashlib.sha256(f"symlink:{target}".encode("utf-8", errors="replace")).hexdigest()
         return {"sha256": sha, "bytes": 0, "lines": None}
     try:
-        size = path.lstat().st_size
+        st = path.lstat()
     except OSError:
         return {"sha256": "unreadable", "bytes": 0, "lines": None}
+    if not stat.S_ISREG(st.st_mode):
+        tag = f"special:{stat.S_IFMT(st.st_mode)}"
+        sha = hashlib.sha256(tag.encode("ascii")).hexdigest()
+        return {"sha256": sha, "bytes": 0, "lines": None}
+    size = st.st_size
     digest = hashlib.sha256()
     sample = b""
     collect = size <= MAX_TEXT_SNAPSHOT_BYTES
@@ -2436,9 +2452,23 @@ def discover_threads(folders: list[str] | None, home: str | None = None) -> list
     targets = [Path(folder).expanduser().resolve() for folder in (folders or ["."])]
     roots: list[Path] = []
     for folder in targets:
-        candidates = [folder, *sorted(p for p in folder.iterdir() if p.is_dir())] \
-            if folder.is_dir() else []
-        roots += [c for c in candidates if (c / CHARTER).is_file() and c not in roots]
+        candidates: list[Path] = []
+        try:
+            if folder.is_dir():
+                candidates.append(folder)
+                try:
+                    entries = sorted(folder.iterdir())
+                except OSError:
+                    entries = []
+                for p in entries:
+                    try:
+                        if p.is_dir():
+                            candidates.append(p)
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+        roots += [c for c in candidates if _safe_is_file(c / CHARTER) and c not in roots]
     if not roots and not folders:
         try:
             roots.append(Thread(home).root)
@@ -3619,7 +3649,7 @@ def watch_snapshot(roots: list[Path]) -> dict:
                 "asks": ask_items,
                 "alerts": alerts,
             })
-        except LoomError as exc:
+        except (LoomError, OSError) as exc:
             counts["error"] += 1
             threads_data.append({
                 "name": root.name,
