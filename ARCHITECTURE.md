@@ -65,10 +65,13 @@ and terminates hung process groups cleanly on timeout or `SIGTERM`.
 - **Objective Cycle Deltas & Telemetry:** Every record in `.loom/cycles.jsonl`
   captures `diff` (`added`, `removed`, `modified`, `code_changed`, `loc_delta`,
   `lines_added`, `lines_deleted`, `bytes_delta`, `state_delta`), plus optional
-  per-cycle `duration_s` and concrete `gpu` IDs exported by `loom run`.
-  Termination status is recorded in constant-space `.loom/last_run.json` and
-  surfaced as `FAILED` in `loom watch`, `loom threads`, and `loom report` until
-  a subsequent cycle, seal, rollback, or `loom answer` clears it.
+  per-cycle `duration_s`, concrete `gpu` IDs, and API `tokens_in`/`tokens_out`
+  exported by `loom run`. Termination status is recorded in constant-space
+  `.loom/last_run.json` (including optional run token totals) and surfaced as
+  `FAILED` in `loom watch`, `loom threads`, and `loom report` until a subsequent
+  cycle, seal, rollback, or `loom answer` clears it. `loom run --dry-run`
+  provides a strictly read-only pre-flight check (no locks, snapshots, or agent
+  launch) before starting an unattended run.
 - **Optional Finish Gate (`cycle.verify_cmd`):** Sealed in `loom.toml`. Runs in
   `thread.root` in its own process group before `loom done finished` is accepted;
   non-zero exit or timeout refuses closure.
@@ -82,10 +85,13 @@ and terminates hung process groups cleanly on timeout or `SIGTERM`.
 ### Layer 3: Heterogeneous Execution, Shared Cooldowns & Interactive Hooks
 
 - **Model/Harness Freedom (`agents.py`):** Uniform `AgentSpec` interface over CLI
-  harnesses (`claude`, `codex`, `agy`, `grok`, `dsh`), direct OpenAI-compatible
-  and Anthropic APIs (`deepseek`, `xai`, `openai`, `gemini`, `anthropic`, `api`),
-  interactive GUI app handoff (`app`), role overrides (`--stepback-agent`,
-  `--cleanup-agent`), user aliases (`~/.loom/agents.toml`), and raw `-- <cmd>`.
+  harnesses (`claude`, `codex`, `agy --mode accept-edits`, `grok`, `dsh`), direct
+  OpenAI-compatible and Anthropic APIs (`deepseek`, `xai`, `openai`, `gemini`,
+  `anthropic`, `api`, with transient 500/502/504/network retries, Anthropic
+  `max_tokens = 8192` default, instant `stepback` `write_file` code guard, and
+  per-cycle token accounting), interactive GUI app handoff (`app`), role
+  overrides (`--stepback-agent`, `--cleanup-agent`), user aliases
+  (`~/.loom/agents.toml`), and raw `-- <cmd>`.
 - **Shared Rate-Limit Cooldown Pool (`~/.loom/cooldown.json`):** Protected by
   `<cooldown>.lock` (`flock`) + atomic `os.replace`. When an API call hits HTTP
   `429`/`503`/`529` or a CLI exits non-zero with rate-limit output (captured via
@@ -128,8 +134,8 @@ and terminates hung process groups cleanly on timeout or `SIGTERM`.
   `loom stop` stops running or GPU-waiting threads cleanly (or `--force` with `SIGTERM`).
 - **Operational Recovery, Diagnostics & Metrics (`ops.py`):**
   - `loom history` (alias `loom log`) prints chronological cycle records from
-    `.loom/cycles.jsonl` (`--last N`, `--json`), including `[<d>s]` duration
-    and `gpu:<id>` tags when recorded.
+    `.loom/cycles.jsonl` (`--last N`, `--json`), including `[<d>s]` duration,
+    `gpu:<id>`, and `tok:<in>/<out>` tags when recorded.
   - `loom answer [--next STEP] MESSAGE` unblocks a `WAITING` (or active) thread
     under `ThreadLock`: appends the researcher's decision to `## Big picture`,
     advances `## Next` so `loom up` resumes immediately, resets
@@ -161,15 +167,17 @@ and terminates hung process groups cleanly on timeout or `SIGTERM`.
       `net_loc_delta`, `net_bytes_delta`, `lines_added`, `lines_deleted`,
       `disk_peak_pct`, `commits`, `elapsed_seconds`, `gpu_config`, `running`,
       `agents`, `error`, `last_exit_code`, `last_stop_reason`,
-      `total_cycle_seconds`, `median_cycle_seconds`, `total_gpu_seconds`.
+      `total_cycle_seconds`, `median_cycle_seconds`, `total_gpu_seconds`,
+      `total_tokens_in`, `total_tokens_out`.
     - **Portfolio summary:** `threads_total`, `threads_finished`,
       `threads_verified`, `finished_verified`, `finished_unverified`,
       `threads_within_budget`, `threads_running`, `threads_failed`,
       `threads_waiting`, `threads_idle`, `threads_error`, `completion_rate`,
       `budget_compliance_rate`, `cycles_total`, `rollbacks_total`,
       `baseline_missing_cycles_total`, `principle_ratio`, `oscillations_total`,
-      `stepback_code_edits_total`, `total_gpu_seconds`, `gpu_conflicts`,
-      `active_gpu_leases`, `active_cooldowns`.
+      `stepback_code_edits_total`, `total_gpu_seconds`, `total_tokens_in`,
+      `total_tokens_out`, `gpu_conflicts`, `active_gpu_leases`,
+      `active_cooldowns`.
 
 ## 2. Lock Ordering Invariant
 

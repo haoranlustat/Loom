@@ -116,11 +116,12 @@ loom seal
 ```bash
 loom run --agent claude          # Claude Code CLI (or sonnet@claude, opus@claude)
 loom run --agent codex           # Codex CLI (or o3@codex)
-loom run --agent agy             # Antigravity CLI
+loom run --agent agy             # Antigravity CLI (--mode accept-edits)
 loom run --agent grok            # Grok Build CLI
 loom run --agent dsh             # DeepSeek Harness CLI
-loom run --agent deepseek        # direct API (also: xai, openai, gemini, anthropic, api)
+loom run --agent deepseek        # direct API with retries & token telemetry (also: xai, openai, gemini, anthropic, api)
 loom run --agent app             # interactive handoff for Claude Code App / Antigravity / Web
+loom run --dry-run --agent claude  # read-only pre-flight check (seal, budget, agents, GPUs)
 ```
 
 Switch models by role, fall back across providers when one hits a quota limit, or pass
@@ -159,7 +160,7 @@ or when you run `loom stop`.
 ```bash
 loom watch ~/research          # live portfolio view (or --once / --json)
 loom threads ~/research        # live status, goal, last cycle, next step, asks
-loom report ~/research         # portfolio metrics table (or --json / --csv)
+loom report ~/research         # portfolio metrics table: cycles, GPU-s, tokens (--json / --csv)
 loom answer "Use lr=1e-4"      # record researcher decision and unblock a waiting thread
 loom history                   # chronological cycle timeline (alias: loom log)
 loom rollback 3 --dry-run      # thread-scoped checkpoint restore from cycle 3

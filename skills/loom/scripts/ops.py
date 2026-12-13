@@ -92,6 +92,8 @@ REPORT_CSV_COLUMNS = (
     "total_cycle_seconds",
     "median_cycle_seconds",
     "total_gpu_seconds",
+    "total_tokens_in",
+    "total_tokens_out",
 )
 
 
@@ -110,6 +112,14 @@ def _format_cycle_duration(raw) -> str | None:
     rounded = round(dur, 1)
     text = str(int(rounded)) if rounded == int(rounded) else f"{rounded:.1f}"
     return f"[{text}s]"
+
+
+def _format_cycle_tokens(cycle: dict) -> str | None:
+    tin = _as_nonneg_int(cycle.get("tokens_in"))
+    tout = _as_nonneg_int(cycle.get("tokens_out"))
+    if tin is None and tout is None:
+        return None
+    return f"tok:{0 if tin is None else tin}/{0 if tout is None else tout}"
 
 
 def cmd_history(args, core) -> int:
@@ -137,6 +147,9 @@ def cmd_history(args, core) -> int:
         gpu_raw = str(cycle.get("gpu") or "").strip()
         if gpu_raw and gpu_raw.lower() != "none":
             parts.append(f"gpu:{gpu_raw}")
+        tok_tag = _format_cycle_tokens(cycle)
+        if tok_tag:
+            parts.append(tok_tag)
         diff_str = core.format_diff(cycle.get("diff"))
         if diff_str:
             parts.append(diff_str)
@@ -1010,6 +1023,25 @@ def _as_int(value, default: int = 0) -> int:
     return default
 
 
+def _as_nonneg_int(value) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, float):
+        return int(value) if math.isfinite(value) and value >= 0 and value == int(value) else None
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return None
+        try:
+            num = int(raw)
+        except ValueError:
+            return None
+        return num if num >= 0 else None
+    return None
+
+
 def _as_float(value) -> float | None:
     if isinstance(value, bool) or value is None:
         return None
@@ -1110,6 +1142,8 @@ def _error_report_row(root: Path, exc: Exception) -> dict:
         "total_cycle_seconds": 0.0,
         "median_cycle_seconds": None,
         "total_gpu_seconds": 0.0,
+        "total_tokens_in": 0,
+        "total_tokens_out": 0,
     }
 
 
@@ -1196,6 +1230,8 @@ def _collect_thread_metrics(root: Path, core) -> tuple[dict, dict | None]:
     last_ts: _dt.datetime | None = None
     cycle_durations: list[float] = []
     total_gpu_seconds = 0.0
+    total_tokens_in = 0
+    total_tokens_out = 0
 
     for cycle in cycles:
         kind = str(cycle.get("kind") or "")
@@ -1228,6 +1264,13 @@ def _collect_thread_metrics(root: Path, core) -> tuple[dict, dict | None]:
             gpu_count = _concrete_gpu_count(cycle.get("gpu"), core)
             if gpu_count > 0:
                 total_gpu_seconds += dur * gpu_count
+
+        tin = _as_nonneg_int(cycle.get("tokens_in"))
+        if tin is not None:
+            total_tokens_in += tin
+        tout = _as_nonneg_int(cycle.get("tokens_out"))
+        if tout is not None:
+            total_tokens_out += tout
 
         c_disk = cycle.get("disk")
         if isinstance(c_disk, (int, float)) and not isinstance(c_disk, bool) and math.isfinite(c_disk):
@@ -1311,6 +1354,8 @@ def _collect_thread_metrics(root: Path, core) -> tuple[dict, dict | None]:
         "total_cycle_seconds": total_cycle_seconds,
         "median_cycle_seconds": median_cycle_seconds,
         "total_gpu_seconds": total_gpu_seconds,
+        "total_tokens_in": total_tokens_in,
+        "total_tokens_out": total_tokens_out,
     }
     return row, live
 
@@ -1332,6 +1377,8 @@ def _build_portfolio_summary(rows: list[dict], gpu_owners: dict[str, list[str]],
     total_work = total_principle + total_detail
     principle_ratio = round(total_principle / total_work, 4) if total_work > 0 else None
     total_gpu_seconds = round(sum(float(r.get("total_gpu_seconds") or 0.0) for r in rows), 3)
+    total_tokens_in = sum(int(r.get("total_tokens_in") or 0) for r in rows)
+    total_tokens_out = sum(int(r.get("total_tokens_out") or 0) for r in rows)
 
     gpu_conflicts = sum(1 for owners in gpu_owners.values() if len(owners) > 1)
     pool_dir = core._pool.default_pool_dir(roots[0] if roots else Path.cwd())
@@ -1365,6 +1412,8 @@ def _build_portfolio_summary(rows: list[dict], gpu_owners: dict[str, list[str]],
         "oscillations_total": sum(r["oscillations"] for r in rows),
         "stepback_code_edits_total": sum(r["stepback_code_edits"] for r in rows),
         "total_gpu_seconds": total_gpu_seconds,
+        "total_tokens_in": total_tokens_in,
+        "total_tokens_out": total_tokens_out,
         "gpu_conflicts": gpu_conflicts,
         "active_gpu_leases": active_gpu_leases,
         "active_cooldowns": active_cooldowns,
@@ -1405,6 +1454,11 @@ def _render_report_table(rows: list[dict], summary: dict, core) -> str:
     comp = f"{summary['completion_rate'] * 100:.0f}%"
     budg = f"{summary['budget_compliance_rate'] * 100:.0f}%"
     failed_part = f", {summary['threads_failed']} failed" if summary["threads_failed"] else ""
+    tok_part = (
+        f", {summary['total_tokens_in']}/{summary['total_tokens_out']} tokens (in/out)"
+        if summary["total_tokens_in"] > 0 or summary["total_tokens_out"] > 0
+        else ""
+    )
     out += [
         "",
         (
@@ -1420,7 +1474,7 @@ def _render_report_table(rows: list[dict], summary: dict, core) -> str:
             f"Resources: {summary['gpu_conflicts']} GPU conflict(s), "
             f"{summary['active_gpu_leases']} active GPU lease(s), "
             f"{summary['active_cooldowns']} active cooldown(s), "
-            f"{summary['total_gpu_seconds']:.1f} GPU-s."
+            f"{summary['total_gpu_seconds']:.1f} GPU-s{tok_part}."
         ),
     ]
     if errors:
@@ -1670,6 +1724,7 @@ def cmd_doctor(args, core) -> int:
             "name": "user_aliases",
             "status": "ok",
             "detail": f"{agents_path} not present (using built-ins)",
+            "aliases": [],
         })
     else:
         try:
@@ -1680,12 +1735,14 @@ def cmd_doctor(args, core) -> int:
                 "name": "user_aliases",
                 "status": "ok",
                 "detail": f"{agents_path} valid ({len(alias_names)} alias(es): {sample})",
+                "aliases": alias_names,
             })
         except (core._agents.AgentError, OSError) as exc:
             checks.append({
                 "name": "user_aliases",
                 "status": "fail",
                 "detail": _sanitize_alias_error(agents_path, exc),
+                "aliases": [],
             })
 
     # 8. claude_hooks & antigravity_hooks

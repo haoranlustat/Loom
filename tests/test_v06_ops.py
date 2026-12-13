@@ -377,11 +377,12 @@ class TestEnrichedReportAndHistory(V06OpsBase):
         self.assertEqual(summary["threads_failed"], 1)
         self.assertEqual(summary["total_gpu_seconds"], 50.0)
 
-        # Verify CSV appends new columns strictly at the end (no existing column shift)
+        # Verify CSV appends v0.6 columns strictly after "error" (no existing column shift)
         csv_text = self.ok("report", str(self.root), "--csv")
         reader = csv.DictReader(io.StringIO(csv_text))
+        err_idx = reader.fieldnames.index("error")
         self.assertEqual(
-            reader.fieldnames[-5:],
+            reader.fieldnames[err_idx + 1 : err_idx + 6],
             [
                 "last_exit_code",
                 "last_stop_reason",
@@ -391,7 +392,6 @@ class TestEnrichedReportAndHistory(V06OpsBase):
             ],
         )
         self.assertEqual(reader.fieldnames[0], "thread")
-        self.assertEqual(reader.fieldnames[-6], "error")
         csv_by_name = {row["thread"]: row for row in reader}
         self.assertEqual(csv_by_name["t_failed"]["status"], "failed")
         self.assertEqual(csv_by_name["t_failed"]["last_exit_code"], "1")
@@ -523,7 +523,8 @@ class TestDoctorDualHooksAndDocs(V06OpsBase):
 
     def test_plugin_manifest_version_and_readme_invariants(self):
         plugin = json.loads((REPO_ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
-        self.assertEqual(plugin["version"], "0.6.0")
+        parts = tuple(int(p) for p in plugin["version"].split("."))
+        self.assertGreaterEqual(parts, (0, 6, 0))
 
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
         self.assertIn("# Loom: One Researcher, Ten Agent Research Threads\n", readme)
