@@ -2495,7 +2495,8 @@ def _spawn_background(thread: Thread, args) -> int:
             for line in _read_log_tail(log_path):
                 print(line)
             return rc
-        if running_info(thread) is not None:
+        live_bg = running_info(thread)
+        if live_bg is not None and live_bg.get("state") != "starting":
             break
         time.sleep(0.05)
 
@@ -2626,12 +2627,18 @@ def cmd_run(args) -> int:
 
     run_started = now()
     last_known_cycles_n = len(thread.cycles())
+    try:
+        st_before = stop_file.stat()
+        stale_stop_sig: tuple[int, int, int] | None = (st_before.st_dev, st_before.st_ino, st_before.st_mtime_ns)
+    except OSError:
+        stale_stop_sig = None
     lock = ThreadLock(thread)
-    lock.acquire({"pid": os.getpid(), "agent": initial_specs[0].label,
-                  "started": run_started, "state": "running",
-                  "cycle": last_known_cycles_n + 1,
-                  "gpu": "" if pool_count > 0 else gpu_spec,
-                  "gpu_mode": "pool" if pool_count > 0 else ("static" if is_static_gpu else "")})
+    initial_lock_meta = {"pid": os.getpid(), "agent": initial_specs[0].label,
+                         "started": run_started, "state": "starting",
+                         "cycle": last_known_cycles_n + 1,
+                         "gpu": "" if pool_count > 0 else gpu_spec,
+                         "gpu_mode": "pool" if pool_count > 0 else ("static" if is_static_gpu else "")}
+    lock.acquire(initial_lock_meta)
 
     static_lease = None
     static_meta: dict = {}
@@ -2668,10 +2675,18 @@ def cmd_run(args) -> int:
                 meta=static_meta,
             )
 
-        # Clear stale STOP & last_run only AFTER we exclusively own thread + static GPU locks.
-        stop_file.unlink(missing_ok=True)
+        # Clear only a pre-existing stale STOP marker (same inode/mtime as before lock.acquire)
+        # so a concurrent `loom stop` issued right after startup is never swallowed.
+        if stale_stop_sig is not None:
+            try:
+                st_after = stop_file.stat()
+                if (st_after.st_dev, st_after.st_ino, st_after.st_mtime_ns) == stale_stop_sig:
+                    stop_file.unlink(missing_ok=True)
+            except OSError:
+                pass
         clear_last_run(thread)
         write_last_run = True
+        lock.update({**initial_lock_meta, "state": "running"})
 
         if in_main_thread:
             def _on_sigterm(_signum, _frame):

@@ -658,6 +658,43 @@ class TestClaimsHygieneParity(V06CoreBase):
         self.assertEqual(sorted(lease_all.gpus), ["0", "1", "2"])
         lease_all.release()
 
+    def test_concurrent_stop_after_lock_acquire_is_never_swallowed(self):
+        t = self.make_thread("t_stop_race")
+        thread = loom.Thread(str(t))
+        stop_file = thread.store / "STOP"
+
+        # 1. A pre-existing stale STOP written BEFORE run starts IS cleared cleanly.
+        loom.atomic_write(stop_file, "stale stop\n")
+        ran_marker = t / "scratch" / "ran.txt"
+        code_stale, _ = self.run_loom(
+            "run", "--home", str(t), "--pause", "0", "--max-cycles", "1", "--",
+            sys.executable, "-c",
+            f"import pathlib; pathlib.Path({str(ran_marker)!r}).write_text('ran', encoding='utf-8')",
+        )
+        self.assertEqual(code_stale, 1)  # script ran (did not close cycle)
+        self.assertTrue(ran_marker.is_file())
+        self.assertFalse(stop_file.exists())
+
+        # 2. A fresh `loom stop` written right AFTER ThreadLock.acquire() MUST NOT be deleted!
+        ran_marker.unlink()
+        real_acquire = loom.ThreadLock.acquire
+
+        def acquire_then_concurrent_stop(lock_self, meta):
+            real_acquire(lock_self, meta)
+            # Simulate `loom stop` firing immediately after lock acquisition!
+            loom.atomic_write(stop_file, "fresh concurrent stop\n")
+
+        with mock.patch.object(loom.ThreadLock, "acquire", acquire_then_concurrent_stop):
+            code_fresh, out_fresh = self.run_loom(
+                "run", "--home", str(t), "--pause", "0", "--max-cycles", "5", "--",
+                sys.executable, "-c",
+                f"import pathlib; pathlib.Path({str(ran_marker)!r}).write_text('should-not-run', encoding='utf-8')",
+            )
+        self.assertEqual(code_fresh, 0, out_fresh)
+        self.assertIn(".loom/STOP is present", out_fresh)
+        self.assertFalse(ran_marker.exists())
+        self.assertTrue(stop_file.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
