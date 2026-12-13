@@ -172,7 +172,7 @@ def parse_retry_after(value: str | None) -> float | None:
         return None
     try:
         secs = float(raw)
-        if secs > 0:
+        if math.isfinite(secs) and secs > 0:
             return min(MAX_COOLDOWN_SECONDS, max(MIN_COOLDOWN_SECONDS, secs))
     except ValueError:
         pass
@@ -229,7 +229,7 @@ def _open_lockfile(path: Path):
 
 def _atomic_write_json(path: Path, data: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}"
+    tmp = path.parent / f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
     try:
         with tmp.open("w", encoding="utf-8") as handle:
             json.dump(data, handle, indent=2, ensure_ascii=False)
@@ -255,7 +255,7 @@ def _read_cooldown_entries(path: Path) -> dict[str, dict]:
             if isinstance(key, str) and isinstance(entry, dict) and "until" in entry:
                 out[key] = entry
         return out
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return {}
 
 
@@ -290,9 +290,10 @@ def active_cooldowns(now_ts: float | None = None) -> dict[str, dict]:
             continue
         rem = until - ts
         if rem > 0:
+            clamped_rem = min(MAX_COOLDOWN_SECONDS, rem)
             active[provider] = {
-                "until": until,
-                "remaining": rem,
+                "until": min(until, ts + MAX_COOLDOWN_SECONDS),
+                "remaining": clamped_rem,
                 "hits": max(1, _safe_hits(entry.get("hits"), 1)),
                 "reason": str(entry.get("reason", "")),
                 "by_thread": str(entry.get("by_thread") or entry.get("by") or ""),
@@ -340,7 +341,8 @@ def record_cooldown(
                     pruned[k] = v
             prev_entry = pruned.get(provider, {})
             prev_hits = _safe_hits(prev_entry.get("hits"), 0)
-            existing_until = _finite_number(prev_entry.get("until")) or 0.0
+            raw_existing = _finite_number(prev_entry.get("until"))
+            existing_until = min(raw_existing, ts + MAX_COOLDOWN_SECONDS) if raw_existing is not None else 0.0
             env_override = _env_cooldown_override()
             explicit_secs = _finite_number(seconds) if seconds is not None else None
             if explicit_secs is not None and explicit_secs > 0:
@@ -411,8 +413,8 @@ def load_user_aliases() -> dict:
     if not path.is_file():
         return {}
     try:
-        data = tomllib.loads(path.read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError) as exc:
+        data = tomllib.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         raise AgentError(f"{path} is not valid TOML: {exc}")
     if isinstance(data.get("agents"), dict) and len(data) == 1:
         return data["agents"]
@@ -477,9 +479,13 @@ def resolve_specs(
         model = model_override or local_model
         provider_key = provider.lower()
 
-        if provider in aliases and provider not in seen:
-            expand(provider, seen | {token}, model)
-            return
+        if provider in aliases:
+            if provider in seen:
+                if provider_key not in CLI_PRESETS and provider_key not in API_PRESETS and provider_key != "app":
+                    raise AgentError(f"circular agent alias: {provider}")
+            else:
+                expand(provider, seen | {token}, model)
+                return
 
         if provider_key == "app":
             out.append(AgentSpec(label="app", kind="app", provider=""))
@@ -500,7 +506,7 @@ def resolve_specs(
         if provider_key in API_PRESETS:
             env_key, default_base, default_model, style = API_PRESETS[provider_key]
             if provider_key == "api":
-                base = os.environ.get("LOOM_API_BASE", "").strip() or default_base
+                base = _validate_http_url(os.environ.get("LOOM_API_BASE", "").strip() or default_base)
                 chosen_model = model or os.environ.get("LOOM_MODEL", "").strip() or default_model
                 host = (urllib.parse.urlparse(base).hostname or "api").lower()
                 canon_provider = f"api:{host}"
@@ -567,7 +573,7 @@ def _from_alias_table(name: str, entry: dict, model_override: str | None) -> Age
             raise AgentError(f"agent alias {name!r}: `style` must be 'openai' or 'anthropic'")
         default_base = "https://api.anthropic.com/v1" if style == "anthropic" \
             else "https://api.openai.com/v1"
-        api_base = str(entry.get("api_base") or default_base)
+        api_base = _validate_http_url(str(entry.get("api_base") or default_base))
         if "key_env" in entry and entry["key_env"] is not None:
             key_env = str(entry["key_env"]).strip()
         elif _is_local_url(api_base):
@@ -1289,6 +1295,8 @@ def _validate_write_target(
             return None, rel, f"error: {rel} points to protected {matched} and cannot be edited directly."
     if target == root_resolved or target.is_dir():
         return None, rel, f"error: cannot overwrite directory: {rel}"
+    if target.exists() and not target.is_file():
+        return None, rel, f"error: cannot write to non-regular file: {rel}"
     if env.get("LOOM_CYCLE_MODE") == "stepback" and rel.lower() != "state.md":
         in_scratch = False
         scratch_env = (env.get("LOOM_SCRATCH") or "").strip()
@@ -1516,8 +1524,25 @@ def _exec_tool(name: str, args: dict, cwd: Path, env: dict[str, str],
         return f"error: {exc}"
 
 
+def _validate_http_url(url: str) -> str:
+    cleaned = str(url or "").strip()
+    if not cleaned or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise AgentError(f"invalid API URL {cleaned!r}: must use http:// or https:// with a host")
+    try:
+        parsed = urllib.parse.urlparse(cleaned)
+    except ValueError as exc:
+        raise AgentError(f"invalid API URL {cleaned!r}: {exc}") from exc
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        raise AgentError(f"invalid API URL {cleaned!r}: must use http:// or https:// with a host")
+    return cleaned
+
+
 def _is_local_url(url: str) -> bool:
-    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    try:
+        cleaned = _validate_http_url(url)
+    except AgentError:
+        return False
+    host = (urllib.parse.urlparse(cleaned).hostname or "").lower()
     return host in ("localhost", "127.0.0.1", "::1")
 
 
@@ -1562,6 +1587,7 @@ def _accumulate_usage(
 
 
 def _http_post_json(url: str, payload: dict, headers: dict[str, str], timeout: float) -> dict:
+    url = _validate_http_url(url)
     data = json.dumps(payload).encode("utf-8")
     # Never route loopback requests (Ollama, vLLM, local mocks) through HTTP_PROXY.
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({})) \
@@ -1575,7 +1601,12 @@ def _http_post_json(url: str, payload: dict, headers: dict[str, str], timeout: f
         req = urllib.request.Request(url, data=data, headers=headers, method="POST")
         try:
             with opener.open(req, timeout=req_timeout) as resp:
-                return json.loads(resp.read().decode("utf-8"))
+                parsed = json.loads(resp.read().decode("utf-8"))
+            if not isinstance(parsed, dict):
+                raise AgentError(
+                    f"invalid API response: expected JSON object, got {type(parsed).__name__}"
+                )
+            return parsed
         except urllib.error.HTTPError as exc:
             body = ""
             try:
@@ -1605,7 +1636,7 @@ def _http_post_json(url: str, payload: dict, headers: dict[str, str], timeout: f
                         time.sleep(delay)
                     continue
             raise AgentError(f"request failed: {exc}") from exc
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise AgentError(f"request failed: {exc}") from exc
     raise AgentError("request failed: exhausted retries")
 
@@ -1710,11 +1741,23 @@ def _loop_openai(
                 headers,
                 min(180.0, remaining()),
             )
-            if isinstance(data, dict) and data.get("error"):
+            if not isinstance(data, dict):
+                raise AgentError(
+                    f"invalid API response: expected JSON object, got {type(data).__name__}"
+                )
+            if data.get("error"):
                 raise AgentError(str(data["error"])[:240])
-            if isinstance(data, dict):
-                _accumulate_usage(data.get("usage"), "prompt_tokens", "completion_tokens", totals)
-            msg = data["choices"][0]["message"]
+            _accumulate_usage(data.get("usage"), "prompt_tokens", "completion_tokens", totals)
+            choices = data.get("choices")
+            if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                raise AgentError("invalid API response: missing choices[0]")
+            msg = choices[0].get("message")
+            if not isinstance(msg, dict):
+                raise AgentError("invalid API response: choices[0].message must be a JSON object")
+            raw_tool_calls = msg.get("tool_calls")
+            if raw_tool_calls is not None and not isinstance(raw_tool_calls, list):
+                raise AgentError("invalid API response: tool_calls must be a list")
+            tool_calls = raw_tool_calls or []
         except RateLimitError as exc:
             return RunResult(
                 ok=False, reason=f"{spec.label}: {exc}",
@@ -1733,7 +1776,6 @@ def _loop_openai(
         if totals[1] is not None:
             tool_env["LOOM_CYCLE_TOKENS_OUT"] = str(totals[1])
 
-        tool_calls = msg.get("tool_calls") or []
         assistant_entry: dict = {"role": "assistant", "content": msg.get("content") or ""}
         if tool_calls:
             assistant_entry["tool_calls"] = tool_calls
@@ -1833,15 +1875,18 @@ def _loop_anthropic(
                 headers,
                 min(180.0, remaining()),
             )
-            if isinstance(data, dict) and data.get("error"):
-                raise AgentError(str(data["error"])[:240])
-            if isinstance(data, dict):
-                _accumulate_usage(
-                    data.get("usage"),
-                    ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"),
-                    "output_tokens",
-                    totals,
+            if not isinstance(data, dict):
+                raise AgentError(
+                    f"invalid API response: expected JSON object, got {type(data).__name__}"
                 )
+            if data.get("error"):
+                raise AgentError(str(data["error"])[:240])
+            _accumulate_usage(
+                data.get("usage"),
+                ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"),
+                "output_tokens",
+                totals,
+            )
             blocks = data.get("content") or []
             if not isinstance(blocks, list):
                 raise ValueError("missing content blocks")
