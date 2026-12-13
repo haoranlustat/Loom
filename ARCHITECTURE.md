@@ -118,25 +118,61 @@ and terminates hung process groups cleanly on timeout or `SIGTERM`.
   `--gpu-pool`, `--max-parallel`, and `--dry-run`), `loom watch` shows live
   thread states, GPU pool leases, and cooldowns (`--once`, `--json`), and
   `loom stop` stops running or GPU-waiting threads cleanly (or `--force` with `SIGTERM`).
+- **Operational Recovery, Diagnostics & Metrics (`ops.py`):**
+  - `loom history` (alias `loom log`) prints chronological cycle records from
+    `.loom/cycles.jsonl` (`--last N`, `--json`).
+  - `loom rollback <N> [--dry-run]` performs a thread-scoped git checkpoint
+    restore without `git reset --hard` or mutating `.git/index`: it extracts
+    cycle `N`'s files strictly under `thread.root` via `git cat-file`, removes
+    post-`N` project files, preserves sealed `CHARTER.md` and `loom.toml` plus
+    `.loom/`, `scratch/`, `ignore`, `.env*`, hidden files, and nested child
+    threads, optionally creates one forward commit when `auto_commit = true`,
+    appends a `"kind": "rollback"` ledger entry, and refreshes `.loom/snapshot.json`.
+  - `loom doctor [FOLDER] [--json]` runs read-only checks on Python, `git`,
+    GPUs/pool writability, cooldowns, CLIs (`shutil.which` only), API env var
+    names (never secret values), `~/.loom/agents.toml`, Claude hooks, and
+    thread config/seal/budget/lock health.
+  - `loom report [FOLDERS...] [--json | --csv]` computes a standardized
+    single-pass O(budget_files + cycles) portfolio report (without running
+    `folder_size()` when `thread_gb == 0`) covering:
+    - **Per-thread fields:** `thread`, `root`, `status`, `sealed`, `finished`,
+      `verified`, `finished_verified`, `finished_unverified`, `cycles_total`,
+      `cycles_principle`, `cycles_detail`, `cycles_stepback`, `cycles_cleanup`,
+      `cycles_waiting`, `cycles_finished`, `rollbacks`, `principle_ratio`,
+      `oscillations`, `stepback_code_edits`, `baseline_missing_cycles`, `files`,
+      `files_budget`, `depth`, `depth_budget`, `state_lines`,
+      `state_lines_budget`, `within_budget`, `budget_violations`,
+      `net_loc_delta`, `net_bytes_delta`, `lines_added`, `lines_deleted`,
+      `disk_peak_pct`, `commits`, `elapsed_seconds`, `gpu_config`, `running`,
+      `agents`, `error`.
+    - **Portfolio summary:** `threads_total`, `threads_finished`,
+      `threads_verified`, `finished_verified`, `finished_unverified`,
+      `threads_within_budget`, `threads_running`, `threads_waiting`,
+      `threads_idle`, `threads_error`, `completion_rate`,
+      `budget_compliance_rate`, `cycles_total`, `rollbacks_total`,
+      `baseline_missing_cycles_total`, `principle_ratio`, `oscillations_total`,
+      `stepback_code_edits_total`, `gpu_conflicts`, `active_gpu_leases`,
+      `active_cooldowns`.
 
 ## 2. Lock Ordering Invariant
 
-All `fcntl.flock` locks are opened non-inheritable and follow a strict acquisition hierarchy to rule out deadlocks:
+All `fcntl.flock` locks are opened non-inheritable (`O_CLOEXEC`) and follow a strict acquisition hierarchy to rule out deadlocks:
 
-1. `.loom/run.lock` (per-thread runner lock)
-2. `pool.lock` (brief mutex serializing multi-GPU probing in `GpuPool.try_acquire`, released immediately before returning)
-3. `gpu-<id>.lock` (dynamic GPU pool lease, `LOCK_EX | LOCK_NB`)
+1. `.loom/run.lock` (per-thread runner lock; also held by `loom rollback`)
+2. `pool.lock` (brief mutex serializing atomic multi-GPU acquisition in `GpuPool.try_acquire` and static `acquire_static`, released immediately before returning)
+3. `gpu-<id>.lock` (static or dynamic GPU lease, `LOCK_EX | LOCK_NB`)
 4. `<cooldown>.lock` (sub-millisecond read/update of the shared cooldown file)
-5. `.loom/done.lock` (brief final close serialization in `loom done`, never held during `verify_cmd`)
-6. `<git-common-dir>/loom-commit.lock` (scoped `auto_commit` only, inside `loom done`)
+5. `.loom/done.lock` (brief final close serialization in `loom done` and `loom rollback`, never held during `verify_cmd`)
+6. `<git-common-dir>/loom-commit.lock` (scoped `auto_commit` in `loom done` and forward-commit execution in `loom rollback`)
 7. `.loom/cycles.jsonl` / `.loom/log.jsonl` (single-line append + `fsync`)
 
 ## 3. Module Map
 
 | File | Responsibility |
 |---|---|
-| `skills/loom/scripts/loom.py` | Thread state, seal, snapshots, cycle-diff & `verify_cmd`, `auto_commit`, `run`, `up`, `watch`, CLI |
+| `skills/loom/scripts/loom.py` | Thread state, seal, snapshots, cycle-diff & `verify_cmd`, `auto_commit`, log rotation, `run`, `up`, `watch`, CLI |
+| `skills/loom/scripts/ops.py` | Operational recovery & observability: `history`/`log`, thread-scoped `rollback`, `report`, `doctor` |
 | `skills/loom/scripts/agents.py` | CLI/API/App runners, live output tee, shared `~/.loom/cooldown.json` pool |
-| `skills/loom/scripts/pool.py` | OS-`flock` dynamic GPU pool, multi-GPU lease acquisition, lock-safe status |
+| `skills/loom/scripts/pool.py` | OS-`flock` shared GPU pool (dynamic & static leases), lock-safe status |
 | `skills/loom/scripts/hooks.py` | Claude Code `PreToolUse` / `Stop` / `SessionStart` hooks and settings installer |
 | `skills/loom/scripts/claims.py` | Optional typed claims, frozen evidence, blind falsification packets, `delta` |

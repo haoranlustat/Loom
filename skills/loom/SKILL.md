@@ -158,6 +158,15 @@ cycle (with an automatic nudge on retry).
 the last cycle, the next step, what it is asking the researcher, GPU conflicts, and
 anything over budget. Hand that to the researcher as it is.
 
+For operational recovery, metrics, and environment checks:
+
+```bash
+loom history --last 20           # chronological cycle timeline (alias: loom log; --json)
+loom rollback 3 --dry-run        # preview or execute thread-scoped restore to cycle 3
+loom report ~/research --json    # portfolio metrics table, --json, or --csv
+loom doctor                      # check Python, git, GPUs, CLIs/APIs, hooks, and thread health
+```
+
 ## When a result has to be trusted
 
 Optional, for a number the researcher will build on. A result is filed as a *claim*,

@@ -158,12 +158,17 @@ or when you run `loom stop`.
 ```bash
 loom watch ~/research          # live portfolio view (or --once / --json)
 loom threads ~/research        # live status, goal, last cycle, next step, asks
+loom report ~/research         # portfolio metrics table (or --json / --csv)
+loom history                   # chronological cycle timeline (alias: loom log)
+loom rollback 3 --dry-run      # thread-scoped checkpoint restore from cycle 3
+loom doctor                    # check Python, git, GPUs, CLIs/APIs, hooks, seal
 loom status                    # disk, GPUs, GPU pool leases, ready agents, cooldowns
 loom stop ~/research           # stop running threads cleanly after their current cycle
 ```
 
 To watch a whole thread run in one second, with a stand-in for the agent, try the
-[walkthrough](examples/thread). The full method, as your agents read it, is in
+[thread walkthrough](examples/thread) or the offline 4-thread × 2-GPU
+[portfolio walkthrough](examples/portfolio). The full method, as your agents read it, is in
 [`SKILL.md`](skills/loom/SKILL.md), and the 4-layer harness design is in
 [`ARCHITECTURE.md`](ARCHITECTURE.md).
 
