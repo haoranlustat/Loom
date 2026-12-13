@@ -41,7 +41,14 @@ CLAIM = textwrap.dedent('''\
 
 ATTACK = '\n[[attack]]\ntried = "Recomputed the stated difference from E1."\n' \
          'found = "84.12 minus 83.82 is 0.30, as the claim says."\n'
-SURVIVED = 'claim = "{c}"\noutcome = "survived"\n' + ATTACK * 3
+SURVIVED = (
+    'claim = "{c}"\noutcome = "survived"\n'
+    + ATTACK
+    + '\n[[attack]]\ntried = "Checked that the declared scope matches the conditions in E1."\n'
+      'found = "Three seeds and default settings match E1 with no unstated condition."\n'
+    + '\n[[attack]]\ntried = "Tested the declared weakest point on three-seed sample size."\n'
+      'found = "The claim explicitly qualifies the 0.30 gap as three-seed toy evidence."\n'
+)
 REFUTED = textwrap.dedent('''\
     claim = "{c}"
     outcome = "refuted"

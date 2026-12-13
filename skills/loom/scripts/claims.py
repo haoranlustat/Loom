@@ -51,6 +51,8 @@ def load_toml(path: Path) -> dict:
         return tomllib.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         raise ClaimError(f"file not found: {path}")
+    except (UnicodeDecodeError, OSError) as exc:
+        raise ClaimError(f"cannot read {path}: {exc}")
     except tomllib.TOMLDecodeError as exc:
         raise ClaimError(f"{path} is not valid TOML: {exc}")
 
@@ -120,10 +122,29 @@ def measured(assertion: str) -> list[str]:
 
 def grounded(figure: str, pool: list[float]) -> bool:
     """Some evidence number rounds to this figure (a percentage may match a proportion)."""
-    value = float(figure.rstrip("%"))
+    try:
+        value = float(figure.rstrip("%"))
+    except ValueError:
+        return False
+    if not math.isfinite(value):
+        return False
     tolerance = 0.5 * 10 ** (-places(figure)) + 1e-12
     return any(abs(abs(n) - value) <= tolerance or
                (figure.endswith("%") and abs(abs(n) * 100 - value) <= tolerance) for n in pool)
+
+
+def _evidence_number_grounded(raw: str, pool: list[float]) -> bool:
+    """Check whether a numeric literal from a [[derived]] expression is grounded in evidence."""
+    mag = raw.lstrip("+-")
+    if "." in mag and "e" not in mag.lower():
+        return grounded(mag, pool) or grounded(mag + "%", pool)
+    try:
+        value = float(mag)
+    except ValueError:
+        return False
+    if not math.isfinite(value):
+        return False
+    return any(abs(abs(n) - value) <= 1e-9 or abs(abs(n) * 100 - value) <= 1e-9 for n in pool)
 
 
 def safe_eval(expression: str) -> float:
@@ -151,7 +172,10 @@ def safe_eval(expression: str) -> float:
             return FUNCTIONS[node.func.id](*[walk(arg) for arg in node.args])
         raise ValueError("only numbers, + - * / **, parentheses and "
                          + ", ".join(sorted(FUNCTIONS)) + " are allowed")
-    return float(walk(ast.parse(expression.strip(), mode="eval")))
+    result = float(walk(ast.parse(expression.strip(), mode="eval")))
+    if not math.isfinite(result):
+        raise ValueError("expression does not evaluate to a finite number")
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -179,9 +203,33 @@ class ClaimStore:
             return found
         for path in sorted(target.glob("C-*.json")):
             try:
-                found[path.stem] = json.loads(path.read_text(encoding="utf-8"))
-            except json.JSONDecodeError:
+                raw = path.read_text(encoding="utf-8")
+            except (UnicodeDecodeError, OSError) as exc:
+                raise ClaimError(f"{path} is corrupted: {exc}")
+            if not raw.strip():
                 continue  # an id another agent has reserved and is still writing
+            try:
+                data = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                raise ClaimError(f"{path} is corrupted: {exc}")
+            if not isinstance(data, dict):
+                raise ClaimError(f"{path} is corrupted: expected a JSON object")
+            if folder == "claims":
+                req_strs = ("id", "thread", "assertion", "scope", "weakest_point")
+                if any(not isinstance(data.get(k), str) for k in req_strs) \
+                        or not isinstance(data.get("evidence"), list) \
+                        or any(not isinstance(e, dict) for e in data["evidence"]):
+                    raise ClaimError(f"{path} is corrupted: missing or invalid claim fields")
+                if "derived" in data and (not isinstance(data["derived"], list)
+                                          or any(not isinstance(d, dict) for d in data["derived"])):
+                    raise ClaimError(f"{path} is corrupted: invalid `derived` field")
+            elif folder == "verdicts":
+                if data.get("outcome") not in ("refuted", "survived") \
+                        or not isinstance(data.get("ts"), str) \
+                        or not isinstance(data.get("attacks", []), list) \
+                        or not isinstance(data.get("counters", []), list):
+                    raise ClaimError(f"{path} is corrupted: missing or invalid verdict fields")
+            found[path.stem] = data
         return found
 
     def log(self, **event) -> None:
@@ -193,8 +241,16 @@ class ClaimStore:
             return []
         try:
             lines = path.read_text(encoding="utf-8").splitlines()
-            return [{"seq": i, **json.loads(line)} for i, line in enumerate(lines, start=1) if line.strip()]
-        except (OSError, json.JSONDecodeError) as exc:
+            records: list[dict] = []
+            for i, line in enumerate(lines, start=1):
+                if not line.strip():
+                    continue
+                item = json.loads(line)
+                if not isinstance(item, dict):
+                    raise ClaimError(f"{path} line {i} is corrupted: expected a JSON object")
+                records.append({"seq": i, **item})
+            return records
+        except (UnicodeDecodeError, OSError, json.JSONDecodeError) as exc:
             raise ClaimError(f"{path} is corrupted: {exc}")
 
     def cursor(self) -> int:
@@ -202,8 +258,11 @@ class ClaimStore:
         if not marker.is_file():
             return 0
         try:
-            return int(json.loads(marker.read_text(encoding="utf-8"))["seq"])
-        except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+            data = json.loads(marker.read_text(encoding="utf-8"))
+            if not isinstance(data, dict) or isinstance(data.get("seq"), bool):
+                raise ValueError("expected JSON object with integer `seq`")
+            return int(data["seq"])
+        except (UnicodeDecodeError, OSError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
             raise ClaimError(f"{marker} is corrupted: {exc}")
 
     def state(self) -> dict:
@@ -228,7 +287,11 @@ def read_slice(item: dict, tag: str, problems: list[str]) -> dict | None:
     if not raw or not path.is_file():
         problems.append(f"{tag}: evidence file not found: {raw or '(no path)'}")
         return None
-    blob = path.read_bytes()
+    try:
+        blob = path.read_bytes()
+    except OSError as exc:
+        problems.append(f"{tag}: cannot read evidence file {raw}: {exc}")
+        return None
     record = {"path": raw, "sha256": hashlib.sha256(blob).hexdigest()}
     try:
         body = blob.decode("utf-8").rstrip("\n")
@@ -298,7 +361,8 @@ def check_claim(draft: dict) -> tuple[list[str], list[dict]]:
         record = read_slice(item, f"evidence E{index}", problems)
         if record:
             frozen.append({"id": f"E{index}", **record})
-    pool = [float(m.group()) for r in frozen for m in NUMBER_RE.finditer(r["text"])]
+    pool = [val for r in frozen for m in NUMBER_RE.finditer(r["text"])
+            if math.isfinite(val := float(m.group()))]
     derived_pool = []
     for index, item in enumerate(tables(draft, "derived"), start=1):
         value, expression = str(item.get("value", "")).strip(), flat(item.get("from"))
@@ -309,19 +373,25 @@ def check_claim(draft: dict) -> tuple[list[str], list[dict]]:
         try:
             result = safe_eval(expression)
             target = float(value.rstrip("%"))
-        except (ValueError, SyntaxError, ZeroDivisionError, TypeError,
+        except (ValueError, SyntaxError, ZeroDivisionError, TypeError, OverflowError,
                 statistics.StatisticsError) as exc:
             problems.append(f"derived #{index}: cannot evaluate `{expression}`: {exc}")
+            continue
+        if not math.isfinite(result) or not math.isfinite(target):
+            problems.append(f"derived #{index}: {value} = {expression} must evaluate to a finite number")
             continue
         if abs(result - target) > 0.5 * 10 ** (-places(value)) + 1e-9:
             problems.append(f"derived #{index}: {value} = {expression} is wrong; "
                             f"it evaluates to {result:.{max(places(value), 2)}f}")
             continue
-        loose = [m.group() for m in NUMBER_RE.finditer(expression) if "." in m.group()
-                 and not grounded(m.group().lstrip("+-"), pool)
-                 and not grounded(m.group().lstrip("+-") + "%", pool)]
+        expr_nums = [m.group() for m in NUMBER_RE.finditer(expression)]
+        loose = [num for num in expr_nums
+                 if ("." in num or "e" in num.lower()) and not _evidence_number_grounded(num, pool)]
         if loose:
             problems.append(f"derived #{index}: {', '.join(loose)} appears in no evidence slice")
+            continue
+        if not any(_evidence_number_grounded(num, pool) for num in expr_nums):
+            problems.append(f"derived #{index}: `{expression}` references no number from any evidence slice")
             continue
         derived_pool.append(target)
     for figure in measured(flat(draft.get("assertion"))):
@@ -349,28 +419,42 @@ def cmd_assert(args) -> int:
     number = len(list((store.dir / "claims").glob("C-*.json"))) + 1
     while True:  # exclusive create, so agents filing at the same moment never collide
         ident = f"C-{number:04d}"
+        claim_path = store.dir / "claims" / f"{ident}.json"
         try:
-            handle = open(store.dir / "claims" / f"{ident}.json", "x", encoding="utf-8")
+            handle = open(claim_path, "x", encoding="utf-8")
             break
         except FileExistsError:
             number += 1
     folder = store.dir / "evidence" / ident
-    folder.mkdir(parents=True, exist_ok=True)
-    for record in frozen:
-        if record["binary"]:
-            source = Path(record.pop("source"))
-            record["stored"] = str(folder / (record["id"] + source.suffix))
-            shutil.copyfile(source, record["stored"])
-        else:
-            (folder / f"{record['id']}.txt").write_text(record["text"], encoding="utf-8")
-    record = {"id": ident, "thread": flat(draft["thread"]), "ts": now(),
-              "assertion": flat(draft["assertion"]), "scope": flat(draft["scope"]),
-              "weakest_point": flat(draft["weakest_point"]),
-              "derived": [{"value": str(d["value"]).strip(), "from": flat(d["from"])}
-                          for d in tables(draft, "derived")],
-              "evidence": frozen, "narrative": (draft.get("narrative") or "").strip()}
-    with handle:
-        json.dump(record, handle, indent=2, ensure_ascii=False)
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        for record in frozen:
+            if record["binary"]:
+                source = Path(record.pop("source"))
+                record["stored"] = str(folder / (record["id"] + source.suffix))
+                shutil.copyfile(source, record["stored"])
+            else:
+                (folder / f"{record['id']}.txt").write_text(record["text"], encoding="utf-8")
+        record = {"id": ident, "thread": flat(draft["thread"]), "ts": now(),
+                  "assertion": flat(draft["assertion"]), "scope": flat(draft["scope"]),
+                  "weakest_point": flat(draft["weakest_point"]),
+                  "derived": [{"value": str(d["value"]).strip(), "from": flat(d["from"])}
+                              for d in tables(draft, "derived")],
+                  "evidence": frozen, "narrative": (draft.get("narrative") or "").strip()}
+        with handle:
+            json.dump(record, handle, indent=2, ensure_ascii=False)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except BaseException as exc:
+        try:
+            handle.close()
+        except OSError:
+            pass
+        claim_path.unlink(missing_ok=True)
+        shutil.rmtree(folder, ignore_errors=True)
+        if isinstance(exc, OSError):
+            raise ClaimError(f"failed to store claim {ident}: {exc}") from exc
+        raise
     store.log(kind="asserted", claim=ident)
     print(f"{ident} asserted on thread {record['thread']}; evidence frozen.")
     print(f"It is not a result yet. Next: loom blind {ident}")
@@ -480,10 +564,20 @@ def cmd_verdict(args) -> int:
         if len(argument) < 40:
             problems.append(f"counter #{index}: `argument` must spell out the contradiction")
         counters.append({"cites": cites, "quote": quote, "argument": argument})
+    seen_tried: dict[str, int] = {}
     for index, item in enumerate(tables(draft, "attack"), start=1):
         tried, found = flat(item.get("tried")), flat(item.get("found"))
         if len(tried) < 20 or len(found) < 20:
             problems.append(f"attack #{index}: say what you tried and what you found")
+        norm_tried = tried.lower().rstrip(" .;:!?")
+        if norm_tried:
+            if norm_tried in seen_tried:
+                problems.append(
+                    f"attack #{index}: duplicates attack #{seen_tried[norm_tried]}; "
+                    "each attack must test a distinct failure mode"
+                )
+            else:
+                seen_tried[norm_tried] = index
         attacks.append({"tried": tried, "found": found})
     if outcome == "refuted" and not counters:
         problems.append("a refutation needs at least one [[counter]] that quotes the evidence")
@@ -492,16 +586,32 @@ def cmd_verdict(args) -> int:
     if outcome == "survived" and len(attacks) < MIN_ATTACKS:
         problems.append(f"survival needs {MIN_ATTACKS} recorded attacks that failed; "
                         f"this verdict has {len(attacks)}")
+    elif outcome == "survived" and len(seen_tried) < MIN_ATTACKS:
+        problems.append(f"survival needs {MIN_ATTACKS} distinct recorded attacks that failed; "
+                        f"this verdict has {len(seen_tried)}")
     if problems:
         return rejected(args.draft, problems)
+    verdict_path = store.dir / "verdicts" / f"{ident}.json"
     try:
-        handle = open(store.dir / "verdicts" / f"{ident}.json", "x", encoding="utf-8")
+        handle = open(verdict_path, "x", encoding="utf-8")
     except FileExistsError:
         return rejected(args.draft, [f"{ident} already has a verdict"])
-    with handle:
-        json.dump({"claim": ident, "outcome": outcome, "ts": now(),
-                   "counters": counters, "attacks": attacks}, handle, indent=2,
-                  ensure_ascii=False)
+    try:
+        with handle:
+            json.dump({"claim": ident, "outcome": outcome, "ts": now(),
+                       "counters": counters, "attacks": attacks}, handle, indent=2,
+                      ensure_ascii=False)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except BaseException as exc:
+        try:
+            handle.close()
+        except OSError:
+            pass
+        verdict_path.unlink(missing_ok=True)
+        if isinstance(exc, OSError):
+            raise ClaimError(f"failed to store verdict for {ident}: {exc}") from exc
+        raise
     store.log(kind="verdict", claim=ident, outcome=outcome)
     print(f"{ident} refuted. It goes back to its thread, not to the researcher."
           if outcome == "refuted" else
@@ -517,19 +627,27 @@ def build_view(store: ClaimStore, show_all: bool) -> dict:
     state = store.state()
     claims, verdicts, status = state["claims"], state["verdicts"], state["status"]
     cursor = 0 if show_all else store.cursor()
-    fresh = [e for e in store.events() if e["kind"] == "verdict" and e["seq"] > cursor]
-    survived = [{**claims[e["claim"]], "attacks": verdicts[e["claim"]]["attacks"]}
-                for e in fresh if e["outcome"] == "survived"]
+    fresh = [e for e in store.events() if e.get("kind") == "verdict" and e["seq"] > cursor]
+    survived = []
+    for e in fresh:
+        if e.get("outcome") != "survived":
+            continue
+        cid = e.get("claim")
+        if not isinstance(cid, str) or cid not in claims or cid not in verdicts:
+            raise ClaimError(f"log.jsonl references missing or corrupt claim/verdict: {cid!r}")
+        survived.append({**claims[cid], "attacks": verdicts[cid]["attacks"]})
     stuck = []
     for thread in sorted({c["thread"] for c in claims.values()}):
         judged = [i for i in claims if claims[i]["thread"] == thread and i in verdicts]
         judged.sort(key=lambda i: (verdicts[i]["ts"], i))
         tail = judged[-STUCK_AFTER:]
         if len(tail) == STUCK_AFTER and all(status[i] == "refuted" for i in tail) \
-                and any(e["claim"] == tail[-1] for e in fresh):
+                and any(e.get("claim") == tail[-1] for e in fresh):
+            counters = verdicts[tail[-1]].get("counters") or []
+            reason = counters[-1].get("argument", "") if counters and isinstance(counters[-1], dict) else ""
             stuck.append({"thread": thread, "ids": tail,
                           "assertion": claims[tail[-1]]["assertion"],
-                          "reason": verdicts[tail[-1]]["counters"][-1]["argument"]})
+                          "reason": reason})
     count = {name: sum(1 for s in status.values() if s == name)
              for name in ("asserted", "refuted", "survived")}
     return {"generated": now(), "all": show_all or not cursor, "survived": survived,
@@ -708,7 +826,8 @@ def cmd_delta(args) -> int:
 
 def cmd_ack(args) -> int:
     store = ClaimStore(args.home)
-    seq = len(store.events())
+    events = store.events()
+    seq = max((e["seq"] for e in events), default=0)
     atomic_write(store.dir / "seen.json", json.dumps({"seq": seq, "ts": now()}) + "\n")
     print("Acknowledged. The next delta shows only what lands after this.")
     return 0
