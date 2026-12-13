@@ -17,6 +17,7 @@ import re
 import shutil
 import statistics
 import sys
+import threading
 import tomllib
 from pathlib import Path
 
@@ -56,7 +57,7 @@ def load_toml(path: Path) -> dict:
 
 def atomic_write(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}"
+    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
     try:
         with tmp.open("w", encoding="utf-8") as handle:
             handle.write(text)
@@ -70,7 +71,15 @@ def atomic_write(path: Path, text: str) -> None:
 
 def append_jsonl(path: Path, record: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a+", encoding="utf-8") as handle:
+    flags = os.O_RDWR | os.O_CREAT | os.O_APPEND | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(str(path), flags, 0o666)
+    try:
+        os.set_inheritable(fd, False)
+        handle = os.fdopen(fd, "a+", encoding="utf-8")
+    except BaseException:
+        os.close(fd)
+        raise
+    with handle:
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
         try:
             handle.seek(0, os.SEEK_END)

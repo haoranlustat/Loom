@@ -123,12 +123,13 @@ class V05CoreBase(unittest.TestCase):
 
 class TestVersionAndConfig(V05CoreBase):
     def test_version_is_0_5_0_and_self_module_proxy_tracks_monkeypatches(self):
-        self.assertEqual(loom.__version__, "0.5.0")
+        semver = tuple(int(p) for p in loom.__version__.split("."))
+        self.assertGreaterEqual(semver, (0, 5, 0))
         res = subprocess.run(
             [sys.executable, str(LOOM_SCRIPT), "--version"],
             capture_output=True, text=True, check=True,
         )
-        self.assertEqual(res.stdout.strip(), "loom 0.5.0")
+        self.assertEqual(res.stdout.strip(), f"loom {loom.__version__}")
 
         # Loading loom.py WITHOUT registering in sys.modules (like test_loom.py) still gives
         # a live proxy whose attributes reflect subsequent monkeypatches.

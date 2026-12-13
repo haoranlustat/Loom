@@ -48,7 +48,7 @@ import time
 import tomllib
 from pathlib import Path
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 STORE = ".loom"
 
@@ -801,6 +801,80 @@ def running_info(thread: Thread) -> dict | None:
         return None
 
 
+def load_last_run(thread: Thread) -> dict | None:
+    """Load the latest `.loom/last_run.json` run-termination summary, or None."""
+    path = thread.store / "last_run.json"
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def _save_last_run(thread: Thread, record: dict) -> None:
+    try:
+        atomic_write(thread.store / "last_run.json", json.dumps(record, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def clear_last_run(thread: Thread) -> None:
+    """Remove `.loom/last_run.json` so stale run failures never linger."""
+    try:
+        (thread.store / "last_run.json").unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _safe_int(value, default: int = 0) -> int:
+    if isinstance(value, bool) or value is None:
+        return default
+    if isinstance(value, int):
+        return value
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def is_last_run_failed(
+    last_run: dict | None,
+    cycles: list[dict],
+    finished: bool = False,
+) -> bool:
+    """Return True iff `last_run` represents an active (non-stale) failed run."""
+    if finished or not isinstance(last_run, dict):
+        return False
+    if _safe_int(last_run.get("exit_code"), 0) == 0:
+        return False
+    recorded_n = last_run.get("last_cycle_n")
+    if isinstance(recorded_n, bool) or not isinstance(recorded_n, int):
+        recorded_n = last_run.get("cycles_total")
+    if isinstance(recorded_n, int) and not isinstance(recorded_n, bool):
+        return len(cycles) <= recorded_n
+    if not cycles:
+        return True
+    return str(last_run.get("ts", "")) >= str(cycles[-1].get("ts", ""))
+
+
+def is_thread_waiting(
+    thread: Thread,
+    cycles: list[dict] | None = None,
+    state: dict | None = None,
+) -> bool:
+    """Return True iff the thread is actively blocked waiting on a researcher answer."""
+    cyc = thread.cycles() if cycles is None else cycles
+    if not cyc or cyc[-1].get("kind") != "waiting":
+        return False
+    sec = sections(thread.text(STATE)) if state is None else state
+    return (
+        next_step(thread) == cyc[-1].get("next")
+        and not blank(sec.get("waiting on the researcher"))
+    )
+
+
 def clean_scratch(thread: Thread) -> int:
     """Safely empty this thread's scratch/ directory. Returns bytes freed."""
     scratch_name = thread.config()["resources"]["scratch"]
@@ -1381,6 +1455,8 @@ def run_verify_cmd(thread: Thread, config: dict) -> tuple[bool, str]:
     env["LOOM_ROOT"] = str(thread.root)
     env["LOOM_SCRATCH"] = str(thread.root / config["resources"]["scratch"])
     env["LOOM_IN_VERIFY"] = "1"
+    env.pop("LOOM_CYCLE_STARTED", None)
+    env.pop("LOOM_CYCLE_GPU", None)
     try:
         rc, output, timed_out = _agents._run_subprocess(
             cmd, thread.root, env,
@@ -1800,6 +1876,7 @@ def cmd_seal(args) -> int:
     atomic_write(thread.store / "seal.json",
                  json.dumps({"ts": now(), "sha": thread.fingerprint(), "snapshot": True}) + "\n")
     clear_cleanup_baseline(thread)
+    clear_last_run(thread)
     save_snapshot(thread, take_snapshot(thread, cache_text=True))
     print(f"Sealed. Agents can read {CHARTER} and {CONFIG}; a change to either now shows up "
           "in `loom check`.")
@@ -2013,6 +2090,25 @@ def cmd_done(args) -> int:
             agent_label = os.environ.get("LOOM_CYCLE_AGENT", "").strip()
             if agent_label:
                 entry["agent"] = agent_label
+            raw_started = os.environ.get("LOOM_CYCLE_STARTED", "").strip()
+            if raw_started:
+                try:
+                    started_ts = float(raw_started)
+                except ValueError:
+                    started_ts = math.nan
+                if math.isfinite(started_ts) and started_ts > 0:
+                    delta_s = time.time() - started_ts
+                    if -5.0 <= delta_s <= 365 * 86400:
+                        entry["duration_s"] = round(max(0.0, delta_s), 3)
+            raw_cycle_gpu = os.environ.get("LOOM_CYCLE_GPU", "").strip()
+            if raw_cycle_gpu:
+                try:
+                    parsed_gpu = parse_gpu_spec(raw_cycle_gpu)
+                except _pool.PoolError:
+                    parsed_gpu = ""
+                if parsed_gpu and parsed_gpu.lower() != "none" \
+                        and _pool.pool_request_count(parsed_gpu) == 0:
+                    entry["gpu"] = parsed_gpu
             if config["cycle"].get("auto_commit"):
                 commit_sha, commit_warn = auto_commit_cycle(thread, config, number, kind, note)
                 if commit_sha:
@@ -2020,6 +2116,7 @@ def cmd_done(args) -> int:
             append_jsonl(thread.store / "cycles.jsonl", entry)
             save_snapshot(thread, snap_to_save)
             clear_cleanup_baseline(thread)
+            clear_last_run(thread)
         finally:
             fcntl.flock(done_handle.fileno(), fcntl.LOCK_UN)
     extra = f" [commit {commit_sha}]" if commit_sha else ""
@@ -2113,6 +2210,8 @@ def describe(thread: Thread, live: dict | None = None) -> list[str]:
     cycles, report = thread.cycles(), inspect(thread)
     state, charter = sections(thread.text(STATE)), sections(thread.text(CHARTER))
     last = cycles[-1] if cycles else None
+    last_run = load_last_run(thread)
+    run_failed = live is None and is_last_run_failed(last_run, cycles, finished=report["finished"])
     progress = f"cycle {last['n']}, {ago(last['ts'])}, {last['kind']}" if last else "not started"
     if live:
         live_tag = (
@@ -2121,6 +2220,9 @@ def describe(thread: Thread, live: dict | None = None) -> list[str]:
             else "RUNNING"
         )
         head = f"{thread.root.name}: {live_tag} ({_format_runner_info(live)}) · {progress}"
+    elif run_failed:
+        fail_rc = _safe_int(last_run.get("exit_code"), 1)
+        head = f"{thread.root.name}: FAILED (exit {fail_rc}) · {progress}"
     else:
         head = f"{thread.root.name}: {progress}"
     out = [head, f"  goal  {first_line(charter.get('goal'))}"]
@@ -2134,6 +2236,10 @@ def describe(thread: Thread, live: dict | None = None) -> list[str]:
     if not blank(asks):
         out += [f"  asks  {line.strip(' -*')}" for line in asks.splitlines() if line.strip(" -*")]
     out += [f"  !     {problem}" for problem in report["blocking"] + report["untidy"]]
+    if run_failed:
+        fail_rc = _safe_int(last_run.get("exit_code"), 1)
+        fail_reason = flat(last_run.get("reason")) or "run exited with error"
+        out.append(f"  !     last run failed (exit {fail_rc}): {fail_reason}")
     return out
 
 
@@ -2358,7 +2464,10 @@ def _spawn_background(thread: Thread, args) -> int:
         cmd.extend(raw_cmd)
 
     child_env = dict(os.environ)
-    for key in ("LOOM_THREAD", "LOOM_ROOT", "LOOM_SCRATCH", "LOOM_CYCLE_AGENT", "LOOM_GPU", "LOOM_IN_VERIFY"):
+    for key in (
+        "LOOM_THREAD", "LOOM_ROOT", "LOOM_SCRATCH", "LOOM_CYCLE_AGENT",
+        "LOOM_GPU", "LOOM_IN_VERIFY", "LOOM_CYCLE_STARTED", "LOOM_CYCLE_GPU",
+    ):
         child_env.pop(key, None)
     eff_gpu_raw = args.gpu if args.gpu is not None else config["resources"].get("gpu", "")
     if parse_gpu_spec(eff_gpu_raw):
@@ -2516,10 +2625,11 @@ def cmd_run(args) -> int:
         print(f"[loom] {text}", flush=True)
 
     run_started = now()
+    last_known_cycles_n = len(thread.cycles())
     lock = ThreadLock(thread)
     lock.acquire({"pid": os.getpid(), "agent": initial_specs[0].label,
                   "started": run_started, "state": "running",
-                  "cycle": len(thread.cycles()) + 1,
+                  "cycle": last_known_cycles_n + 1,
                   "gpu": "" if pool_count > 0 else gpu_spec,
                   "gpu_mode": "pool" if pool_count > 0 else ("static" if is_static_gpu else "")})
 
@@ -2528,6 +2638,18 @@ def cmd_run(args) -> int:
     prev_sigterm = None
     in_main_thread = threading.current_thread() is threading.main_thread()
     stopping = False
+    attempts = 0
+    last_agent_label = initial_specs[0].label
+    run_exit_code = 1
+    run_stop_reason = ""
+    write_last_run = False
+
+    def finish(code: int, message: str) -> int:
+        nonlocal run_exit_code, run_stop_reason
+        run_exit_code = code
+        run_stop_reason = message[len("stopped: "):] if message.startswith("stopped: ") else message
+        say(message)
+        return code
 
     try:
         if is_static_gpu:
@@ -2536,7 +2658,7 @@ def cmd_run(args) -> int:
                 "thread": thread.root.name,
                 "root": str(thread.root),
                 "pid": os.getpid(),
-                "cycle": len(thread.cycles()) + 1,
+                "cycle": last_known_cycles_n + 1,
                 "mode": "static",
                 "acquired": now(),
             }
@@ -2546,8 +2668,10 @@ def cmd_run(args) -> int:
                 meta=static_meta,
             )
 
-        # Clear any stale STOP marker only AFTER we exclusively own thread + static GPU locks.
+        # Clear stale STOP & last_run only AFTER we exclusively own thread + static GPU locks.
         stop_file.unlink(missing_ok=True)
+        clear_last_run(thread)
+        write_last_run = True
 
         if in_main_thread:
             def _on_sigterm(_signum, _frame):
@@ -2558,22 +2682,22 @@ def cmd_run(args) -> int:
             prev_sigterm = signal.getsignal(signal.SIGTERM)
             signal.signal(signal.SIGTERM, _on_sigterm)
 
-        attempts = 0
         while attempts < args.max_cycles:
             _rotate_run_log(thread, log_max_bytes, in_process=True)
             report = inspect(thread)
             if stop_file.exists():
-                say("stopped: .loom/STOP is present.")
-                return 0
+                return finish(0, "stopped: .loom/STOP is present.")
             if report["sealed"] != "sealed":
-                say("stopped: " + report["blocking"][0])
-                return 1
+                return finish(1, "stopped: " + report["blocking"][0])
             cycles = thread.cycles()
+            last_known_cycles_n = len(cycles)
             if report["finished"] and cycles \
                     and (report["next_problem"] or next_step(thread) == cycles[-1].get("next")):
-                say('stopped: the thread is already finished. Edit CHARTER.md and run `loom seal`, '
-                    'or set a new "## Next" in STATE.md, to continue.')
-                return 0
+                return finish(
+                    0,
+                    'stopped: the thread is already finished. Edit CHARTER.md and run `loom seal`, '
+                    'or set a new "## Next" in STATE.md, to continue.',
+                )
             if report["disk"] >= report["stop_at"]:
                 scratch_dir = thread.root / config["resources"]["scratch"]
                 if config["resources"].get("auto_clean_scratch") and scratch_dir.is_dir():
@@ -2587,8 +2711,7 @@ def cmd_run(args) -> int:
                         sz = folder_size(scratch_dir)
                         if sz:
                             extra = f" ({config['resources']['scratch']}/ holds {human(sz)}.)"
-                    say(f"stopped: the disk is {report['disk']}% full. Free space, then run again.{extra}")
-                    return 1
+                    return finish(1, f"stopped: the disk is {report['disk']}% full. Free space, then run again.{extra}")
             if report["thread_quota_problem"] and config["resources"].get("auto_clean_scratch"):
                 scratch_dir = thread.root / config["resources"]["scratch"]
                 if scratch_dir.is_dir():
@@ -2597,15 +2720,16 @@ def cmd_run(args) -> int:
                         say(f"auto-cleaned {config['resources']['scratch']}/ ({human(freed)} freed).")
                         report = inspect(thread)
             if hours_deadline is not None and time.monotonic() >= hours_deadline:
-                say(f"stopped: {args.hours:g} hours are up.")
-                return 0
+                return finish(0, f"stopped: {args.hours:g} hours are up.")
 
             before = len(thread.cycles())
+            last_known_cycles_n = before
             if static_lease is not None and static_meta.get("cycle") != before + 1:
                 static_meta["cycle"] = before + 1
                 static_lease.update(static_meta)
             mode = cycle_mode(thread, report)
             specs = _resolve_cycle_agents(args, config, mode)
+            last_agent_label = specs[0].label
 
             # Wait for provider cooldowns BEFORE acquiring a pooled GPU lease so GPUs stay busy.
             while True:
@@ -2615,6 +2739,7 @@ def cmd_run(args) -> int:
                 if not (cooldown_checks and all(rem > 0 for _, rem, _ in cooldown_checks)):
                     break
                 soonest_spec, min_rem, _ = min(cooldown_checks, key=lambda item: item[1])
+                last_agent_label = soonest_spec.label
                 lock.update({
                     "pid": os.getpid(),
                     "agent": soonest_spec.label,
@@ -2631,11 +2756,9 @@ def cmd_run(args) -> int:
                 jitter = random.uniform(0.05, min(2.0, max(0.1, min_rem * 0.1)))
                 why_stop = _sleep_interruptible(min_rem + jitter, stop_file, hours_deadline)
                 if why_stop == "stop":
-                    say("stopped: .loom/STOP is present.")
-                    return 0
+                    return finish(0, "stopped: .loom/STOP is present.")
                 if why_stop == "hours":
-                    say(f"stopped: {args.hours:g} hours are up.")
-                    return 0
+                    return finish(0, f"stopped: {args.hours:g} hours are up.")
 
             lease = None
             if gpu_pool_obj is not None:
@@ -2665,10 +2788,8 @@ def cmd_run(args) -> int:
                     )
                     if lease is None:
                         if stop_file.exists():
-                            say("stopped: .loom/STOP is present.")
-                        else:
-                            say(f"stopped: {args.hours:g} hours are up.")
-                        return 0
+                            return finish(0, "stopped: .loom/STOP is present.")
+                        return finish(0, f"stopped: {args.hours:g} hours are up.")
                     cycle_gpu = lease.spec
                     gpu_mode = "pool"
                 else:
@@ -2703,6 +2824,7 @@ def cmd_run(args) -> int:
                             f"(in cooldown for {int(math.ceil(cd_rem))}s{detail})")
                         continue
 
+                    last_agent_label = spec.label
                     nudge = unclosed > 0 or attempted_in_cycle
                     prompt = build_run_prompt(thread, nudge=nudge, gpu_override=cycle_gpu)
                     env = dict(os.environ)
@@ -2710,6 +2832,7 @@ def cmd_run(args) -> int:
                     env["LOOM_ROOT"] = str(thread.root)
                     env["LOOM_SCRATCH"] = str(thread.root / config["resources"]["scratch"])
                     env["LOOM_CYCLE_AGENT"] = spec.label
+                    env["LOOM_CYCLE_STARTED"] = f"{time.time():.3f}"
                     if cycle_gpu:
                         if cycle_gpu.lower() == "none":
                             env.pop("LOOM_GPU", None)
@@ -2717,6 +2840,11 @@ def cmd_run(args) -> int:
                         else:
                             env["LOOM_GPU"] = cycle_gpu
                             env["CUDA_VISIBLE_DEVICES"] = cycle_gpu
+                    if mode == "work" and cycle_gpu and cycle_gpu.lower() != "none" \
+                            and _pool.pool_request_count(cycle_gpu) == 0:
+                        env["LOOM_CYCLE_GPU"] = cycle_gpu
+                    else:
+                        env.pop("LOOM_CYCLE_GPU", None)
 
                     lock.update({
                         "pid": os.getpid(),
@@ -2740,8 +2868,7 @@ def cmd_run(args) -> int:
                     elapsed = int(round(time.monotonic() - t0))
 
                     if result.stopped:
-                        say(f"stopped: {result.reason or 'stopped by you'}.")
-                        return 0
+                        return finish(0, f"stopped: {result.reason or 'stopped by you'}.")
 
                     if not result.unavailable:
                         all_unavailable = False
@@ -2750,6 +2877,7 @@ def cmd_run(args) -> int:
                         last_unavailable = result.reason
 
                     cycles = thread.cycles()
+                    last_known_cycles_n = len(cycles)
                     if len(cycles) > before:
                         _agents.clear_cooldown(spec.provider)
                         cycle_closed = True
@@ -2761,11 +2889,9 @@ def cmd_run(args) -> int:
                         say(f"cycle {last['n']} closed ({last['kind']}) [{spec.label}, {elapsed}s{diff_part}]: "
                             f"{last['note']}")
                         if last["kind"] == "finished":
-                            say('stopped: the thread reports the charter\'s "Done when" is met.')
-                            return 0
+                            return finish(0, 'stopped: the thread reports the charter\'s "Done when" is met.')
                         if last["kind"] == "waiting":
-                            say(f"stopped: the thread is waiting on you. See {STATE}.")
-                            return 0
+                            return finish(0, f"stopped: the thread is waiting on you. See {STATE}.")
                         break
 
                     if result.rate_limited:
@@ -2798,6 +2924,7 @@ def cmd_run(args) -> int:
                 active_rem = [(s, r) for s, r in active_rem if r > 0]
                 if active_rem:
                     soonest_spec, min_rem = min(active_rem, key=lambda item: item[1])
+                    last_agent_label = soonest_spec.label
                     lock.update({
                         "pid": os.getpid(),
                         "agent": soonest_spec.label,
@@ -2814,11 +2941,9 @@ def cmd_run(args) -> int:
                     jitter = random.uniform(0.05, min(2.0, max(0.1, min_rem * 0.1)))
                     why_stop = _sleep_interruptible(min_rem + jitter, stop_file, hours_deadline)
                     if why_stop == "stop":
-                        say("stopped: .loom/STOP is present.")
-                        return 0
+                        return finish(0, "stopped: .loom/STOP is present.")
                     if why_stop == "hours":
-                        say(f"stopped: {args.hours:g} hours are up.")
-                        return 0
+                        return finish(0, f"stopped: {args.hours:g} hours are up.")
                 continue
 
             attempts += 1
@@ -2827,37 +2952,60 @@ def cmd_run(args) -> int:
                     raise LoomError(last_unavailable or "no configured agent is available")
                 unclosed += 1
                 if unclosed >= 3:
-                    say("stopped: the agent ended three times without closing a cycle. "
-                        "Run `loom brief` yourself to see what it was asked to do.")
-                    return 1
+                    return finish(
+                        1,
+                        "stopped: the agent ended three times without closing a cycle. "
+                        "Run `loom brief` yourself to see what it was asked to do.",
+                    )
             if args.pause > 0:
                 why_stop = _sleep_interruptible(args.pause, stop_file, hours_deadline)
                 if why_stop == "stop":
-                    say("stopped: .loom/STOP is present.")
-                    return 0
+                    return finish(0, "stopped: .loom/STOP is present.")
                 if why_stop == "hours":
-                    say(f"stopped: {args.hours:g} hours are up.")
-                    return 0
+                    return finish(0, f"stopped: {args.hours:g} hours are up.")
         if closed_in_run == 0:
-            say(f"stopped: {args.max_cycles} attempt(s) ended without closing a cycle.")
-            return 1
+            return finish(1, f"stopped: {args.max_cycles} attempt(s) ended without closing a cycle.")
         if unclosed > 0:
-            say(f"stopped: {closed_in_run} cycle(s) closed across {args.max_cycles} attempts "
-                "(last attempt unclosed).")
-            return 1
+            return finish(
+                1,
+                f"stopped: {closed_in_run} cycle(s) closed across {args.max_cycles} attempts "
+                "(last attempt unclosed).",
+            )
         if closed_in_run < args.max_cycles:
-            say(f"stopped: {closed_in_run} cycle(s) closed across {args.max_cycles} attempts. "
-                "Run again to continue.")
-            return 0
-        say(f"stopped: {closed_in_run} cycles run. Run again to continue.")
-        return 0
+            return finish(
+                0,
+                f"stopped: {closed_in_run} cycle(s) closed across {args.max_cycles} attempts. "
+                "Run again to continue.",
+            )
+        return finish(0, f"stopped: {closed_in_run} cycles run. Run again to continue.")
     except KeyboardInterrupt:
-        say("stopped by you.")
-        return 0
+        return finish(0, "stopped by you.")
     except _StopSignal:
-        say("stopped: received SIGTERM.")
-        return 0
+        return finish(0, "stopped: received SIGTERM.")
+    except (LoomError, _agents.AgentError, _pool.PoolError) as exc:
+        run_exit_code = 2
+        run_stop_reason = str(exc)
+        raise
+    except BaseException as exc:
+        run_exit_code = 1
+        run_stop_reason = str(exc) or type(exc).__name__
+        raise
     finally:
+        if write_last_run:
+            try:
+                final_cycles_n = len(thread.cycles())
+            except LoomError:
+                final_cycles_n = last_known_cycles_n
+            _save_last_run(thread, {
+                "ts": now(),
+                "exit_code": run_exit_code,
+                "reason": clip(flat(run_stop_reason), 240),
+                "cycles_closed": closed_in_run,
+                "attempts": attempts,
+                "last_cycle_n": final_cycles_n,
+                "agent": last_agent_label,
+                "elapsed_seconds": round(max(0.0, time.monotonic() - started), 3),
+            })
         if static_lease is not None:
             static_lease.release()
         lock.release()
@@ -2923,9 +3071,7 @@ def cmd_up(args) -> int:
                 print(f"{thread.root.name}: skipped (already finished)")
                 skipped += 1
                 continue
-            if cycles and cycles[-1].get("kind") == "waiting" \
-                    and next_step(thread) == cycles[-1].get("next") \
-                    and not blank(sections(thread.text(STATE)).get("waiting on the researcher")):
+            if is_thread_waiting(thread, cycles):
                 print(f"{thread.root.name}: skipped (waiting on researcher)")
                 skipped += 1
                 continue
@@ -2992,6 +3138,7 @@ def watch_snapshot(roots: list[Path]) -> dict:
         "running": 0,
         "waiting_gpu": 0,
         "cooldown": 0,
+        "failed": 0,
         "waiting": 0,
         "finished": 0,
         "idle": 0,
@@ -3004,6 +3151,8 @@ def watch_snapshot(roots: list[Path]) -> dict:
             cycles, report = thread.cycles(), inspect(thread)
             state = sections(thread.text(STATE))
             last = cycles[-1] if cycles else None
+            last_run = load_last_run(thread)
+            alerts = list(report["blocking"] + report["untidy"])
             cycle_elapsed: int | None = None
             cooldown_provider: str | None = None
             cooldown_remaining: int | None = None
@@ -3044,13 +3193,19 @@ def watch_snapshot(roots: list[Path]) -> dict:
                 if report["finished"]:
                     status_tag = "FINISHED"
                     counts["finished"] += 1
-                elif last and last.get("kind") == "waiting":
+                elif is_last_run_failed(last_run, cycles, finished=report["finished"]):
+                    status_tag = "FAILED"
+                    counts["failed"] += 1
+                    fail_rc = _safe_int(last_run.get("exit_code"), 1)
+                    fail_reason = flat(last_run.get("reason")) or "run exited with error"
+                    alerts.append(f"last run failed (exit {fail_rc}): {fail_reason}")
+                elif is_thread_waiting(thread, cycles, state):
                     status_tag = "WAITING"
                     counts["waiting"] += 1
                 else:
                     status_tag = "IDLE"
                     counts["idle"] += 1
-                agent_col = str((last or {}).get("agent") or "-")
+                agent_col = str((last or {}).get("agent") or (last_run or {}).get("agent") or "-")
                 gpu_col = "-"
                 cyc_col = f"c{last['n']}({last['kind']})" if last else "c0"
             note = last["note"] if last else first_line(sections(thread.text(CHARTER)).get("goal"))
@@ -3069,9 +3224,10 @@ def watch_snapshot(roots: list[Path]) -> dict:
                 "gpu": gpu_col,
                 "cooldown_provider": cooldown_provider,
                 "cooldown_remaining_seconds": cooldown_remaining,
+                "last_run": last_run,
                 "summary": note,
                 "asks": ask_items,
-                "alerts": report["blocking"] + report["untidy"],
+                "alerts": alerts,
             })
         except LoomError as exc:
             counts["error"] += 1
@@ -3086,6 +3242,7 @@ def watch_snapshot(roots: list[Path]) -> dict:
                 "gpu": "-",
                 "cooldown_provider": None,
                 "cooldown_remaining_seconds": None,
+                "last_run": None,
                 "summary": str(exc),
                 "asks": [],
                 "alerts": [str(exc)],
@@ -3116,8 +3273,9 @@ def render_watch(roots: list[Path], snap: dict | None = None) -> str:
     counts = snap["counts"]
     summary_parts = [f"{len(roots)} threads"]
     for key, label in (("running", "running"), ("waiting_gpu", "waiting gpu"),
-                       ("cooldown", "cooldown"), ("waiting", "waiting"),
-                       ("finished", "finished"), ("idle", "idle"), ("error", "error")):
+                       ("cooldown", "cooldown"), ("failed", "failed"),
+                       ("waiting", "waiting"), ("finished", "finished"),
+                       ("idle", "idle"), ("error", "error")):
         if counts.get(key):
             summary_parts.append(f"{counts[key]} {label}")
     out = [f"Loom watch · {snap['ts']} · " + ", ".join(summary_parts), ""]
