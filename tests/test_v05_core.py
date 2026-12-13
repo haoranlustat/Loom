@@ -46,6 +46,7 @@ def _load(name: str):
 
 loom = _load("loom")
 pool_mod = loom._pool
+agents_mod = loom._agents
 hooks_mod = loom._hooks
 
 STATE_TPL = (
@@ -639,26 +640,64 @@ class TestStaticGpuLeaseUnification(V05CoreBase):
                       "--", sys.executable, "-c", "pass")
         self.assertEqual(list(pool_dir.glob("gpu-*.lock")) if pool_dir.is_dir() else [], [])
 
-        # SIGKILL on a static --gpu 0 runner immediately frees gpu-0.lock.
+        # SIGKILL on a static --gpu 0 runner immediately frees gpu-0.lock (with zero orphan children).
         t_kill = self.make_thread("t_kill")
         sleeper = self.env_dir / "sleep_static.py"
-        sleeper.write_text("import time; time.sleep(30)\n", encoding="utf-8")
-        self.ok(
-            "run", "--home", str(t_kill), "--bg", "--pause", "0", "--max-cycles", "1", "--gpu", "0",
-            "--", sys.executable, str(sleeper),
+        sleeper_pid_file = self.env_dir / "sleep_static.pid"
+        sleeper.write_text(
+            textwrap.dedent(f"""\
+                import os, pathlib, time
+                tmp = pathlib.Path({str(sleeper_pid_file) + ".tmp"!r})
+                tmp.write_text(str(os.getpid()), encoding="utf-8")
+                os.replace(tmp, {str(sleeper_pid_file)!r})
+                time.sleep(30)
+            """),
+            encoding="utf-8",
         )
-        deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline and pool_mod.pool_status(pool_dir, ["0"])["0"] is None:
-            time.sleep(0.05)
-        info = loom.running_info(loom.Thread(str(t_kill)))
-        self.assertIsNotNone(info)
-        pid = int(info["pid"])
-        os.killpg(os.getpgid(pid), signal.SIGKILL)
-        deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline and pool_mod.pool_status(pool_dir, ["0"])["0"] is not None:
-            time.sleep(0.05)
-        self.assertIsNone(pool_mod.pool_status(pool_dir, ["0"])["0"])
-        self.assertIsNone(loom.running_info(loom.Thread(str(t_kill))))
+        runner_pid = None
+        try:
+            self.ok(
+                "run", "--home", str(t_kill), "--bg", "--pause", "0", "--max-cycles", "1", "--gpu", "0",
+                "--", sys.executable, str(sleeper),
+            )
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and (
+                pool_mod.pool_status(pool_dir, ["0"])["0"] is None or not sleeper_pid_file.is_file()
+            ):
+                time.sleep(0.05)
+            info = loom.running_info(loom.Thread(str(t_kill)))
+            self.assertIsNotNone(info)
+            runner_pid = int(info["pid"])
+            runner_pgid = os.getpgid(runner_pid)
+            self.assertNotEqual(runner_pgid, os.getpgid(os.getpid()))
+            os.killpg(runner_pgid, signal.SIGKILL)
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and pool_mod.pool_status(pool_dir, ["0"])["0"] is not None:
+                time.sleep(0.05)
+            self.assertIsNone(pool_mod.pool_status(pool_dir, ["0"])["0"])
+            self.assertIsNone(loom.running_info(loom.Thread(str(t_kill))))
+        finally:
+            my_pgid = os.getpgid(os.getpid())
+            if runner_pid is not None:
+                try:
+                    pg = os.getpgid(runner_pid)
+                    if pg != my_pgid:
+                        os.killpg(pg, signal.SIGKILL)
+                except OSError:
+                    pass
+            if sleeper_pid_file.is_file():
+                try:
+                    spid = int(sleeper_pid_file.read_text(encoding="utf-8").strip())
+                    try:
+                        spg = os.getpgid(spid)
+                        if spg != my_pgid:
+                            os.killpg(spg, signal.SIGKILL)
+                        else:
+                            os.kill(spid, signal.SIGKILL)
+                    except OSError:
+                        os.kill(spid, signal.SIGKILL)
+                except (OSError, ValueError):
+                    pass
 
 
 class TestStateAndOscillationGuardrails(V05CoreBase):
@@ -766,6 +805,537 @@ class TestStateAndOscillationGuardrails(V05CoreBase):
         self.set_state(t, next_step="Plan X.")
         self.ok("done", "--home", str(t), "detail", "Post-rollback revisit of Plan X once.")
         self.assertIsNone(loom.step_back_due(thread))
+
+
+class TestLiveCooldownAndElapsedVisibility(V05CoreBase):
+    def _stop_and_wait(self, *threads: Path) -> None:
+        for folder in threads:
+            try:
+                self.run_loom("stop", "--force", str(folder))
+            except Exception:
+                pass
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            if all(loom.running_info(loom.Thread(str(f))) is None for f in threads):
+                break
+            time.sleep(0.05)
+
+    def test_cooldown_wait_gpu_and_elapsed_formatting_in_watch_and_threads(self):
+        t_run = self.make_thread("t_fmt_run")
+        t_gpu = self.make_thread("t_fmt_gpu")
+        t_cd = self.make_thread("t_fmt_cd")
+
+        os.environ["LOOM_NOW"] = "2026-12-12T10:02:05Z"
+        l_run = loom.ThreadLock(loom.Thread(str(t_run)))
+        l_gpu = loom.ThreadLock(loom.Thread(str(t_gpu)))
+        l_cd = loom.ThreadLock(loom.Thread(str(t_cd)))
+        l_run.acquire({
+            "pid": 1111, "agent": "claude", "started": "2026-12-12T10:00:00Z",
+            "state": "running", "cycle_started": "2026-12-12T10:00:00Z",
+            "cycle": 2, "gpu": "0", "gpu_mode": "pool",
+        })
+        l_gpu.acquire({
+            "pid": 2222, "agent": "codex", "started": "2026-12-12T10:01:00Z",
+            "state": "wait_gpu", "cycle": 1, "gpu": "", "gpu_mode": "pool:waiting",
+        })
+        l_cd.acquire({
+            "pid": 3333, "agent": "deepseek", "started": "2026-12-12T10:01:30Z",
+            "state": "cooldown", "cooldown_provider": "deepseek",
+            "cooldown_until": time.time() + 25.0, "cycle": 3, "gpu": "", "gpu_mode": "pool",
+        })
+        self.addCleanup(l_run.release)
+        self.addCleanup(l_gpu.release)
+        self.addCleanup(l_cd.release)
+
+        snap = loom.watch_snapshot([t_run, t_gpu, t_cd])
+        self.assertEqual(snap["counts"]["running"], 1)
+        self.assertEqual(snap["counts"]["waiting_gpu"], 1)
+        self.assertEqual(snap["counts"]["cooldown"], 1)
+
+        by_name = {item["name"]: item for item in snap["threads"]}
+        self.assertEqual(by_name["t_fmt_run"]["state"], "RUNNING")
+        self.assertEqual(by_name["t_fmt_run"]["cycle"], "c2 (2m05s)")
+        self.assertEqual(by_name["t_fmt_run"]["cycle_elapsed_seconds"], 125)
+        self.assertIsNone(by_name["t_fmt_run"]["cooldown_provider"])
+        self.assertIsNone(by_name["t_fmt_run"]["cooldown_remaining_seconds"])
+
+        self.assertEqual(by_name["t_fmt_gpu"]["state"], "WAIT-GPU")
+        self.assertEqual(by_name["t_fmt_gpu"]["gpu"], "pool:wait")
+        self.assertIsNone(by_name["t_fmt_gpu"]["cooldown_provider"])
+
+        self.assertEqual(by_name["t_fmt_cd"]["state"], "COOLDOWN")
+        self.assertEqual(by_name["t_fmt_cd"]["cooldown_provider"], "deepseek")
+        self.assertGreater(by_name["t_fmt_cd"]["cooldown_remaining_seconds"], 0)
+        self.assertTrue(by_name["t_fmt_cd"]["agent"].startswith("deepseek("))
+
+        rendered = loom.render_watch([t_run, t_gpu, t_cd], snap=snap)
+        self.assertIn("1 running, 1 waiting gpu, 1 cooldown", rendered)
+        self.assertIn("COOLDOWN", rendered)
+        self.assertIn("c2 (2m05s)", rendered)
+
+        threads_out = self.ok("threads", str(t_run), str(t_gpu), str(t_cd))
+        self.assertIn("t_fmt_run: RUNNING (claude, pid 1111, gpu 0 [pool], cycle 2 (2m05s))", threads_out)
+        self.assertIn("t_fmt_gpu: WAIT-GPU (codex, pid 2222, waiting for gpu, cycle 1)", threads_out)
+        self.assertIn("t_fmt_cd: COOLDOWN (deepseek, pid 3333, cooldown deepseek (", threads_out)
+
+    def test_live_cmd_run_transitions_cooldown_to_wait_gpu_to_running_and_post_fallback_cooldown(self):
+        pool_dir = Path(os.environ["LOOM_GPU_POOL_DIR"])
+        t1 = self.make_thread("t_cd_live1")
+        t2 = self.make_thread("t_cd_live2")
+        ready_flag = t1 / "scratch" / "running.txt"
+        release_flag = t1 / "scratch" / "release.txt"
+
+        worker = self.env_dir / "cd_live_worker.py"
+        worker.write_text(
+            textwrap.dedent(f"""\
+                import pathlib, subprocess, sys, time
+                pathlib.Path({str(ready_flag)!r}).write_text("running\\n", encoding="utf-8")
+                deadline = time.monotonic() + 10.0
+                while time.monotonic() < deadline and not pathlib.Path({str(release_flag)!r}).exists():
+                    time.sleep(0.05)
+                pathlib.Path("STATE.md").write_text(
+                    "# State\\n\\n## Big picture\\nCompleted after cooldown.\\n\\n"
+                    "## Next\\nStep 2.\\n\\n## Waiting on the researcher\\nNothing.\\n",
+                    encoding="utf-8",
+                )
+                subprocess.run(
+                    [sys.executable, sys.argv[1], "done", "principle", "Closed cycle after cooldown and GPU wait."],
+                    check=True, capture_output=True,
+                )
+            """),
+            encoding="utf-8",
+        )
+        agents_file = self.env_dir / "cd_live_agents.toml"
+        agents_file.write_text(
+            f'[solo]\ncmd = [{json.dumps(sys.executable)}, {json.dumps(str(worker))}, {json.dumps(str(LOOM_SCRIPT))}]\n\n'
+            f'[missing]\ncmd = ["/nonexistent/loom-missing-binary-for-test"]\n',
+            encoding="utf-8",
+        )
+        os.environ["LOOM_AGENTS_FILE"] = str(agents_file)
+
+        # Hold GPU 0 statically so after cooldown expires, t1 enters WAIT-GPU before RUNNING.
+        blocker = pool_mod.acquire_static(["0"], pool_dir, {"thread": "blocker", "pid": 9999, "cycle": 1})
+        self.addCleanup(blocker.release)
+
+        # Path 1: pre-GPU all-providers cooldown sleep -> WAIT-GPU -> RUNNING.
+        agents_mod.record_cooldown("alias:solo", seconds=0.9, reason="burst")
+        try:
+            self.ok(
+                "run", "--home", str(t1), "--bg", "--agent", "solo",
+                "--gpu", "pool", "--gpu-pool", "0", "--pause", "0", "--max-cycles", "1",
+            )
+            seen_cd = None
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                snap = loom.watch_snapshot([t1])
+                if snap["threads"][0]["state"] == "COOLDOWN":
+                    seen_cd = (snap, loom.running_info(loom.Thread(str(t1))))
+                    break
+                time.sleep(0.03)
+            self.assertIsNotNone(seen_cd, "expected live COOLDOWN state in watch_snapshot")
+            cd_snap, cd_lock = seen_cd
+            self.assertEqual(cd_snap["counts"]["cooldown"], 1)
+            self.assertEqual(cd_snap["threads"][0]["cooldown_provider"], "solo")
+            self.assertGreaterEqual(cd_snap["threads"][0]["cooldown_remaining_seconds"], 0)
+            self.assertEqual(cd_lock["state"], "cooldown")
+            self.assertEqual(cd_lock["cooldown_provider"], "solo")
+            self.assertIn("cooldown_until", cd_lock)
+
+            # Once cooldown expires, t1 transitions cleanly to WAIT-GPU with cooldown fields cleared.
+            seen_wait = None
+            deadline = time.monotonic() + 6.0
+            while time.monotonic() < deadline:
+                snap = loom.watch_snapshot([t1])
+                if snap["threads"][0]["state"] == "WAIT-GPU":
+                    seen_wait = (snap, loom.running_info(loom.Thread(str(t1))))
+                    break
+                time.sleep(0.04)
+            self.assertIsNotNone(seen_wait, "expected transition from COOLDOWN to WAIT-GPU")
+            wait_snap, wait_lock = seen_wait
+            self.assertEqual(wait_snap["counts"]["waiting_gpu"], 1)
+            self.assertEqual(wait_snap["counts"]["cooldown"], 0)
+            self.assertEqual(wait_lock["state"], "wait_gpu")
+            self.assertNotIn("cooldown_provider", wait_lock)
+            self.assertNotIn("cooldown_until", wait_lock)
+
+            # Release GPU 0 -> t1 transitions to RUNNING with cycle_started populated.
+            blocker.release()
+            deadline = time.monotonic() + 6.0
+            while time.monotonic() < deadline and not ready_flag.exists():
+                time.sleep(0.04)
+            self.assertTrue(ready_flag.exists())
+            run_snap = loom.watch_snapshot([t1])
+            run_lock = loom.running_info(loom.Thread(str(t1)))
+            self.assertEqual(run_snap["threads"][0]["state"], "RUNNING")
+            self.assertIsNotNone(run_snap["threads"][0]["cycle_elapsed_seconds"])
+            self.assertGreaterEqual(run_snap["threads"][0]["cycle_elapsed_seconds"], 0)
+            self.assertEqual(run_lock["state"], "running")
+            self.assertIn("cycle_started", run_lock)
+            self.assertNotIn("cooldown_provider", run_lock)
+            self.assertNotIn("cooldown_until", run_lock)
+
+            release_flag.write_text("go\n", encoding="utf-8")
+            deadline = time.monotonic() + 8.0
+            while time.monotonic() < deadline and loom.running_info(loom.Thread(str(t1))) is not None:
+                time.sleep(0.05)
+            self.assertEqual(len(loom.Thread(str(t1)).cycles()), 1)
+
+            # Path 2: post-fallback cooldown sleep (`solo` cooled + `missing` unavailable).
+            agents_mod.record_cooldown("alias:solo", seconds=30.0, reason="quota")
+            self.ok(
+                "run", "--home", str(t2), "--bg", "--agent", "solo,missing",
+                "--pause", "0", "--max-cycles", "1",
+            )
+            seen_cd2 = None
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                snap2 = loom.watch_snapshot([t2])
+                if snap2["threads"][0]["state"] == "COOLDOWN":
+                    seen_cd2 = (snap2, loom.running_info(loom.Thread(str(t2))))
+                    break
+                time.sleep(0.03)
+            self.assertIsNotNone(seen_cd2, "expected post-fallback COOLDOWN state in watch_snapshot")
+            self.assertEqual(seen_cd2[0]["counts"]["cooldown"], 1)
+            self.assertEqual(seen_cd2[1]["state"], "cooldown")
+            self.assertEqual(seen_cd2[1]["cooldown_provider"], "solo")
+            self.assertIn("cooldown_until", seen_cd2[1])
+        finally:
+            release_flag.write_text("go\n", encoding="utf-8")
+            self._stop_and_wait(t1, t2)
+
+
+class TestTenThreadFourGpuPortfolioStress(V05CoreBase):
+    def _git(self, cwd: Path, *args: str) -> subprocess.CompletedProcess:
+        res = subprocess.run(
+            ["git", "-C", str(cwd), *args],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(res.returncode, 0, f"git {args} failed: {res.stderr}")
+        return res
+
+    def test_ten_threads_four_gpus_mixed_stepback_sigkill_429_burst_and_report(self):
+        os.environ["LOOM_GPU_IGNORE_UTIL"] = "1"
+        pool_dir = Path(os.environ["LOOM_GPU_POOL_DIR"])
+
+        repo = self.root / "portfolio10"
+        repo.mkdir()
+        self._git(repo, "init")
+        self._git(repo, "config", "user.name", "Loom Stress")
+        self._git(repo, "config", "user.email", "loom@stress.local")
+        (repo / ".gitignore").write_text(".loom/\nscratch/\n", encoding="utf-8")
+        (repo / "README.md").write_text("# Ten-Thread Portfolio Stress\n", encoding="utf-8")
+        self._git(repo, "add", ".gitignore", "README.md")
+        self._git(repo, "commit", "--no-verify", "-m", "initial commit")
+
+        cfg = textwrap.dedent("""\
+            [budget]
+            files = 12
+            depth = 2
+            state_lines = 120
+
+            [cycle]
+            step_back_every = 3
+            detail_streak = 3
+            auto_commit = true
+
+            [resources]
+            disk_clean_at = 101
+            disk_stop_at = 101
+        """)
+        threads = [self.make_thread(f"portfolio10/t{i:02d}", config_text=cfg) for i in range(10)]
+        cd_probe = self.make_thread("cd_probe", config_text=self.limits)
+
+        events_dir = self.env_dir / "events10"
+        hits_dir = self.env_dir / "hits429"
+        events_dir.mkdir()
+        hits_dir.mkdir()
+
+        primary_429 = self.env_dir / "primary_429.py"
+        primary_429.write_text(
+            textwrap.dedent(f"""\
+                import os, pathlib, sys, time
+                hits = pathlib.Path({str(hits_dir)!r})
+                (hits / f"{{os.getpid()}}_{{time.time_ns()}}.hit").write_text(
+                    os.environ.get("LOOM_THREAD", "?"), encoding="utf-8"
+                )
+                print("Error: HTTP 429 Too Many Requests - rate limit exceeded", file=sys.stderr, flush=True)
+                sys.exit(1)
+            """),
+            encoding="utf-8",
+        )
+
+        worker = self.env_dir / "portfolio10_worker.py"
+        worker.write_text(
+            textwrap.dedent(f"""\
+                import json, os, pathlib, subprocess, sys, time
+                loom_py = sys.argv[1]
+                events_dir = pathlib.Path({str(events_dir)!r})
+                gpu = os.environ.get("CUDA_VISIBLE_DEVICES", "")
+                thread = os.environ.get("LOOM_THREAD", pathlib.Path.cwd().name)
+                log = pathlib.Path(".loom/cycles.jsonl")
+                done = len(log.read_text(encoding="utf-8").splitlines()) if log.exists() else 0
+                cycle_n = done + 1
+
+                if cycle_n == 3:
+                    # Cycle 3 is a mechanical zero-GPU stepback (step_back_every = 3).
+                    assert gpu == "", f"stepback unexpectedly received GPU {{gpu!r}}"
+                    (events_dir / f"{{thread}}_c{{cycle_n}}_stepback.json").write_text(
+                        json.dumps({{"thread": thread, "cycle": cycle_n, "mode": "stepback", "gpu": gpu}}),
+                        encoding="utf-8",
+                    )
+                    pathlib.Path("STATE.md").write_text(
+                        f"# State\\n\\n## Big picture\\nStepped back for {{thread}} after 2 work cycles.\\n\\n"
+                        f"## Next\\nFinalize {{thread}} evaluation.\\n\\n"
+                        f"## Waiting on the researcher\\nNothing.\\n",
+                        encoding="utf-8",
+                    )
+                    subprocess.run(
+                        [sys.executable, loom_py, "done", "stepback", f"Reviewed {{thread}} progress with zero code edits."],
+                        check=True, capture_output=True,
+                    )
+                    sys.exit(0)
+
+                # One-shot SIGKILL victim on t00 cycle 1 while actively holding its leased GPU.
+                if thread == "t00" and cycle_n == 1:
+                    armed = pathlib.Path("scratch/victim_armed.txt")
+                    try:
+                        fd = os.open(str(armed), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+                        os.close(fd)
+                        is_victim = True
+                    except FileExistsError:
+                        is_victim = False
+                    if is_victim:
+                        hold_start = time.monotonic()
+                        ready = pathlib.Path("scratch/victim_ready.json")
+                        tmp_ready = pathlib.Path("scratch/.victim_ready.tmp")
+                        tmp_ready.write_text(
+                            json.dumps({{"gpu": gpu, "hold_start": hold_start, "pid": os.getpid()}}),
+                            encoding="utf-8",
+                        )
+                        os.replace(tmp_ready, ready)
+                        time.sleep(20.0)
+                        sys.exit(1)
+
+                t0 = time.monotonic()
+                time.sleep(0.08)
+                t1 = time.monotonic()
+                (events_dir / f"{{thread}}_c{{cycle_n}}_work.json").write_text(
+                    json.dumps({{
+                        "thread": thread, "cycle": cycle_n, "mode": "work",
+                        "gpu": gpu, "start": t0, "end": t1, "pid": os.getpid(),
+                    }}),
+                    encoding="utf-8",
+                )
+                pathlib.Path("exp.py").write_text(
+                    f"THREAD = {{thread!r}}\\nCYCLE = {{cycle_n}}\\nGPU = {{gpu!r}}\\n",
+                    encoding="utf-8",
+                )
+                if cycle_n >= 4:
+                    pathlib.Path("STATE.md").write_text(
+                        f"# State\\n\\n## Big picture\\n{{thread}} met all criteria on cycle {{cycle_n}}.\\n\\n"
+                        f"## Next\\nNone.\\n\\n## Waiting on the researcher\\nNothing.\\n",
+                        encoding="utf-8",
+                    )
+                    kind = "finished"
+                    note = f"Finished {{thread}} evaluation cleanly on GPU {{gpu}}."
+                else:
+                    pathlib.Path("STATE.md").write_text(
+                        f"# State\\n\\n## Big picture\\n{{thread}} completed cycle {{cycle_n}} on GPU {{gpu}}.\\n\\n"
+                        f"## Next\\nAdvance {{thread}} to cycle {{cycle_n + 1}}.\\n\\n"
+                        f"## Waiting on the researcher\\nNothing.\\n",
+                        encoding="utf-8",
+                    )
+                    kind = "principle"
+                    note = f"Ran {{thread}} cycle {{cycle_n}} experiment on GPU {{gpu}}."
+                subprocess.run(
+                    [sys.executable, loom_py, "done", kind, note],
+                    check=True, capture_output=True,
+                )
+            """),
+            encoding="utf-8",
+        )
+
+        agents_file = self.env_dir / "portfolio10_agents.toml"
+        agents_file.write_text(
+            f'[primary]\ncmd = [{json.dumps(sys.executable)}, {json.dumps(str(primary_429))}]\n\n'
+            f'[backup]\ncmd = [{json.dumps(sys.executable)}, {json.dumps(str(worker))}, {json.dumps(str(LOOM_SCRIPT))}]\n',
+            encoding="utf-8",
+        )
+        os.environ["LOOM_AGENTS_FILE"] = str(agents_file)
+        os.environ["LOOM_COOLDOWN_SECONDS"] = "90"
+
+        victim_worker_pid: int | None = None
+        try:
+            up_out = self.ok(
+                "up", str(repo), "--agent", "primary,backup",
+                "--gpu-pool", "0,1,2,3", "--pause", "0", "--max-cycles", "6",
+            )
+            self.assertIn("Portfolio: started 10, skipped 0, failed 0.", up_out)
+
+            # Wait until victim t00 acquires a pooled GPU and signals ready, then SIGKILL it!
+            t00 = threads[0]
+            victim_ready = t00 / "scratch" / "victim_ready.json"
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline and not victim_ready.is_file():
+                time.sleep(0.03)
+            self.assertTrue(victim_ready.is_file(), "victim t00 never reached GPU hold state")
+
+            victim_info = json.loads(victim_ready.read_text(encoding="utf-8"))
+            killed_gpu = str(victim_info["gpu"])
+            hold_start = float(victim_info["hold_start"])
+            victim_worker_pid = int(victim_info["pid"])
+            self.assertIn(killed_gpu, ("0", "1", "2", "3"))
+
+            live_t00 = loom.running_info(loom.Thread(str(t00)))
+            self.assertIsNotNone(live_t00)
+            victim_runner_pid = int(live_t00["pid"])
+            victim_pgid = os.getpgid(victim_runner_pid)
+            self.assertNotEqual(victim_pgid, os.getpgid(os.getpid()))
+
+            kill_before_ts = time.monotonic()
+            os.killpg(victim_pgid, signal.SIGKILL)
+            # Reap the victim worker session too so zero orphan sleepers survive after SIGKILL.
+            try:
+                wpg = os.getpgid(victim_worker_pid)
+                if wpg != os.getpgid(os.getpid()):
+                    os.killpg(wpg, signal.SIGKILL)
+                else:
+                    os.kill(victim_worker_pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+            # Verify instant OS-kernel reclamation of t00's run.lock and GPU lease.
+            reclaim_deadline = time.monotonic() + 5.0
+            while time.monotonic() < reclaim_deadline:
+                t00_live = loom.running_info(loom.Thread(str(t00)))
+                gpu_holder = pool_mod.pool_status(pool_dir, ["0", "1", "2", "3"]).get(killed_gpu)
+                if t00_live is None and (gpu_holder is None or gpu_holder.get("thread") != "t00"):
+                    break
+                time.sleep(0.03)
+            self.assertIsNone(loom.running_info(loom.Thread(str(t00))))
+            holder_after = pool_mod.pool_status(pool_dir, ["0", "1", "2", "3"]).get(killed_gpu)
+            self.assertTrue(holder_after is None or holder_after.get("thread") != "t00")
+
+            # Restart t00 via `loom up` (must cleanly skip already running/finished siblings).
+            restart_out = self.ok(
+                "up", str(repo), "--agent", "primary,backup",
+                "--gpu-pool", "0,1,2,3", "--pause", "0", "--max-cycles", "6",
+            )
+            self.assertIn("Portfolio: started 1, skipped 9, failed 0.", restart_out)
+
+            # Wait for all 10 threads to finish cleanly.
+            done_deadline = time.monotonic() + 60.0
+            while time.monotonic() < done_deadline:
+                if all(
+                    len(loom.Thread(str(t)).cycles()) == 4 and loom.running_info(loom.Thread(str(t))) is None
+                    for t in threads
+                ):
+                    break
+                time.sleep(0.05)
+
+            for t in threads:
+                cycles = loom.Thread(str(t)).cycles()
+                log_tail = (t / ".loom" / "run.log").read_text(encoding="utf-8")[-800:]
+                self.assertEqual(len(cycles), 4, f"{t.name} cycles={len(cycles)}\n{log_tail}")
+                self.assertEqual([c["kind"] for c in cycles], ["principle", "principle", "stepback", "finished"])
+                self.assertIsNone(loom.running_info(loom.Thread(str(t))))
+
+            # Verify shared 429 cooldown burst protection (no thundering-herd escalation)
+            # AND live COOLDOWN visibility in watch_snapshot against the shared cooldown file.
+            hit_count = len(list(hits_dir.glob("*.hit")))
+            self.assertGreaterEqual(hit_count, 1)
+            self.assertLess(hit_count, 15, f"expected shared cooldown skipping, got {hit_count} primary hits")
+            active_cd = agents_mod.active_cooldowns()
+            self.assertIn("alias:primary", active_cd)
+            self.assertEqual(active_cd["alias:primary"]["hits"], 1)
+
+            self.ok(
+                "run", "--home", str(cd_probe), "--bg", "--agent", "primary",
+                "--pause", "0", "--max-cycles", "1",
+            )
+            cd_seen = None
+            cd_deadline = time.monotonic() + 5.0
+            while time.monotonic() < cd_deadline:
+                snap_cd = loom.watch_snapshot([cd_probe])
+                if snap_cd["threads"][0]["state"] == "COOLDOWN":
+                    cd_seen = snap_cd
+                    break
+                time.sleep(0.03)
+            self.assertIsNotNone(cd_seen, "expected COOLDOWN state in watch_snapshot from shared 429 burst")
+            self.assertEqual(cd_seen["counts"]["cooldown"], 1)
+            self.assertEqual(cd_seen["threads"][0]["cooldown_provider"], "primary")
+            self.assertGreater(cd_seen["threads"][0]["cooldown_remaining_seconds"], 0)
+            self.assertIn("1 cooldown", loom.render_watch([cd_probe], snap=cd_seen))
+        finally:
+            if victim_worker_pid is not None:
+                try:
+                    wpg = os.getpgid(victim_worker_pid)
+                    if wpg != os.getpgid(os.getpid()):
+                        os.killpg(wpg, signal.SIGKILL)
+                    else:
+                        os.kill(victim_worker_pid, signal.SIGKILL)
+                except OSError:
+                    pass
+            for folder in (*threads, cd_probe):
+                if loom.running_info(loom.Thread(str(folder))) is not None:
+                    self.run_loom("stop", "--force", str(folder))
+            clean_deadline = time.monotonic() + 8.0
+            while time.monotonic() < clean_deadline:
+                if all(loom.running_info(loom.Thread(str(f))) is None for f in (*threads, cd_probe)):
+                    break
+                time.sleep(0.05)
+
+        # Mechanical GPU mutual-exclusion and 4-GPU utilization checks.
+        work_events = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(events_dir.glob("*_work.json"))]
+        sb_events = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(events_dir.glob("*_stepback.json"))]
+        self.assertEqual(len(work_events), 30)
+        self.assertEqual(len(sb_events), 10)
+        for ev in sb_events:
+            self.assertEqual(ev["gpu"], "")
+
+        by_gpu: dict[str, list[tuple[float, float, str]]] = {str(i): [] for i in range(4)}
+        by_gpu[killed_gpu].append((hold_start, kill_before_ts, "t00_pre_sigkill"))
+        for ev in work_events:
+            gid = str(ev["gpu"])
+            self.assertIn(gid, by_gpu)
+            by_gpu[gid].append((float(ev["start"]), float(ev["end"]), f"{ev['thread']}_c{ev['cycle']}"))
+
+        for gid, intervals in by_gpu.items():
+            self.assertGreaterEqual(len(intervals), 1, f"GPU {gid} was never utilized")
+            intervals.sort()
+            for (_, end_a, label_a), (start_b, _, label_b) in zip(intervals, intervals[1:]):
+                self.assertLessEqual(
+                    end_a, start_b,
+                    f"GPU {gid} overlap between {label_a} (end={end_a}) and {label_b} (start={start_b})",
+                )
+
+        # Zero leftover GPU pool locks.
+        self.assertEqual(
+            pool_mod.pool_status(pool_dir, ["0", "1", "2", "3"]),
+            {"0": None, "1": None, "2": None, "3": None},
+        )
+
+        # Mechanical shared-git-repo integrity checks (0 index corruption, 40 valid cycle commits).
+        self.assertEqual(self._git(repo, "status", "--porcelain").stdout.strip(), "")
+        self.assertEqual(self._git(repo, "diff", "--cached", "--name-only").stdout.strip(), "")
+        commit_count = int(self._git(repo, "rev-list", "--count", "HEAD").stdout.strip())
+        self.assertGreaterEqual(commit_count, 41)
+        for t in threads:
+            for c in loom.Thread(str(t)).cycles():
+                sha = c.get("commit")
+                self.assertTrue(sha, f"missing commit SHA in {t.name} cycle {c['n']}")
+                self._git(repo, "cat-file", "-e", f"{sha}^{{commit}}")
+
+        # Mechanical `loom report --json` portfolio verification.
+        report_data = json.loads(self.ok("report", str(repo), "--json"))
+        summary = report_data["summary"]
+        self.assertEqual(summary["threads_total"], 10)
+        self.assertEqual(summary["threads_finished"], 10)
+        self.assertEqual(summary["completion_rate"], 1.0)
+        self.assertEqual(summary["budget_compliance_rate"], 1.0)
+        self.assertEqual(summary["gpu_conflicts"], 0)
+        self.assertEqual(summary["stepback_code_edits_total"], 0)
+        self.assertEqual(summary["cycles_total"], 40)
 
 
 if __name__ == "__main__":

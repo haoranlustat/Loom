@@ -714,19 +714,69 @@ def _read_lock_json(path: Path) -> dict:
         return {}
 
 
+def _parse_utc(stamp: str | None) -> _dt.datetime | None:
+    if not isinstance(stamp, str) or not stamp:
+        return None
+    try:
+        return _dt.datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=_dt.timezone.utc)
+    except ValueError:
+        return None
+
+
+def _format_duration(seconds: float) -> str:
+    secs = max(0, int(round(seconds)))
+    if secs < 60:
+        return f"{secs}s"
+    mins, rem_s = divmod(secs, 60)
+    if mins < 60:
+        return f"{mins}m{rem_s:02d}s" if rem_s else f"{mins}m"
+    hours, rem_m = divmod(mins, 60)
+    return f"{hours}h{rem_m:02d}m" if rem_m else f"{hours}h"
+
+
+def _cycle_elapsed_seconds(info: dict) -> int | None:
+    started = _parse_utc(info.get("cycle_started"))
+    cur = _parse_utc(now())
+    if started is None or cur is None:
+        return None
+    return max(0, int((cur - started).total_seconds()))
+
+
+def _cooldown_remaining_seconds(info: dict) -> int | None:
+    raw = info.get("cooldown_until")
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw):
+        return max(0, int(math.ceil(float(raw) - time.time())))
+    parsed = _parse_utc(raw) if isinstance(raw, str) else None
+    cur = _parse_utc(now())
+    if parsed is not None and cur is not None:
+        return max(0, int(math.ceil((parsed - cur).total_seconds())))
+    return None
+
+
 def _format_runner_info(info: dict) -> str:
     parts = []
     if info.get("agent"):
         parts.append(str(info["agent"]))
     if info.get("pid"):
         parts.append(f"pid {info['pid']}")
-    if info.get("gpu_mode") == "pool:waiting":
+    state = info.get("state")
+    if state == "cooldown":
+        prov = info.get("cooldown_provider") or info.get("agent") or "provider"
+        rem = _cooldown_remaining_seconds(info)
+        parts.append(f"cooldown {prov} ({rem}s left)" if rem is not None else f"cooldown {prov}")
+        if info.get("gpu"):
+            parts.append(f"gpu {info['gpu']}")
+    elif state == "wait_gpu" or info.get("gpu_mode") == "pool:waiting":
         parts.append("waiting for gpu")
     elif info.get("gpu"):
         suffix = " [pool]" if info.get("gpu_mode") == "pool" else ""
         parts.append(f"gpu {info['gpu']}{suffix}")
     if info.get("cycle"):
-        parts.append(f"cycle {info['cycle']}")
+        elapsed = _cycle_elapsed_seconds(info) if state != "cooldown" else None
+        if elapsed is not None:
+            parts.append(f"cycle {info['cycle']} ({_format_duration(elapsed)})")
+        else:
+            parts.append(f"cycle {info['cycle']}")
     return ", ".join(parts) or "active lock"
 
 
@@ -1797,11 +1847,11 @@ def cmd_done(args) -> int:
     config = thread.config()
     kind, note = args.kind, clip(flat(args.note), MAX_NOTE_CHARS)
     report, due = inspect(thread), step_back_due(thread)
+    cycles = thread.cycles()
     prev_snap = load_snapshot(thread)
     cleanup_base = load_cleanup_baseline(thread)
     cur_snap = take_snapshot(thread, report=report, cache_text=False)
     diff = diff_snapshots(prev_snap, cur_snap, thread=thread) if prev_snap is not None else None
-    cycles = thread.cycles()
     refusal = []
     if len(note.split()) < 3:
         refusal.append("Say in one sentence how this cycle moved toward the goal.")
@@ -1932,8 +1982,8 @@ def cmd_done(args) -> int:
             snap_to_save = cur_snap
             diff_to_record = diff
             disk_to_record = report["disk"]
-            if len(cycles) != initial_cycle_count:
-                prev_now = load_snapshot(thread)
+            prev_now = load_snapshot(thread)
+            if len(cycles) != initial_cycle_count or prev_now != prev_snap:
                 snap_to_save = take_snapshot(thread, cache_text=False)
                 diff_to_record = (
                     diff_snapshots(prev_now, snap_to_save, thread=thread)
@@ -2065,7 +2115,12 @@ def describe(thread: Thread, live: dict | None = None) -> list[str]:
     last = cycles[-1] if cycles else None
     progress = f"cycle {last['n']}, {ago(last['ts'])}, {last['kind']}" if last else "not started"
     if live:
-        head = f"{thread.root.name}: RUNNING ({_format_runner_info(live)}) · {progress}"
+        live_tag = (
+            "COOLDOWN" if live.get("state") == "cooldown"
+            else "WAIT-GPU" if (live.get("state") == "wait_gpu" or live.get("gpu_mode") == "pool:waiting")
+            else "RUNNING"
+        )
+        head = f"{thread.root.name}: {live_tag} ({_format_runner_info(live)}) · {progress}"
     else:
         head = f"{thread.root.name}: {progress}"
     out = [head, f"  goal  {first_line(charter.get('goal'))}"]
@@ -2460,9 +2515,11 @@ def cmd_run(args) -> int:
     def say(text: str) -> None:
         print(f"[loom] {text}", flush=True)
 
+    run_started = now()
     lock = ThreadLock(thread)
     lock.acquire({"pid": os.getpid(), "agent": initial_specs[0].label,
-                  "started": now(), "cycle": len(thread.cycles()) + 1,
+                  "started": run_started, "state": "running",
+                  "cycle": len(thread.cycles()) + 1,
                   "gpu": "" if pool_count > 0 else gpu_spec,
                   "gpu_mode": "pool" if pool_count > 0 else ("static" if is_static_gpu else "")})
 
@@ -2558,6 +2615,17 @@ def cmd_run(args) -> int:
                 if not (cooldown_checks and all(rem > 0 for _, rem, _ in cooldown_checks)):
                     break
                 soonest_spec, min_rem, _ = min(cooldown_checks, key=lambda item: item[1])
+                lock.update({
+                    "pid": os.getpid(),
+                    "agent": soonest_spec.label,
+                    "started": run_started,
+                    "state": "cooldown",
+                    "cooldown_provider": soonest_spec.label,
+                    "cooldown_until": round(time.time() + min_rem, 3),
+                    "cycle": before + 1,
+                    "gpu": "" if pool_count > 0 else gpu_spec,
+                    "gpu_mode": "pool" if pool_count > 0 else ("static" if is_static_gpu else ""),
+                })
                 say(f"cycle {before + 1}: all providers are in cooldown; waiting "
                     f"{int(math.ceil(min_rem))}s for {soonest_spec.label}...")
                 jitter = random.uniform(0.05, min(2.0, max(0.1, min_rem * 0.1)))
@@ -2574,8 +2642,13 @@ def cmd_run(args) -> int:
                 if mode == "work":
                     def _on_gpu_wait():
                         lock.update({
-                            "pid": os.getpid(), "agent": specs[0].label, "started": now(),
-                            "cycle": before + 1, "gpu": "", "gpu_mode": "pool:waiting",
+                            "pid": os.getpid(),
+                            "agent": specs[0].label,
+                            "started": run_started,
+                            "state": "wait_gpu",
+                            "cycle": before + 1,
+                            "gpu": "",
+                            "gpu_mode": "pool:waiting",
                         })
                         say(f"cycle {before + 1}: waiting for {pool_count} free GPU(s) from pool "
                             f"[{','.join(gpu_pool_obj.gpu_ids)}]...")
@@ -2645,8 +2718,16 @@ def cmd_run(args) -> int:
                             env["LOOM_GPU"] = cycle_gpu
                             env["CUDA_VISIBLE_DEVICES"] = cycle_gpu
 
-                    lock.update({"pid": os.getpid(), "agent": spec.label, "started": now(),
-                                 "cycle": before + 1, "gpu": cycle_gpu, "gpu_mode": gpu_mode})
+                    lock.update({
+                        "pid": os.getpid(),
+                        "agent": spec.label,
+                        "started": run_started,
+                        "state": "running",
+                        "cycle_started": now(),
+                        "cycle": before + 1,
+                        "gpu": cycle_gpu,
+                        "gpu_mode": gpu_mode,
+                    })
                     gpu_tag = f", gpu {cycle_gpu} [pool]" if gpu_mode == "pool" else ""
                     say(f"cycle {before + 1}: starting {spec.label}"
                         + (f" ({mode})" if mode != "work" else "") + gpu_tag)
@@ -2717,6 +2798,17 @@ def cmd_run(args) -> int:
                 active_rem = [(s, r) for s, r in active_rem if r > 0]
                 if active_rem:
                     soonest_spec, min_rem = min(active_rem, key=lambda item: item[1])
+                    lock.update({
+                        "pid": os.getpid(),
+                        "agent": soonest_spec.label,
+                        "started": run_started,
+                        "state": "cooldown",
+                        "cooldown_provider": soonest_spec.label,
+                        "cooldown_until": round(time.time() + min_rem, 3),
+                        "cycle": before + 1,
+                        "gpu": "" if pool_count > 0 else gpu_spec,
+                        "gpu_mode": "pool" if pool_count > 0 else ("static" if is_static_gpu else ""),
+                    })
                     say(f"cycle {before + 1}: all available providers are in cooldown; waiting "
                         f"{int(math.ceil(min_rem))}s for {soonest_spec.label}...")
                     jitter = random.uniform(0.05, min(2.0, max(0.1, min_rem * 0.1)))
@@ -2896,7 +2988,15 @@ def cmd_up(args) -> int:
 def watch_snapshot(roots: list[Path]) -> dict:
     """Build structured portfolio snapshot used by both `loom watch` and `loom watch --json`."""
     threads_data: list[dict] = []
-    counts = {"running": 0, "waiting_gpu": 0, "waiting": 0, "finished": 0, "idle": 0, "error": 0}
+    counts = {
+        "running": 0,
+        "waiting_gpu": 0,
+        "cooldown": 0,
+        "waiting": 0,
+        "finished": 0,
+        "idle": 0,
+        "error": 0,
+    }
     for root in roots:
         try:
             thread = Thread(str(root))
@@ -2904,20 +3004,42 @@ def watch_snapshot(roots: list[Path]) -> dict:
             cycles, report = thread.cycles(), inspect(thread)
             state = sections(thread.text(STATE))
             last = cycles[-1] if cycles else None
+            cycle_elapsed: int | None = None
+            cooldown_provider: str | None = None
+            cooldown_remaining: int | None = None
             if live:
-                if live.get("gpu_mode") == "pool:waiting":
+                live_state = live.get("state")
+                base_cyc = f"c{live.get('cycle', len(cycles) + 1)}"
+                if live_state == "cooldown":
+                    status_tag = "COOLDOWN"
+                    counts["cooldown"] += 1
+                    cooldown_provider = str(live.get("cooldown_provider") or live.get("agent") or "-")
+                    cooldown_remaining = _cooldown_remaining_seconds(live)
+                    agent_col = (
+                        f"{cooldown_provider}({cooldown_remaining}s)"
+                        if cooldown_remaining is not None else cooldown_provider
+                    )
+                    gpu_col = str(live.get("gpu") or "-")
+                    cyc_col = base_cyc
+                elif live_state == "wait_gpu" or live.get("gpu_mode") == "pool:waiting":
                     status_tag = "WAIT-GPU"
                     counts["waiting_gpu"] += 1
+                    agent_col = str(live.get("agent") or "-")
+                    gpu_col = "pool:wait"
+                    cyc_col = base_cyc
                 else:
                     status_tag = "RUNNING"
                     counts["running"] += 1
-                agent_col = str(live.get("agent") or "-")
-                gpu_col = (
-                    "pool:wait" if live.get("gpu_mode") == "pool:waiting"
-                    else (f"{live['gpu']}[p]" if live.get("gpu") and live.get("gpu_mode") == "pool"
-                          else str(live.get("gpu") or "-"))
-                )
-                cyc_col = f"c{live.get('cycle', len(cycles) + 1)}"
+                    agent_col = str(live.get("agent") or "-")
+                    gpu_col = (
+                        f"{live['gpu']}[p]" if live.get("gpu") and live.get("gpu_mode") == "pool"
+                        else str(live.get("gpu") or "-")
+                    )
+                    cycle_elapsed = _cycle_elapsed_seconds(live)
+                    cyc_col = (
+                        f"{base_cyc} ({_format_duration(cycle_elapsed)})"
+                        if cycle_elapsed is not None else base_cyc
+                    )
             else:
                 if report["finished"]:
                     status_tag = "FINISHED"
@@ -2942,8 +3064,11 @@ def watch_snapshot(roots: list[Path]) -> dict:
                 "state": status_tag,
                 "running": live is not None,
                 "cycle": cyc_col,
+                "cycle_elapsed_seconds": cycle_elapsed,
                 "agent": agent_col,
                 "gpu": gpu_col,
+                "cooldown_provider": cooldown_provider,
+                "cooldown_remaining_seconds": cooldown_remaining,
                 "summary": note,
                 "asks": ask_items,
                 "alerts": report["blocking"] + report["untidy"],
@@ -2956,8 +3081,11 @@ def watch_snapshot(roots: list[Path]) -> dict:
                 "state": "ERROR",
                 "running": False,
                 "cycle": "-",
+                "cycle_elapsed_seconds": None,
                 "agent": "-",
                 "gpu": "-",
+                "cooldown_provider": None,
+                "cooldown_remaining_seconds": None,
                 "summary": str(exc),
                 "asks": [],
                 "alerts": [str(exc)],
@@ -2988,9 +3116,9 @@ def render_watch(roots: list[Path], snap: dict | None = None) -> str:
     counts = snap["counts"]
     summary_parts = [f"{len(roots)} threads"]
     for key, label in (("running", "running"), ("waiting_gpu", "waiting gpu"),
-                       ("waiting", "waiting"), ("finished", "finished"),
-                       ("idle", "idle"), ("error", "error")):
-        if counts[key]:
+                       ("cooldown", "cooldown"), ("waiting", "waiting"),
+                       ("finished", "finished"), ("idle", "idle"), ("error", "error")):
+        if counts.get(key):
             summary_parts.append(f"{counts[key]} {label}")
     out = [f"Loom watch · {snap['ts']} · " + ", ".join(summary_parts), ""]
     out.append(f"  {'THREAD':<18} {'STATE':<9} {'CYCLE':<13} {'AGENT':<16} {'GPU':<9} SUMMARY")
