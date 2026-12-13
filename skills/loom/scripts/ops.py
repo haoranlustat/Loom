@@ -1745,15 +1745,18 @@ def cmd_doctor(args, core) -> int:
                 "aliases": [],
             })
 
-    # 8. claude_hooks & antigravity_hooks (with stale script path detection)
+    # 8. claude_hooks, codex_hooks & antigravity_hooks (with stale script path detection)
     hook_home = str(thread.root) if thread is not None else (str(target_dir) if target_dir.is_dir() else None)
     health_fn = getattr(core._hooks, "hooks_health", None)
+    valid_clients = set(getattr(core._hooks, "VALID_CONFIG_CLIENTS", ("claude",)))
     resolve_sig = _inspect.signature(core._hooks.resolve_settings_path)
     installed_sig = _inspect.signature(core._hooks.hooks_installed)
 
     def _build_hook_check(check_name: str, client: str, reinstall_cmd: str, label: str) -> dict:
         if client != "claude" and (
-            "client" not in resolve_sig.parameters or "client" not in installed_sig.parameters
+            client not in valid_clients
+            or "client" not in resolve_sig.parameters
+            or "client" not in installed_sig.parameters
         ):
             return {
                 "name": check_name,
@@ -1823,6 +1826,9 @@ def cmd_doctor(args, core) -> int:
 
     checks.append(_build_hook_check(
         "claude_hooks", "claude", "loom hooks install", "interactive Claude Code",
+    ))
+    checks.append(_build_hook_check(
+        "codex_hooks", "codex", "loom hooks install --client codex", "OpenAI Codex CLI",
     ))
     checks.append(_build_hook_check(
         "antigravity_hooks", "antigravity", "loom hooks install --client antigravity", "Antigravity",

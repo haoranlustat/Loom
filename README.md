@@ -119,7 +119,7 @@ loom run --agent codex           # Codex CLI (or o3@codex)
 loom run --agent agy             # Antigravity CLI (--mode accept-edits)
 loom run --agent grok            # Grok Build CLI
 loom run --agent dsh             # DeepSeek Harness CLI
-loom run --agent deepseek        # direct API with edit_file, retries & token/cache telemetry (also: xai, openai, gemini, anthropic, api)
+loom run --agent deepseek        # direct API with line-range read_file, edit_file, retries & token/cache telemetry (also: xai, openai, gemini, anthropic, api)
 loom run --agent app             # interactive handoff for Claude Code App / Antigravity / Web
 loom run --dry-run --agent claude  # read-only pre-flight check (seal, budget, agents, GPUs)
 ```
@@ -148,8 +148,8 @@ loom stop ~/research             # stop running or GPU-waiting threads cleanly
 Every cycle is diff-checked without requiring git: `stepback` rejects code edits,
 `cleanup` verifies measurable reduction, `loom.toml` accepts optional `verify_cmd`
 (finish gate) and `auto_commit = true` (per-cycle git checkpointing), and interactive
-Claude Code or Antigravity sessions can enforce the same guards via
-`loom hooks install` (or `--client antigravity`).
+Claude Code, Codex, or Antigravity sessions can enforce the same guards via
+`loom hooks install` (or `--client codex` / `--client antigravity`).
 
 Every run stops by itself after 20 cycles (`--max-cycles`, `--hours`, `--timeout`),
 when the thread is finished or waiting on you, when the disk reaches its stop mark,
@@ -164,9 +164,9 @@ loom report ~/research         # portfolio metrics table: cycles, GPU-s, tokens 
 loom answer "Use lr=1e-4"      # record researcher decision and unblock a waiting thread
 loom history                   # chronological cycle timeline (alias: loom log)
 loom rollback 3 --dry-run      # thread-scoped checkpoint restore from cycle 3
-loom doctor                    # check Python, git, GPUs, CLIs/APIs, hooks (incl. stale paths), seal
-loom check --verify            # run sealed verify_cmd read-only without closing a cycle
-loom status                    # disk, GPUs, GPU pool leases, ready agents, cooldowns
+loom doctor                    # check Python, git, GPUs, CLIs/APIs, Claude/Codex/Antigravity hooks, seal
+loom check --verify --json     # run sealed verify_cmd read-only (optional --json)
+loom status --json             # disk, GPUs, GPU pool leases, ready agents, cooldowns (--json)
 loom stop ~/research           # stop running threads cleanly after their current cycle
 ```
 

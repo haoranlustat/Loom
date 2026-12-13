@@ -92,9 +92,10 @@ and do not move code into an ignored folder to hide it from the count. If the bu
 is truly too small for the goal, say so under "Waiting on the researcher"; raising
 it is their call.
 
-`loom check` gives the same checks as an exit code (`loom check --verify` also runs a
-sealed `cycle.verify_cmd` read-only on demand), and `loom status` shows the disk,
-the GPUs and pool leases, ready agents, active provider cooldowns, and the largest folders.
+`loom check` gives the same checks as an exit code (`loom check --verify` runs a
+sealed `cycle.verify_cmd` read-only on demand; `--json` emits structured output),
+and `loom status` (`--json`) shows the disk, GPUs and pool leases, ready agents,
+active provider cooldowns, and the largest folders.
 
 ## Setting a thread up
 
@@ -117,7 +118,7 @@ loom run --agent codex           # Codex CLI (or o3@codex)
 loom run --agent agy             # Antigravity CLI (--mode accept-edits)
 loom run --agent grok            # Grok Build CLI
 loom run --agent dsh             # DeepSeek Harness CLI
-loom run --agent deepseek        # direct API with edit_file, retries, turn-budget notice & token/cache telemetry (also: xai, openai, gemini, anthropic, api)
+loom run --agent deepseek        # direct API with line-range read_file, edit_file, retries, turn-budget notice & token/cache telemetry (also: xai, openai, gemini, anthropic, api)
 loom run --agent app             # copy-paste handoff for Claude Code App / Antigravity / Web
 loom run --dry-run --agent claude  # read-only pre-flight check without acquiring locks
 loom run -- claude -p --dangerously-skip-permissions   # any custom command
@@ -144,12 +145,13 @@ loom watch ~/research            # live threads, GPU leases, cooldowns (--once /
 loom stop ~/research             # clean stop after current cycle (--force for SIGTERM)
 ```
 
-For interactive Claude Code or Antigravity sessions, install native `PreToolUse` and
-`Stop` lifecycle hooks so sealed files and cycle-closure reminders are enforced
-automatically:
+For interactive Claude Code, Codex, or Antigravity sessions, install native
+`PreToolUse` and `Stop` lifecycle hooks so sealed files and cycle-closure reminders
+are enforced automatically:
 
 ```bash
 loom hooks install                        # Claude Code (.claude/settings.json, or --scope user)
+loom hooks install --client codex         # OpenAI Codex CLI (.codex/hooks.json, or --scope user)
 loom hooks install --client antigravity   # Antigravity (.agents/hooks.json, or --scope user)
 ```
 

@@ -15,7 +15,7 @@ and no external runtime dependencies.
 | Layer 3: Heterogeneous Execution, Interactive Hooks & Cooldowns       |
 |   CLIs (claude/codex/agy/grok/dsh), OpenAI/Anthropic APIs, App mode   |
 |   Shared rate-limit cooldowns (~/.loom/cooldown.json)                 |
-|   Dual-client native hooks: Claude Code + Antigravity (PreToolUse/Stop)|
+|   Triple-client hooks: Claude Code + Codex + Antigravity (Pre/Stop)   |
 +-----------------------------------------------------------------------+
 | Layer 2: Cycle Execution, Diff/Verify Enforcement & Checkpointing     |
 |   Fresh-context loop, auto-nudge, process-group timeout               |
@@ -75,7 +75,8 @@ and terminates hung process groups cleanly on timeout or `SIGTERM`.
 - **Optional Finish Gate (`cycle.verify_cmd`):** Sealed in `loom.toml`. Runs in
   `thread.root` in its own process group before `loom done finished` is accepted;
   non-zero exit or timeout refuses closure. `loom check --verify` runs the
-  sealed `verify_cmd` read-only on demand (refusing unsealed/changed threads).
+  sealed `verify_cmd` read-only on demand (refusing unsealed/changed threads;
+  `loom check --json` and `loom status --json` emit machine-readable snapshots).
 - **Optional Git Checkpointing (`cycle.auto_commit = true`):** Acquires
   `<git-common-dir>/loom-commit.lock`, verifies no merge/rebase is active and no
   pre-existing staged changes exist in the index, stages only non-ignored project
@@ -88,12 +89,12 @@ and terminates hung process groups cleanly on timeout or `SIGTERM`.
 - **Model/Harness Freedom (`agents.py`):** Uniform `AgentSpec` interface over CLI
   harnesses (`claude`, `codex`, `agy --mode accept-edits`, `grok`, `dsh`), direct
   OpenAI-compatible and Anthropic APIs (`deepseek`, `xai`, `openai`, `gemini`,
-  `anthropic`, `api`, with transient 500/502/504/network retries, surgical
-  `edit_file` + `write_file` sharing protected-target and `stepback` guards,
-  turn-budget wrap-up notices, Anthropic `max_tokens = 8192` default, and
-  per-cycle + Anthropic prompt-cache token accounting), interactive GUI app
-  handoff (`app`), role overrides (`--stepback-agent`, `--cleanup-agent`), user
-  aliases (`~/.loom/agents.toml`), and raw `-- <cmd>`.
+  `anthropic`, `api`, with transient 500/502/504/network retries, line-range
+  `read_file`, surgical `edit_file` + `write_file` sharing protected-target and
+  `stepback` guards, turn-budget wrap-up notices, Anthropic `max_tokens = 8192`
+  default, and per-cycle + Anthropic prompt-cache token accounting), interactive
+  GUI app handoff (`app`), role overrides (`--stepback-agent`, `--cleanup-agent`),
+  user aliases (`~/.loom/agents.toml`), and raw `-- <cmd>`.
 - **Shared Rate-Limit Cooldown Pool (`~/.loom/cooldown.json`):** Protected by
   `<cooldown>.lock` (`flock`) + atomic `os.replace`. When an API call hits HTTP
   `429`/`503`/`529` or a CLI exits non-zero with rate-limit output (captured via
@@ -102,18 +103,20 @@ and terminates hung process groups cleanly on timeout or `SIGTERM`.
   providers to the next fallback; if all providers are cooling, runners wait
   cleanly (interruptible by `.loom/STOP` and `--hours`) and clear cooldown on
   success.
-- **Dual-Client Native Interactive Lifecycle Hooks (`hooks.py`):** `loom hooks
-  install [--client claude|antigravity]` merges native `PreToolUse` and `Stop`
-  hooks non-destructively into Claude Code (`.claude/settings.json` /
-  `~/.claude/settings.json`) or Antigravity (`.agents/hooks.json` /
-  `~/.gemini/config/hooks.json`, emitting strict protojson responses).
-  `PreToolUse` blocks direct edits or shell writes to sealed `CHARTER.md`,
-  sealed `loom.toml`, and `.loom/`, plus code edits during `stepback` and new
-  file creation during over-budget `cleanup`. `Stop` reminds the agent to
-  update `STATE.md` and run `loom done` when code changed without closing a
-  cycle (guarded by `stop_hook_active` / `continuationActive` and
-  `terminationReason` so it never loops or hijacks cancellations). Hooks fail
-  open outside Loom threads.
+- **Triple-Client Native Interactive Lifecycle Hooks (`hooks.py`):** `loom hooks
+  install [--client claude|codex|antigravity]` merges native `PreToolUse`,
+  `Stop`, and `SessionStart` hooks non-destructively into Claude Code
+  (`.claude/settings.json` / `~/.claude/settings.json`), OpenAI Codex CLI
+  (`.codex/hooks.json` / `$CODEX_HOME/hooks.json` or `~/.codex/hooks.json`,
+  including `apply_patch` header enforcement), or Antigravity
+  (`.agents/hooks.json` / `~/.gemini/config/hooks.json`, emitting strict
+  protojson responses). `PreToolUse` blocks direct edits, `apply_patch`
+  updates/deletes, or shell writes to sealed `CHARTER.md`, sealed `loom.toml`,
+  and `.loom/`, plus code edits during `stepback` and new file creation during
+  over-budget `cleanup`. `Stop` reminds the agent to update `STATE.md` and run
+  `loom done` when code changed without closing a cycle (guarded by
+  `stop_hook_active` / `continuationActive` and `terminationReason` so it never
+  loops or hijacks cancellations). Hooks fail open outside Loom threads.
 
 ### Layer 4: Portfolio Control & Dynamic Shared GPU Pool
 
@@ -154,7 +157,7 @@ and terminates hung process groups cleanly on timeout or `SIGTERM`.
     ledger entry, clears stale `last_run.json`, and refreshes `.loom/snapshot.json`.
   - `loom doctor [FOLDER] [--json]` runs read-only checks on Python, `git`,
     GPUs/pool writability, cooldowns, CLIs (`shutil.which` only), API env var
-    names (never secret values), `~/.loom/agents.toml`, both Claude Code and
+    names (never secret values), `~/.loom/agents.toml`, Claude Code + Codex +
     Antigravity hooks (including stale missing-script detection via
     `hooks_health`), and thread config/seal/budget/lock health.
   - `loom report [FOLDERS...] [--json | --csv]` computes a standardized
@@ -202,5 +205,5 @@ All `fcntl.flock` locks are opened non-inheritable (`O_CLOEXEC`) and follow a st
 | `skills/loom/scripts/ops.py` | Operational recovery & observability: `history`/`log`, `answer`, thread-scoped `rollback`, `report`, `doctor` |
 | `skills/loom/scripts/agents.py` | CLI/API/App runners, live output tee, shared `~/.loom/cooldown.json` pool |
 | `skills/loom/scripts/pool.py` | OS-`flock` shared GPU pool (dynamic & static leases), lock-safe status |
-| `skills/loom/scripts/hooks.py` | Dual-client Claude Code & Antigravity `PreToolUse` / `Stop` / `SessionStart` hooks and installers |
+| `skills/loom/scripts/hooks.py` | Triple-client Claude Code, Codex & Antigravity `PreToolUse` / `Stop` / `SessionStart` hooks and installers |
 | `skills/loom/scripts/claims.py` | Optional typed claims, frozen evidence, blind falsification packets, `delta` |
