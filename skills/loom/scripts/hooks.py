@@ -17,10 +17,12 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import fnmatch
 import hashlib
 import importlib.util
 import json
 import os
+import posixpath
 import re
 import shlex
 import sys
@@ -91,6 +93,14 @@ PROTECTED_SEALED = {"charter.md", "loom.toml"}
 
 MUTATING_CMDS = {"rm", "mv", "cp", "tee", "truncate", "chmod", "chown", "touch", "unlink", "ln", "install"}
 DESTRUCTIVE_DIR_CMDS = {"rm", "mv", "unlink"}
+_ENV_ASSIGN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*")
+_SUDO_VALUE_FLAGS = frozenset({
+    "-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-T", "-U",
+    "--user", "--group", "--chdir", "--close-from", "--host", "--prompt", "--role", "--type",
+})
+_GIT_GLOBAL_VALUE_FLAGS = frozenset({
+    "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env",
+})
 INLINE_WRITE_RE = re.compile(
     r"(?:write_text|write_bytes|unlink|rmtree|os\.remove|os\.replace|shutil\.move|"
     r"open\s*\([^)]*,\s*['\"][wax+])",
@@ -368,6 +378,622 @@ def _extract_redirect_targets(segment: str) -> list[str]:
     return targets
 
 
+def _resolve_dir(raw_dir: str, base_cwd: Path) -> Path:
+    try:
+        cand = Path(raw_dir).expanduser()
+        return (cand if cand.is_absolute() else base_cwd / cand).resolve()
+    except OSError:
+        return base_cwd
+
+
+def _unwrap_shell_wrappers(tokens: list[str], cwd: Path) -> tuple[list[str], Path]:
+    """Strip leading env assignments and wrapper commands (env/command/exec/nice/nohup/timeout/sudo)."""
+    toks = list(tokens)
+    stage_cwd = cwd
+    for _ in range(16):
+        while toks and _ENV_ASSIGN_RE.fullmatch(toks[0]):
+            toks = toks[1:]
+        if not toks:
+            return [], stage_cwd
+        head = Path(toks[0]).name.lower()
+        if head == "env":
+            idx = 1
+            while idx < len(toks):
+                a = toks[idx]
+                if a == "--":
+                    idx += 1
+                    break
+                if a in ("-u", "--unset"):
+                    idx += 2
+                    continue
+                if a in ("-S", "--split-string"):
+                    if idx + 1 < len(toks):
+                        try:
+                            split_toks = shlex.split(toks[idx + 1])
+                        except ValueError:
+                            split_toks = toks[idx + 1].split()
+                        toks = split_toks + toks[idx + 2:]
+                        idx = 0
+                        continue
+                    idx += 2
+                    continue
+                if a.startswith("--split-string="):
+                    raw_split = a.split("=", 1)[1]
+                    try:
+                        split_toks = shlex.split(raw_split)
+                    except ValueError:
+                        split_toks = raw_split.split()
+                    toks = split_toks + toks[idx + 1:]
+                    idx = 0
+                    continue
+                if a in ("-C", "--chdir"):
+                    if idx + 1 < len(toks):
+                        stage_cwd = _resolve_dir(toks[idx + 1], stage_cwd)
+                    idx += 2
+                    continue
+                if a.startswith("--chdir="):
+                    stage_cwd = _resolve_dir(a.split("=", 1)[1], stage_cwd)
+                    idx += 1
+                    continue
+                if a.startswith("-") and not a.startswith("--") and len(a) >= 2:
+                    handled = False
+                    for pos, ch in enumerate(a[1:]):
+                        if ch == "C":
+                            rest = a[1 + pos + 1:]
+                            if rest:
+                                stage_cwd = _resolve_dir(rest, stage_cwd)
+                                idx += 1
+                            else:
+                                if idx + 1 < len(toks):
+                                    stage_cwd = _resolve_dir(toks[idx + 1], stage_cwd)
+                                idx += 2
+                            handled = True
+                            break
+                        if ch == "S":
+                            rest = a[1 + pos + 1:]
+                            if rest:
+                                raw_split = rest
+                                tail = toks[idx + 1:]
+                            else:
+                                raw_split = toks[idx + 1] if idx + 1 < len(toks) else ""
+                                tail = toks[idx + 2:]
+                            try:
+                                split_toks = shlex.split(raw_split)
+                            except ValueError:
+                                split_toks = raw_split.split()
+                            toks = split_toks + tail
+                            idx = 0
+                            handled = True
+                            break
+                        if ch == "u":
+                            rest = a[1 + pos + 1:]
+                            idx += 1 if rest else 2
+                            handled = True
+                            break
+                    if not handled:
+                        idx += 1
+                    continue
+                if a == "-" or a.startswith("-") or _ENV_ASSIGN_RE.fullmatch(a):
+                    idx += 1
+                    continue
+                break
+            toks = toks[idx:]
+            continue
+        if head == "command":
+            idx = 1
+            while idx < len(toks):
+                a = toks[idx]
+                if a == "--":
+                    idx += 1
+                    break
+                if a in ("-v", "-V"):
+                    return [], stage_cwd
+                if a.startswith("-") and a != "-":
+                    if "v" in a[1:] or "V" in a[1:]:
+                        return [], stage_cwd
+                    idx += 1
+                    continue
+                break
+            toks = toks[idx:]
+            continue
+        if head == "exec":
+            idx = 1
+            while idx < len(toks):
+                a = toks[idx]
+                if a == "--":
+                    idx += 1
+                    break
+                if a == "-a":
+                    idx += 2
+                    continue
+                if a.startswith("-") and a != "-":
+                    idx += 1
+                    continue
+                break
+            toks = toks[idx:]
+            continue
+        if head == "nice":
+            idx = 1
+            while idx < len(toks):
+                a = toks[idx]
+                if a == "--":
+                    idx += 1
+                    break
+                if a in ("-n", "--adjustment"):
+                    idx += 2
+                    continue
+                if a.startswith("-") and a != "-":
+                    idx += 1
+                    continue
+                break
+            toks = toks[idx:]
+            continue
+        if head == "nohup":
+            idx = 1
+            if idx < len(toks) and toks[idx] == "--":
+                idx += 1
+            toks = toks[idx:]
+            continue
+        if head == "timeout":
+            idx = 1
+            while idx < len(toks):
+                a = toks[idx]
+                if a == "--":
+                    idx += 1
+                    break
+                if a in ("-k", "--kill-after", "-s", "--signal"):
+                    idx += 2
+                    continue
+                if a.startswith("-") and a != "-":
+                    idx += 1
+                    continue
+                break
+            if idx < len(toks):
+                idx += 1  # skip duration argument
+            toks = toks[idx:]
+            continue
+        if head == "sudo":
+            idx = 1
+            while idx < len(toks):
+                a = toks[idx]
+                if a == "--":
+                    idx += 1
+                    break
+                if a in _SUDO_VALUE_FLAGS:
+                    if a in ("-D", "--chdir") and idx + 1 < len(toks):
+                        stage_cwd = _resolve_dir(toks[idx + 1], stage_cwd)
+                    idx += 2
+                    continue
+                if a.startswith("--chdir="):
+                    stage_cwd = _resolve_dir(a.split("=", 1)[1], stage_cwd)
+                    idx += 1
+                    continue
+                if a.startswith("-") and not a.startswith("--") and len(a) >= 2:
+                    handled = False
+                    for pos, ch in enumerate(a[1:]):
+                        if ch in ("D", "u", "g", "C", "h", "p", "r", "t", "T", "U"):
+                            rest = a[1 + pos + 1:]
+                            if ch == "D":
+                                if rest:
+                                    stage_cwd = _resolve_dir(rest, stage_cwd)
+                                    idx += 1
+                                else:
+                                    if idx + 1 < len(toks):
+                                        stage_cwd = _resolve_dir(toks[idx + 1], stage_cwd)
+                                    idx += 2
+                            else:
+                                idx += 1 if rest else 2
+                            handled = True
+                            break
+                    if not handled:
+                        idx += 1
+                    continue
+                if a.startswith("-") and a != "-":
+                    idx += 1
+                    continue
+                break
+            toks = toks[idx:]
+            continue
+        break
+    return toks, stage_cwd
+
+
+def _is_inplace_edit_cmd(cmd_name: str, args: list[str]) -> bool:
+    """Return True if sed/perl/awk is invoked with an in-place file modification flag."""
+    if cmd_name in ("sed", "gsed"):
+        idx = 0
+        while idx < len(args):
+            a = args[idx]
+            if a == "--":
+                break
+            if a in ("-e", "-f", "--expression", "--file"):
+                idx += 2
+                continue
+            if a == "--in-place" or a.startswith("--in-place="):
+                return True
+            if a.startswith("-") and not a.startswith("--") and len(a) >= 2:
+                for ch in a[1:]:
+                    if ch in ("e", "f"):
+                        break
+                    if ch == "i":
+                        return True
+            idx += 1
+        return False
+    if cmd_name == "perl":
+        idx = 0
+        while idx < len(args):
+            a = args[idx]
+            if a == "--":
+                break
+            if a in ("-e", "-E", "-I", "-F"):
+                idx += 2
+                continue
+            if a.startswith("-") and not a.startswith("--") and len(a) >= 2:
+                for ch in a[1:]:
+                    if ch in ("e", "E", "I", "M", "m", "F", "d", "D", "x", "0"):
+                        break
+                    if ch == "i":
+                        return True
+            idx += 1
+        return False
+    if cmd_name in ("awk", "gawk", "mawk"):
+        def _is_awk_inplace(val: str) -> bool:
+            low_v = val.strip().lower()
+            return low_v in ("inplace", "inplace.awk") or low_v.endswith(("/inplace", "/inplace.awk"))
+
+        idx = 0
+        while idx < len(args):
+            a = args[idx]
+            if a == "--":
+                break
+            low = a.lower()
+            if low.startswith("-i") and len(a) > 2:
+                if _is_awk_inplace(a[2:]):
+                    return True
+                idx += 1
+                continue
+            if low.startswith("--include="):
+                if _is_awk_inplace(a.split("=", 1)[1]):
+                    return True
+                idx += 1
+                continue
+            if low in ("-i", "--include") and idx + 1 < len(args):
+                if _is_awk_inplace(args[idx + 1]):
+                    return True
+                idx += 2
+                continue
+            idx += 1
+        return False
+    return False
+
+
+def _strip_git_pathspec_magic(raw_path: str) -> tuple[str, bool]:
+    """Strip git pathspec magic prefixes (`:/`, `:(...)`) and return (clean_path, is_top)."""
+    s = raw_path.strip().strip("'\"")
+    is_top = False
+    while s.startswith(":"):
+        if s.startswith(":("):
+            end = s.find(")")
+            if end == -1:
+                break
+            magic_parts = [part.strip().lower() for part in s[2:end].split(",")]
+            if "top" in magic_parts:
+                is_top = True
+            s = s[end + 1:]
+        elif s.startswith(":/"):
+            is_top = True
+            s = s[2:]
+        else:
+            break
+    return s, is_top
+
+
+def _glob_protected_reason(
+    pattern: str, bases: list[Path], root: Path | None, is_sealed: bool,
+) -> str | None:
+    """Block glob patterns (e.g. `CHARTER.*`, `loom.*`, `.loom*`, `*.toml`) matching protected targets."""
+    if not any(ch in pattern for ch in "*?["):
+        return None
+    norm_pat = pattern.replace("\\", "/")
+    while norm_pat.startswith("./"):
+        norm_pat = norm_pat[2:]
+    pat_lower = norm_pat.lower()
+    is_abs = norm_pat.startswith("/")
+    parent_str = Path(norm_pat).parent.as_posix()
+    parent_has_glob = any(ch in parent_str for ch in "*?[")
+
+    seen_pairs: set[tuple[Path, Path]] = set()
+    candidates: list[tuple[Path, bool, Path]] = []
+
+    def _add_candidate(c_root: Path, c_sealed: bool, c_base: Path) -> None:
+        key = (c_root, c_base)
+        if key not in seen_pairs:
+            seen_pairs.add(key)
+            candidates.append((c_root, c_sealed, c_base))
+
+    for base in bases:
+        b_root = _find_thread_root(base)
+        if b_root is not None:
+            _add_candidate(b_root, (b_root / ".loom" / "seal.json").is_file(), base)
+        if parent_str and parent_str != "." and not parent_has_glob:
+            p_dir = _resolve_dir(parent_str, base)
+            p_root = _find_thread_root(p_dir)
+            if p_root is not None:
+                _add_candidate(p_root, (p_root / ".loom" / "seal.json").is_file(), base)
+    if root is not None:
+        for base in (bases or [root]):
+            _add_candidate(root, is_sealed, base)
+
+    for cand_root, cand_sealed, base in candidates:
+        rel_targets = [".loom", ".loom/seal.json", ".loom/cycles.jsonl"]
+        if cand_sealed:
+            rel_targets.extend(["charter.md", "loom.toml"])
+        abs_root_prefix = cand_root.as_posix().lower().rstrip("/") + "/"
+        resolved_abs_pat = ""
+        if parent_str and parent_str != "." and not parent_has_glob:
+            resolved_abs_pat = (_resolve_dir(parent_str, base) / Path(norm_pat).name).as_posix().lower()
+        for rel_name in rel_targets:
+            matched = False
+            if is_abs:
+                abs_target = f"{abs_root_prefix}{rel_name}"
+                matched = fnmatch.fnmatchcase(abs_target, pat_lower) or (
+                    bool(resolved_abs_pat) and fnmatch.fnmatchcase(abs_target, resolved_abs_pat)
+                )
+            elif base == cand_root:
+                matched = fnmatch.fnmatchcase(rel_name, pat_lower) or (
+                    pat_lower.startswith("**/") and fnmatch.fnmatchcase(rel_name, pat_lower[3:])
+                )
+            elif base.is_relative_to(cand_root):
+                sub_prefix = base.relative_to(cand_root).as_posix().lower()
+                rel_pat = posixpath.normpath(f"{sub_prefix}/{pat_lower}")
+                matched = fnmatch.fnmatchcase(rel_name, rel_pat) or (
+                    rel_pat.startswith("**/") and fnmatch.fnmatchcase(rel_name, rel_pat[3:])
+                )
+            elif cand_root.is_relative_to(base):
+                child_prefix = cand_root.relative_to(base).as_posix().lower() + "/"
+                child_target = f"{child_prefix}{rel_name}"
+                matched = fnmatch.fnmatchcase(child_target, pat_lower) or (
+                    pat_lower.startswith("**/") and fnmatch.fnmatchcase(rel_name, pat_lower[3:])
+                )
+            if not matched and resolved_abs_pat:
+                matched = fnmatch.fnmatchcase(f"{abs_root_prefix}{rel_name}", resolved_abs_pat)
+            if matched:
+                if rel_name.startswith(".loom"):
+                    return f"Loom guard: pattern `{pattern}` matches Loom-managed {rel_name}."
+                return (
+                    f"Loom guard: pattern `{pattern}` matches sealed {rel_name}. "
+                    "Only the researcher edits CHARTER.md or loom.toml (and then runs `loom seal`)."
+                )
+    return None
+
+
+def _git_path_protected_reason(
+    raw_path: str, bases: list[Path], root: Path | None, is_sealed: bool, *, protect_root: bool = True,
+) -> str | None:
+    clean_path, is_top = _strip_git_pathspec_magic(raw_path)
+    if not clean_path:
+        if is_top:
+            clean_path = "."
+        else:
+            return None
+    resolve_bases = list(bases)
+    if is_top:
+        for base in list(bases):
+            b_root = _find_thread_root(base)
+            if b_root is not None and b_root not in resolve_bases:
+                resolve_bases.append(b_root)
+        if root is not None and root not in resolve_bases:
+            resolve_bases.append(root)
+    for base in resolve_bases:
+        b_root = _find_thread_root(base) or root
+        b_sealed = (b_root / ".loom" / "seal.json").is_file() if b_root is not None else is_sealed
+        reason = _protected_reason(clean_path, base, b_root, b_sealed, protect_root=protect_root)
+        if reason:
+            return reason
+    return _glob_protected_reason(clean_path, resolve_bases, root, is_sealed)
+
+
+def _bases_in_sealed_scope(bases: list[Path], root: Path | None, is_sealed: bool) -> bool:
+    for base in bases:
+        b_root = _find_thread_root(base)
+        if b_root is not None and (b_root / ".loom" / "seal.json").is_file():
+            return True
+        if root is not None and is_sealed and root.is_relative_to(base):
+            return True
+    return False
+
+
+def _git_protected_reason(args: list[str], cwd: Path, root: Path | None, is_sealed: bool) -> str | None:
+    """Block destructive git commands that remove or overwrite sealed files or .loom/."""
+    git_cwd = cwd
+    raw_work_trees: list[tuple[str, Path]] = []
+    idx = 0
+    while idx < len(args):
+        a = args[idx]
+        if a == "--":
+            idx += 1
+            break
+        if a == "-C":
+            if idx + 1 < len(args):
+                git_cwd = _resolve_dir(args[idx + 1], git_cwd)
+            idx += 2
+            continue
+        if a.startswith("-C") and len(a) > 2:
+            git_cwd = _resolve_dir(a[2:], git_cwd)
+            idx += 1
+            continue
+        if a == "--work-tree":
+            if idx + 1 < len(args):
+                raw_work_trees.append((args[idx + 1], git_cwd))
+            idx += 2
+            continue
+        if a.startswith("--work-tree="):
+            raw_work_trees.append((a.split("=", 1)[1], git_cwd))
+            idx += 1
+            continue
+        if a in _GIT_GLOBAL_VALUE_FLAGS:
+            idx += 2
+            continue
+        if a.startswith("-"):
+            idx += 1
+            continue
+        break
+    if idx >= len(args):
+        return None
+
+    subcmd = args[idx].lower()
+    sub_args = args[idx + 1:]
+    check_bases = [git_cwd]
+    for raw_wt, seen_cwd in raw_work_trees:
+        for base in (seen_cwd, git_cwd):
+            wt_path = _resolve_dir(raw_wt, base)
+            if wt_path not in check_bases:
+                check_bases.append(wt_path)
+
+    if subcmd == "reset":
+        flags = sub_args[:sub_args.index("--")] if "--" in sub_args else sub_args
+        if ("--hard" in flags or "--merge" in flags) and _bases_in_sealed_scope(check_bases, root, is_sealed):
+            return (
+                "Loom guard: `git reset --hard/--merge` is blocked inside a sealed thread because "
+                "it can overwrite sealed CHARTER.md or loom.toml."
+            )
+        return None
+
+    if subcmd in ("rm", "mv"):
+        paths: list[str] = []
+        i = 0
+        after_dash = False
+        while i < len(sub_args):
+            a = sub_args[i]
+            if not after_dash and a == "--":
+                after_dash = True
+                i += 1
+                continue
+            if not after_dash and a.startswith("-"):
+                if a == "--pathspec-from-file":
+                    i += 2
+                else:
+                    i += 1
+                continue
+            paths.append(a)
+            i += 1
+        for p in paths:
+            reason = _git_path_protected_reason(p, check_bases, root, is_sealed, protect_root=True)
+            if reason:
+                return reason
+        return None
+
+    if subcmd in ("checkout", "switch"):
+        dash_idx = sub_args.index("--") if "--" in sub_args else len(sub_args)
+        flag_args = sub_args[:dash_idx]
+        is_forced = False
+        i = 0
+        while i < len(flag_args):
+            a = flag_args[i]
+            if a in ("-b", "-B", "-c", "-C", "--orphan", "--conflict", "--recurse-submodules", "--pathspec-from-file"):
+                i += 2
+                continue
+            if a in ("--force", "--discard-changes"):
+                is_forced = True
+            elif a.startswith("-") and not a.startswith("--"):
+                for ch in a[1:]:
+                    if ch in ("b", "B", "c", "C"):
+                        break
+                    if ch == "f":
+                        is_forced = True
+            i += 1
+        if is_forced and _bases_in_sealed_scope(check_bases, root, is_sealed):
+            return (
+                f"Loom guard: forced `git {subcmd} -f` is blocked inside a sealed thread because "
+                "it can overwrite sealed CHARTER.md or loom.toml."
+            )
+        if subcmd == "switch":
+            return None
+        if dash_idx < len(sub_args):
+            path_tokens = sub_args[dash_idx + 1:]
+        else:
+            path_tokens = []
+            i = 0
+            while i < len(sub_args):
+                a = sub_args[i]
+                if a in ("-b", "-B", "--orphan", "--conflict", "--recurse-submodules", "--pathspec-from-file"):
+                    i += 2
+                    continue
+                if a.startswith("-"):
+                    i += 1
+                    continue
+                path_tokens.append(a)
+                i += 1
+        for p in path_tokens:
+            reason = _git_path_protected_reason(p, check_bases, root, is_sealed, protect_root=True)
+            if reason:
+                return reason
+        return None
+
+    if subcmd == "restore":
+        paths = []
+        i = 0
+        after_dash = False
+        while i < len(sub_args):
+            a = sub_args[i]
+            if not after_dash and a == "--":
+                after_dash = True
+                i += 1
+                continue
+            if not after_dash and a in ("-s", "--source", "--conflict", "--pathspec-from-file"):
+                i += 2
+                continue
+            if not after_dash and a.startswith("-"):
+                i += 1
+                continue
+            paths.append(a)
+            i += 1
+        for p in paths:
+            reason = _git_path_protected_reason(p, check_bases, root, is_sealed, protect_root=True)
+            if reason:
+                return reason
+        return None
+
+    if subcmd == "clean":
+        paths = []
+        dry_run = False
+        i = 0
+        after_dash = False
+        while i < len(sub_args):
+            a = sub_args[i]
+            if not after_dash and a == "--":
+                after_dash = True
+                i += 1
+                continue
+            if not after_dash and a in ("-e", "--exclude"):
+                i += 2
+                continue
+            if not after_dash and a.startswith("-"):
+                if a == "--dry-run":
+                    dry_run = True
+                elif not a.startswith("--"):
+                    for ch in a[1:]:
+                        if ch == "e":
+                            break
+                        if ch == "n":
+                            dry_run = True
+                i += 1
+                continue
+            paths.append(a)
+            i += 1
+        if dry_run:
+            return None
+        if not paths:
+            return _git_path_protected_reason(".", check_bases, root, is_sealed, protect_root=True)
+        for p in paths:
+            reason = _git_path_protected_reason(p, check_bases, root, is_sealed, protect_root=True)
+            if reason:
+                return reason
+        return None
+
+    return None
+
+
 def _bash_protected_reason(command: str, cwd: Path, root: Path | None, is_sealed: bool) -> str | None:
     if not command.strip():
         return None
@@ -392,8 +1018,7 @@ def _bash_protected_reason(command: str, cwd: Path, root: Path | None, is_sealed
                 tokens = shlex.split(stage)
             except ValueError:
                 tokens = stage.split()
-            while tokens and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", tokens[0]):
-                tokens = tokens[1:]
+            tokens, stage_cwd = _unwrap_shell_wrappers(tokens, cur_cwd)
             if not tokens or _is_loom_cli_segment(tokens):
                 continue
             cmd_name = Path(tokens[0]).name.lower()
@@ -403,11 +1028,7 @@ def _bash_protected_reason(command: str, cwd: Path, root: Path | None, is_sealed
                 if not dest_arg:
                     cur_cwd = Path.home().resolve()
                 elif dest_arg != "-":
-                    try:
-                        cand = Path(dest_arg).expanduser()
-                        cur_cwd = (cand if cand.is_absolute() else cur_cwd / cand).resolve()
-                    except OSError:
-                        pass
+                    cur_cwd = _resolve_dir(dest_arg, cur_cwd)
                 continue
             if cmd_name in MUTATING_CMDS:
                 check_args = args
@@ -422,20 +1043,22 @@ def _bash_protected_reason(command: str, cwd: Path, root: Path | None, is_sealed
                         check_args = non_flags[-1:] if non_flags else []
                 protect_root = cmd_name in DESTRUCTIVE_DIR_CMDS
                 for arg in check_args:
-                    reason = _protected_reason(arg, cur_cwd, root, is_sealed, protect_root=protect_root)
+                    reason = _protected_reason(arg, stage_cwd, root, is_sealed, protect_root=protect_root)
                     if reason:
                         return reason
-            elif cmd_name in ("sed", "perl") and any(
-                a == "-i" or a.startswith("-i") for a in args
-            ):
+            elif _is_inplace_edit_cmd(cmd_name, args):
                 for arg in args:
-                    reason = _protected_reason(arg, cur_cwd, root, is_sealed)
+                    reason = _protected_reason(arg, stage_cwd, root, is_sealed)
                     if reason:
                         return reason
+            elif cmd_name == "git":
+                reason = _git_protected_reason(args, stage_cwd, root, is_sealed)
+                if reason:
+                    return reason
             elif cmd_name == "dd":
                 for arg in args:
                     if arg.startswith("of="):
-                        reason = _protected_reason(arg[3:], cur_cwd, root, is_sealed)
+                        reason = _protected_reason(arg[3:], stage_cwd, root, is_sealed)
                         if reason:
                             return reason
             elif cmd_name.startswith("python"):
@@ -447,7 +1070,7 @@ def _bash_protected_reason(command: str, cwd: Path, root: Path | None, is_sealed
                     code_str = "\n".join(segments[seg_idx + 1:])
                 if code_str and INLINE_WRITE_RE.search(code_str):
                     for literal in re.findall(r"['\"]([^'\"]+)['\"]", code_str):
-                        reason = _protected_reason(literal, cur_cwd, root, is_sealed)
+                        reason = _protected_reason(literal, stage_cwd, root, is_sealed)
                         if reason:
                             return reason
     return None
