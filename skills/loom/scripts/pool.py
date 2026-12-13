@@ -10,6 +10,7 @@ from __future__ import annotations
 import datetime as _dt
 import fcntl
 import json
+import math
 import os
 import random
 import re
@@ -56,7 +57,7 @@ def parse_gpu_spec(raw) -> str:
             return "pool:1"
         if low.startswith("pool:"):
             count_raw = low.split(":", 1)[1].strip()
-            if not count_raw.isdigit() or int(count_raw) < 1:
+            if not (count_raw.isascii() and count_raw.isdigit()) or int(count_raw) < 1:
                 raise PoolError(f"invalid GPU pool request {raw!r}: expected 'pool' or 'pool:N' with N >= 1")
             return f"pool:{int(count_raw)}"
         if low == "auto":
@@ -95,7 +96,7 @@ def pool_request_count(gpu_spec: str) -> int:
         return 1
     if low.startswith("pool:"):
         count_raw = low.split(":", 1)[1].strip()
-        if not count_raw.isdigit() or int(count_raw) < 1:
+        if not (count_raw.isascii() and count_raw.isdigit()) or int(count_raw) < 1:
             raise PoolError(f"invalid GPU pool request {gpu_spec!r}")
         return int(count_raw)
     return 0
@@ -146,6 +147,16 @@ def default_pool_dir(start: Path | None = None) -> Path:
             if candidate.is_dir():
                 return candidate
     return Path.home() / ".loom" / "gpus"
+
+
+def _finite_nonneg(val) -> float:
+    if isinstance(val, bool) or val is None:
+        return 0.0
+    try:
+        num = float(val)
+    except (ValueError, TypeError):
+        return 0.0
+    return num if math.isfinite(num) and num >= 0.0 else 0.0
 
 
 def _open_lockfile(path: Path):
@@ -251,9 +262,9 @@ class GpuPool:
         for gid in self.gpu_ids:
             info = by_id.get(gid)
             if info and not ignore_util:
-                busy = int(info.get("busy", 0))
-                total = float(info.get("total", 0) or 0)
-                used = float(info.get("used", 0) or 0)
+                busy = int(_finite_nonneg(info.get("busy", 0)))
+                total = _finite_nonneg(info.get("total", 0))
+                used = _finite_nonneg(info.get("used", 0))
                 if busy >= 80 or (total > 0 and used / total > 0.85):
                     continue
             eligible.append(gid)
@@ -262,9 +273,9 @@ class GpuPool:
             info = by_id.get(gid)
             if not info:
                 return (1, 50, 0.0, self.gpu_ids.index(gid))
-            busy = int(info.get("busy", 0))
-            total = float(info.get("total", 0) or 0)
-            used = float(info.get("used", 0) or 0)
+            busy = int(_finite_nonneg(info.get("busy", 0)))
+            total = _finite_nonneg(info.get("total", 0))
+            used = _finite_nonneg(info.get("used", 0))
             mem_ratio = (used / total) if total > 0 else 0.0
             idle_bucket = 0 if busy < 10 else 1
             return (idle_bucket, busy, mem_ratio, self.gpu_ids.index(gid))

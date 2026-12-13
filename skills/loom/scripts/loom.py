@@ -48,7 +48,7 @@ import time
 import tomllib
 from pathlib import Path
 
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 
 STORE = ".loom"
 
@@ -125,6 +125,8 @@ def load_toml(path: Path) -> dict:
         return tomllib.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         raise LoomError(f"file not found: {path}")
+    except (UnicodeDecodeError, OSError) as exc:
+        raise LoomError(f"{path} could not be read: {exc}")
     except tomllib.TOMLDecodeError as exc:
         raise LoomError(f"{path} is not valid TOML: {exc}")
 
@@ -399,25 +401,44 @@ def disk(path: Path) -> tuple[int, int]:
     return round(100 * (usage.total - usage.free) / usage.total), usage.free
 
 
+def _parse_gpu_metric(raw: str) -> float:
+    try:
+        val = float(raw)
+    except ValueError:
+        return 0.0
+    return val if math.isfinite(val) and val >= 0.0 else 0.0
+
+
 def gpus() -> list[dict]:
     tool = shutil.which("nvidia-smi")
     if not tool:
         return []
     try:
-        table = subprocess.run(
+        proc = subprocess.run(
             [tool, "--query-gpu=index,utilization.gpu,memory.used,memory.total",
              "--format=csv,noheader,nounits"],
-            capture_output=True, text=True, timeout=15).stdout
+            capture_output=True, text=True, timeout=15)
     except (OSError, subprocess.SubprocessError):
         return []
+    if proc.returncode != 0:
+        return []
     found = []
-    for line in table.splitlines():
+    for line in proc.stdout.splitlines():
         cells = [cell.strip() for cell in line.split(",")]
-        try:
-            found.append({"index": cells[0], "busy": int(float(cells[1])),
-                          "used": float(cells[2]) * 2 ** 20, "total": float(cells[3]) * 2 ** 20})
-        except (ValueError, IndexError):
+        if len(cells) < 4:
             continue
+        idx = cells[0]
+        if not idx or not _pool._valid_gpu_id(idx):
+            continue
+        busy = int(_parse_gpu_metric(cells[1]))
+        used_mib = _parse_gpu_metric(cells[2])
+        total_mib = _parse_gpu_metric(cells[3])
+        found.append({
+            "index": idx,
+            "busy": busy,
+            "used": used_mib * 2 ** 20,
+            "total": total_mib * 2 ** 20,
+        })
     return found
 
 
@@ -475,7 +496,12 @@ class Thread:
 
     def text(self, name: str) -> str:
         path = self.root / name
-        return path.read_text(encoding="utf-8") if path.is_file() else ""
+        if not path.is_file():
+            return ""
+        try:
+            return path.read_text(encoding="utf-8")
+        except (UnicodeDecodeError, OSError) as exc:
+            raise LoomError(f"{path} could not be read: {exc}")
 
     def config(self) -> dict:
         merged = {key: dict(value) if isinstance(value, dict) else list(value)
@@ -494,10 +520,21 @@ class Thread:
         if not path.is_file():
             return []
         try:
-            return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()
-                    if line.strip()]
-        except (OSError, json.JSONDecodeError) as exc:
+            raw_lines = path.read_text(encoding="utf-8").splitlines()
+        except (UnicodeDecodeError, OSError) as exc:
             raise LoomError(f"{path} is corrupted: {exc}")
+        records: list[dict] = []
+        for lineno, line in enumerate(raw_lines, 1):
+            if not line.strip():
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise LoomError(f"{path} is corrupted (line {lineno}): {exc}")
+            if not isinstance(obj, dict):
+                raise LoomError(f"{path} is corrupted (line {lineno}): expected JSON object")
+            records.append(obj)
+        return records
 
     def charter_hash(self) -> str:
         return hashlib.sha256(self.text(CHARTER).encode()).hexdigest()[:16]
@@ -510,8 +547,11 @@ class Thread:
         if not path.is_file():
             return "unsealed"
         try:
-            sha = json.loads(path.read_text(encoding="utf-8"))["sha"]
-        except (OSError, json.JSONDecodeError, KeyError, TypeError) as exc:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict) or not isinstance(data.get("sha"), str):
+                raise TypeError("seal.json must contain a string 'sha'")
+            sha = data["sha"]
+        except (UnicodeDecodeError, OSError, json.JSONDecodeError, KeyError, TypeError) as exc:
             raise LoomError(f"{path} is corrupted: {exc}")
         return "sealed" if sha == self.fingerprint() else "changed"
 
@@ -886,7 +926,7 @@ def _safe_int(value, default: int = 0) -> int:
         return value
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -1485,10 +1525,10 @@ def diff_snapshots(prev: dict, cur: dict, thread: Thread | None = None) -> dict:
 def format_diff(diff: dict | None) -> str:
     if not isinstance(diff, dict):
         return ""
-    a = int(diff.get("added", 0))
-    r = int(diff.get("removed", 0))
-    m = int(diff.get("modified", 0))
-    loc = int(diff.get("loc_delta", 0))
+    a = _safe_int(diff.get("added"), 0)
+    r = _safe_int(diff.get("removed"), 0)
+    m = _safe_int(diff.get("modified"), 0)
+    loc = _safe_int(diff.get("loc_delta"), 0)
     if a == 0 and r == 0 and m == 0 and loc == 0:
         return ""
     sign = "+" if loc >= 0 else ""
@@ -1595,15 +1635,19 @@ def auto_commit_cycle(
         has_head = False
         stage_repo_paths: list[str] = []
 
+        def _lit(paths: list[str]) -> list[str]:
+            return [f":(literal){p}" for p in paths]
+
         def _unstage(paths: list[str]) -> None:
             if not paths:
                 return
+            lit_paths = _lit(paths)
             if has_head:
-                res = _git(toplevel, ["reset", "-q", "--", *paths])
+                res = _git(toplevel, ["reset", "-q", "--", *lit_paths])
                 if res.returncode != 0:
                     _git(toplevel, ["reset", "-q"])
             else:
-                res = _git(toplevel, ["rm", "--cached", "-r", "--ignore-unmatch", "-q", "--", *paths])
+                res = _git(toplevel, ["rm", "--cached", "-r", "--ignore-unmatch", "-q", "--", *lit_paths])
                 if res.returncode != 0:
                     _git(toplevel, ["read-tree", "--empty"])
 
@@ -1656,7 +1700,7 @@ def auto_commit_cycle(
                     return (head_res.stdout.strip() if head_res.returncode == 0 else None), None
                 return None, None
 
-            add_res = _git(toplevel, ["add", "--", *stage_repo_paths])
+            add_res = _git(toplevel, ["add", "--", *_lit(stage_repo_paths)])
             if add_res.returncode != 0:
                 return None, f"auto_commit skipped: git add failed ({clip(add_res.stderr.strip(), 120)})"
             staged = True
@@ -2483,12 +2527,18 @@ def cmd_stop(args) -> int:
         thread = Thread(str(root))
         atomic_write(thread.store / "STOP", f"stopped at {now()}\n")
         live = running_info(thread)
-        if live and args.force and isinstance(live.get("pid"), int) and live["pid"] != os.getpid():
-            try:
-                os.kill(live["pid"], signal.SIGTERM)
-                print(f"{thread.root.name}: wrote .loom/STOP and sent SIGTERM to pid {live['pid']}.")
-            except OSError as exc:
-                print(f"{thread.root.name}: wrote .loom/STOP (could not signal pid {live['pid']}: {exc}).")
+        if live and args.force:
+            pid = live.get("pid")
+            if isinstance(pid, int) and not isinstance(pid, bool) and pid > 1 and pid != os.getpid():
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                    print(f"{thread.root.name}: wrote .loom/STOP and sent SIGTERM to pid {pid}.")
+                except OSError as exc:
+                    print(f"{thread.root.name}: wrote .loom/STOP (could not signal pid {pid}: {exc}).")
+            elif isinstance(pid, int) and not isinstance(pid, bool) and pid == os.getpid():
+                print(f"{thread.root.name}: wrote .loom/STOP (pid {pid} is current process; not signaling self).")
+            else:
+                print(f"{thread.root.name}: wrote .loom/STOP (ignored invalid runner pid {pid!r}).")
         elif live:
             print(f"{thread.root.name}: wrote .loom/STOP (pid {live.get('pid', '?')} will stop after "
                   "the current cycle).")

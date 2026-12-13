@@ -895,7 +895,13 @@ def cmd_answer(args, core) -> int:
     state_path = thread.root / core.STATE
     if state_path.is_symlink():
         raise OpsError(f"{core.STATE} must be a regular file, not a symlink")
-    if not state_path.is_file() or not state_path.read_text(encoding="utf-8").strip():
+    if not state_path.is_file():
+        raise OpsError(f"{core.STATE} is missing or empty; create it before running `loom answer`")
+    try:
+        initial_state_text = state_path.read_text(encoding="utf-8")
+    except (UnicodeDecodeError, OSError) as exc:
+        raise OpsError(f"{core.STATE} could not be read: {exc}") from exc
+    if not initial_state_text.strip():
         raise OpsError(f"{core.STATE} is missing or empty; create it before running `loom answer`")
 
     cycles = thread.cycles()
@@ -915,7 +921,10 @@ def cmd_answer(args, core) -> int:
             raise OpsError(
                 f"{core.CHARTER} is {sealed}; seal the thread with `loom seal` before running `loom answer`"
             )
-        state_text = state_path.read_text(encoding="utf-8") if state_path.is_file() else ""
+        try:
+            state_text = state_path.read_text(encoding="utf-8") if state_path.is_file() else ""
+        except (UnicodeDecodeError, OSError) as exc:
+            raise OpsError(f"{core.STATE} could not be read: {exc}") from exc
         if not state_text.strip():
             raise OpsError(f"{core.STATE} is missing or empty; create it before running `loom answer`")
 

@@ -15,7 +15,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 class TestV10ManifestAndDocs(unittest.TestCase):
     def test_plugin_manifest_is_1_0_0(self):
         plugin = json.loads((REPO_ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
-        self.assertEqual(plugin["version"], "1.0.0")
+        semver = tuple(int(p) for p in plugin["version"].split("."))
+        self.assertGreaterEqual(semver, (1, 0, 0))
 
     def test_readme_exact_title_all_six_figures_and_v10_highlights(self):
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
