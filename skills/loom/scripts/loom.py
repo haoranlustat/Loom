@@ -48,7 +48,7 @@ import time
 import tomllib
 from pathlib import Path
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 STORE = ".loom"
 
@@ -1455,8 +1455,11 @@ def run_verify_cmd(thread: Thread, config: dict) -> tuple[bool, str]:
     env["LOOM_ROOT"] = str(thread.root)
     env["LOOM_SCRATCH"] = str(thread.root / config["resources"]["scratch"])
     env["LOOM_IN_VERIFY"] = "1"
-    env.pop("LOOM_CYCLE_STARTED", None)
-    env.pop("LOOM_CYCLE_GPU", None)
+    for key in (
+        "LOOM_CYCLE_STARTED", "LOOM_CYCLE_GPU", "LOOM_CYCLE_MODE",
+        "LOOM_CYCLE_TOKENS_IN", "LOOM_CYCLE_TOKENS_OUT",
+    ):
+        env.pop(key, None)
     try:
         rc, output, timed_out = _agents._run_subprocess(
             cmd, thread.root, env,
@@ -2109,6 +2112,13 @@ def cmd_done(args) -> int:
                 if parsed_gpu and parsed_gpu.lower() != "none" \
                         and _pool.pool_request_count(parsed_gpu) == 0:
                     entry["gpu"] = parsed_gpu
+            for tok_env, tok_field in (
+                ("LOOM_CYCLE_TOKENS_IN", "tokens_in"),
+                ("LOOM_CYCLE_TOKENS_OUT", "tokens_out"),
+            ):
+                raw_tok = os.environ.get(tok_env, "").strip()
+                if raw_tok and raw_tok.isascii() and raw_tok.isdigit():
+                    entry[tok_field] = int(raw_tok)
             if config["cycle"].get("auto_commit"):
                 commit_sha, commit_warn = auto_commit_cycle(thread, config, number, kind, note)
                 if commit_sha:
@@ -2436,7 +2446,7 @@ def _read_log_tail(path: Path, max_bytes: int = 8192, max_lines: int = 10) -> li
     return lines[-max_lines:]
 
 
-def _spawn_background(thread: Thread, args) -> int:
+def _spawn_background(thread: Thread, args, *, note: str = "") -> int:
     log_path = thread.store / "run.log"
     thread.store.mkdir(parents=True, exist_ok=True)
     config = thread.config()
@@ -2467,6 +2477,7 @@ def _spawn_background(thread: Thread, args) -> int:
     for key in (
         "LOOM_THREAD", "LOOM_ROOT", "LOOM_SCRATCH", "LOOM_CYCLE_AGENT",
         "LOOM_GPU", "LOOM_IN_VERIFY", "LOOM_CYCLE_STARTED", "LOOM_CYCLE_GPU",
+        "LOOM_CYCLE_MODE", "LOOM_CYCLE_TOKENS_IN", "LOOM_CYCLE_TOKENS_OUT",
     ):
         child_env.pop(key, None)
     eff_gpu_raw = args.gpu if args.gpu is not None else config["resources"].get("gpu", "")
@@ -2492,6 +2503,8 @@ def _spawn_background(thread: Thread, args) -> int:
     while time.monotonic() < deadline:
         rc = proc.poll()
         if rc is not None:
+            if rc == 0 and note:
+                print(f"Started {thread.root.name}{note}.")
             for line in _read_log_tail(log_path):
                 print(line)
             return rc
@@ -2500,7 +2513,7 @@ def _spawn_background(thread: Thread, args) -> int:
             break
         time.sleep(0.05)
 
-    print(f"Started {thread.root.name} in background (pid {proc.pid}, log: {log_path}).")
+    print(f"Started {thread.root.name} in background (pid {proc.pid}, log: {log_path}){note}.")
     print("Watch with `loom watch` or `loom threads`, and stop cleanly with `loom stop`.")
     return 0
 
@@ -2576,6 +2589,101 @@ def _sleep_interruptible(seconds: float, stop_file: Path, deadline: float | None
     return None
 
 
+def _agent_readiness_tag(spec, *, bg: bool = False) -> str:
+    if spec.kind == "app":
+        return "unavailable (--bg unsupported)" if bg else "ready"
+    if spec.kind in ("cli", "raw"):
+        binary = spec.cmd[0] if spec.cmd else ""
+        if not binary or not shutil.which(binary):
+            return f"unavailable (missing {binary or 'binary'})"
+    elif spec.kind == "api":
+        has_key = bool(spec.api_key or (spec.api_key_env and os.environ.get(spec.api_key_env, "").strip()))
+        if not has_key and not _agents._is_local_url(spec.api_base):
+            return f"unavailable (missing {spec.api_key_env or 'API key'})"
+    rem, _ = _agents.cooldown_remaining(spec.provider)
+    if rem > 0:
+        return f"cooldown {int(math.ceil(rem))}s"
+    return "ready"
+
+
+def _cmd_run_dry_run(
+    thread: Thread,
+    config: dict,
+    args,
+    role_specs: dict[str, list],
+    gpu_spec: str,
+    pool_count: int,
+    gpu_pool_obj,
+) -> int:
+    report = inspect(thread)
+    cycles = thread.cycles()
+    mode = cycle_mode(thread, report)
+    next_n = len(cycles) + 1
+    is_static_gpu = bool(gpu_spec and gpu_spec.lower() != "none" and pool_count == 0)
+
+    print(f"Dry run  {thread.root.name} (cycle {next_n}, mode: {mode})")
+    print(f"Seal     {report['sealed']}")
+    budget_status = "ok" if not report["untidy"] else "; ".join(report["untidy"])
+    print(f"Budget   {budget_status} ({report['facts']})")
+
+    live = running_info(thread)
+    if live is not None:
+        print(f"Runner   active ({_format_runner_info(live)})")
+
+    for role in ("work", "stepback", "cleanup"):
+        chain = ", ".join(
+            f"{spec.label} [{_agent_readiness_tag(spec, bg=bool(args.bg))}]"
+            for spec in role_specs[role]
+        )
+        print(f"Agent    {role:<8} {chain}")
+
+    pool_dir = _pool.default_pool_dir(thread.root)
+    if gpu_pool_obj is not None:
+        leases = _pool.pool_status(pool_dir, gpu_pool_obj.gpu_ids)
+        free_cnt = sum(1 for h in leases.values() if h is None)
+        lease_parts = [
+            f"{gid}:{(h.get('thread') or 'busy') if h else 'free'}"
+            for gid, h in leases.items()
+        ]
+        print(
+            f"GPU      {gpu_spec} from [{','.join(gpu_pool_obj.gpu_ids)}] "
+            f"({free_cnt}/{len(gpu_pool_obj.gpu_ids)} free; {', '.join(lease_parts)})"
+        )
+    elif is_static_gpu:
+        static_ids = _pool.parse_gpu_pool_list(gpu_spec)
+        leases = _pool.pool_status(pool_dir, static_ids)
+        lease_parts = [
+            f"{gid}:{(h.get('thread') or 'busy') if h else 'free'}"
+            for gid, h in leases.items()
+        ]
+        print(f"GPU      static {gpu_spec} ({', '.join(lease_parts)})")
+    elif gpu_spec.lower() == "none":
+        print("GPU      none (CPU only)")
+    else:
+        print("GPU      default (unpinned)")
+
+    vc = config["cycle"].get("verify_cmd")
+    vc_str = (vc if isinstance(vc, str) else " ".join(vc)).strip() if vc else ""
+    ac = "on" if config["cycle"].get("auto_commit") else "off"
+    print(f"Gates    verify_cmd={vc_str or 'none'}, auto_commit={ac}")
+
+    blockers: list[str] = []
+    if report["sealed"] != "sealed":
+        blockers.append(report["blocking"][0])
+    if report["finished"] and cycles \
+            and (report["next_problem"] or next_step(thread) == cycles[-1].get("next")):
+        blockers.append("thread is already finished (unchanged ## Next)")
+    if report["disk"] >= report["stop_at"] and not config["resources"].get("auto_clean_scratch"):
+        blockers.append(f"disk is {report['disk']}% full (stop mark {report['stop_at']}%)")
+
+    if blockers:
+        for item in blockers:
+            print(f"Blocked  {item}")
+        return 1
+    print("Result   runnable (dry run; no locks acquired, no files written).")
+    return 0
+
+
 def cmd_run(args) -> int:
     if args.max_cycles < 1:
         raise LoomError("--max-cycles must be >= 1")
@@ -2590,7 +2698,8 @@ def cmd_run(args) -> int:
 
     thread = Thread(args.home)
     config = thread.config()
-    if thread.seal() != "sealed":
+    dry_run = bool(getattr(args, "dry_run", False))
+    if not dry_run and thread.seal() != "sealed":
         raise LoomError(inspect(thread)["blocking"][0])
 
     # Validate every reachable cycle role and GPU pool config up front before locks or --bg.
@@ -2599,14 +2708,18 @@ def cmd_run(args) -> int:
     initial_specs = role_specs.get(cycle_mode(thread), role_specs["work"])
     gpu_spec, pool_count, gpu_pool_obj, gpu_wait = _resolve_gpu_settings(thread, config, args)
 
+    if args.bg and any(all(spec.kind == "app" for spec in specs) for specs in role_specs.values()):
+        raise LoomError("`--agent app` is interactive and cannot be run with `--bg`")
+
+    if dry_run:
+        return _cmd_run_dry_run(thread, config, args, role_specs, gpu_spec, pool_count, gpu_pool_obj)
+
     is_static_gpu = bool(gpu_spec and gpu_spec.lower() != "none" and pool_count == 0)
 
     if args.bg:
         info = running_info(thread)
         if info is not None:
             raise LoomError(f"thread {thread.root.name} is already running ({_format_runner_info(info)})")
-        if any(all(spec.kind == "app" for spec in specs) for specs in role_specs.values()):
-            raise LoomError("`--agent app` is interactive and cannot be run with `--bg`")
         if is_static_gpu:
             static_ids = _pool.parse_gpu_pool_list(gpu_spec)
             cur_leases = _pool.pool_status(_pool.default_pool_dir(thread.root), static_ids)
@@ -2650,6 +2763,8 @@ def cmd_run(args) -> int:
     run_exit_code = 1
     run_stop_reason = ""
     write_last_run = False
+    run_tokens_in: int | None = None
+    run_tokens_out: int | None = None
 
     def finish(code: int, message: str) -> int:
         nonlocal run_exit_code, run_stop_reason
@@ -2847,7 +2962,10 @@ def cmd_run(args) -> int:
                     env["LOOM_ROOT"] = str(thread.root)
                     env["LOOM_SCRATCH"] = str(thread.root / config["resources"]["scratch"])
                     env["LOOM_CYCLE_AGENT"] = spec.label
+                    env["LOOM_CYCLE_MODE"] = mode
                     env["LOOM_CYCLE_STARTED"] = f"{time.time():.3f}"
+                    env.pop("LOOM_CYCLE_TOKENS_IN", None)
+                    env.pop("LOOM_CYCLE_TOKENS_OUT", None)
                     if cycle_gpu:
                         if cycle_gpu.lower() == "none":
                             env.pop("LOOM_GPU", None)
@@ -2881,6 +2999,12 @@ def cmd_run(args) -> int:
                         cycle_closed=lambda: len(thread.cycles()) > before,
                     )
                     elapsed = int(round(time.monotonic() - t0))
+                    if isinstance(result.tokens_in, int) and not isinstance(result.tokens_in, bool) \
+                            and result.tokens_in >= 0:
+                        run_tokens_in = (run_tokens_in or 0) + result.tokens_in
+                    if isinstance(result.tokens_out, int) and not isinstance(result.tokens_out, bool) \
+                            and result.tokens_out >= 0:
+                        run_tokens_out = (run_tokens_out or 0) + result.tokens_out
 
                     if result.stopped:
                         return finish(0, f"stopped: {result.reason or 'stopped by you'}.")
@@ -3011,7 +3135,7 @@ def cmd_run(args) -> int:
                 final_cycles_n = len(thread.cycles())
             except LoomError:
                 final_cycles_n = last_known_cycles_n
-            _save_last_run(thread, {
+            last_run_record = {
                 "ts": now(),
                 "exit_code": run_exit_code,
                 "reason": clip(flat(run_stop_reason), 240),
@@ -3020,7 +3144,12 @@ def cmd_run(args) -> int:
                 "last_cycle_n": final_cycles_n,
                 "agent": last_agent_label,
                 "elapsed_seconds": round(max(0.0, time.monotonic() - started), 3),
-            })
+            }
+            if run_tokens_in is not None:
+                last_run_record["tokens_in"] = run_tokens_in
+            if run_tokens_out is not None:
+                last_run_record["tokens_out"] = run_tokens_out
+            _save_last_run(thread, last_run_record)
         if static_lease is not None:
             static_lease.release()
         lock.release()
@@ -3126,13 +3255,22 @@ def cmd_up(args) -> int:
                 raise LoomError("`--agent app` is interactive and cannot be run via `loom up`")
             gpu_spec, _, _, _ = _resolve_gpu_settings(thread, config, thread_args)
 
+            last_run = load_last_run(thread)
+            restart_note = ""
+            if is_last_run_failed(last_run, cycles, finished=report["finished"]):
+                fail_rc = _safe_int(last_run.get("exit_code"), 1)
+                restart_note = f" (restarting after exit {fail_rc})"
+
             if args.dry_run:
                 gpu_label = gpu_spec or "default"
-                print(f"{thread.root.name}: would start (agent {role_specs['work'][0].label}, gpu {gpu_label})")
+                print(
+                    f"{thread.root.name}: would start (agent {role_specs['work'][0].label}, "
+                    f"gpu {gpu_label}){restart_note}"
+                )
                 started += 1
                 continue
 
-            rc = _spawn_background(thread, thread_args)
+            rc = _spawn_background(thread, thread_args, note=restart_note)
             if rc == 0:
                 started += 1
             else:
@@ -3466,6 +3604,8 @@ def main(argv=None) -> int:
                          help="max seconds per cycle attempt (default from loom.toml; 0 = unlimited)")
     command.add_argument("--bg", action="store_true",
                          help="run in the background and log output to .loom/run.log")
+    command.add_argument("--dry-run", action="store_true",
+                         help="print resolved pre-flight plan (mode, agents, GPUs, blockers) without running")
     command.add_argument("cmd", nargs=argparse.REMAINDER,
                          help="optional raw command after -- (prompt is added as the last "
                               "argument, or replaces {prompt})")

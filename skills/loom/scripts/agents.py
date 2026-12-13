@@ -61,11 +61,11 @@ CLI_PRESETS: dict[str, tuple[str, list[str], str, str]] = {
         "-m",
         "stdin_dash",
     ),
-    "agy": ("agy", ["-p"], "--model", "arg"),
-    "antigravity": ("agy", ["-p"], "--model", "arg"),
-    "grok": ("grok", ["-p"], "--model", "arg"),
-    "dsh": ("dsh", ["-p"], "--model", "arg"),
-    "deepseek-harness": ("dsh", ["-p"], "--model", "arg"),
+    "agy": ("agy", ["--mode", "accept-edits", "-p", "{prompt}"], "--model", "placeholder"),
+    "antigravity": ("agy", ["--mode", "accept-edits", "-p", "{prompt}"], "--model", "placeholder"),
+    "grok": ("grok", ["-p", "{prompt}"], "--model", "placeholder"),
+    "dsh": ("dsh", ["-p", "{prompt}"], "--model", "placeholder"),
+    "deepseek-harness": ("dsh", ["-p", "{prompt}"], "--model", "placeholder"),
 }
 
 # Built-in zero-dependency direct API presets: name -> (env_key, base_url, default_model, style)
@@ -92,11 +92,15 @@ MAX_OUTPUT_CHARS = 16384
 MAX_CLI_TAIL_CHARS = 8192
 DEFAULT_MAX_CAPTURE_BYTES = 64 * 1024
 DEFAULT_API_TURNS = 24
+DEFAULT_ANTHROPIC_MAX_TOKENS = 8192
+TRANSIENT_HTTP_CODES = {500, 502, 504}
+DEFAULT_API_RETRY_BACKOFFS = (0.5, 1.5)
 BASE_COOLDOWN_SECONDS = 30.0
 MIN_COOLDOWN_SECONDS = 1.0
 MAX_COOLDOWN_SECONDS = 600.0
 PROTECTED_FILES = {"CHARTER.md", "loom.toml"}
 PROTECTED_FILES_LOWER = {name.lower() for name in PROTECTED_FILES}
+PROSE_EXTENSIONS = {".txt", ".md", ".rst"}
 POSIX_SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
 
 RATE_LIMIT_RE = re.compile(
@@ -133,6 +137,7 @@ class AgentSpec:
     api_key: str = ""
     api_style: str = "openai"  # "openai" | "anthropic"
     max_turns: int = DEFAULT_API_TURNS
+    max_tokens: int | None = None
 
 
 @dataclass
@@ -143,6 +148,8 @@ class RunResult:
     stopped: bool = False      # user requested stop (e.g. GUI app handoff)
     rate_limited: bool = False
     retry_after: float | None = None
+    tokens_in: int | None = None
+    tokens_out: int | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -566,6 +573,11 @@ def _from_alias_table(name: str, entry: dict, model_override: str | None) -> Age
         raw_turns = entry.get("max_turns", DEFAULT_API_TURNS)
         if isinstance(raw_turns, bool) or not isinstance(raw_turns, int) or raw_turns < 1:
             raise AgentError(f"agent alias {name!r}: `max_turns` must be an integer >= 1")
+        raw_max_tokens = entry.get("max_tokens")
+        if raw_max_tokens is not None and (
+            isinstance(raw_max_tokens, bool) or not isinstance(raw_max_tokens, int) or raw_max_tokens < 1
+        ):
+            raise AgentError(f"agent alias {name!r}: `max_tokens` must be an integer >= 1")
         explicit_provider = str(entry.get("provider") or "").strip().lower()
         host = (urllib.parse.urlparse(api_base).hostname or name).lower()
         provider = explicit_provider or f"api:{host}"
@@ -579,6 +591,7 @@ def _from_alias_table(name: str, entry: dict, model_override: str | None) -> Age
             api_key=str(entry.get("api_key") or ""),
             api_style=style,
             max_turns=raw_turns,
+            max_tokens=raw_max_tokens,
         )
     raise AgentError(f"agent alias {name!r} must set `cmd` or `api_base`/`model`")
 
@@ -1263,6 +1276,52 @@ def _exec_tool(name: str, args: dict, cwd: Path, env: dict[str, str],
             content = args.get("content")
             if not isinstance(content, str):
                 return "error: content must be a string"
+            if env.get("LOOM_CYCLE_MODE") == "stepback" and rel.lower() != "state.md":
+                in_scratch = False
+                scratch_env = (env.get("LOOM_SCRATCH") or "").strip()
+                raw_scratch = (
+                    (Path(scratch_env).expanduser()
+                     if Path(scratch_env).expanduser().is_absolute()
+                     else root_resolved / Path(scratch_env).expanduser())
+                    if scratch_env else (root_resolved / "scratch")
+                )
+                try:
+                    # Reject symlinked scratch directory (or symlinked ancestor under thread root)
+                    # so a symlink scratch -> src cannot bypass the stepback code guard.
+                    scratch_dir = raw_scratch.resolve()
+                    has_symlink = raw_scratch.is_symlink()
+                    if not has_symlink and scratch_dir.is_relative_to(root_resolved) \
+                            and scratch_dir != root_resolved:
+                        rel_scratch = scratch_dir.relative_to(root_resolved)
+                        cur_check = root_resolved
+                        for part in rel_scratch.parts:
+                            cur_check = cur_check / part
+                            if cur_check.is_symlink():
+                                has_symlink = True
+                                break
+                    if not has_symlink and scratch_dir.is_relative_to(root_resolved) \
+                            and scratch_dir != root_resolved \
+                            and target.is_relative_to(scratch_dir):
+                        in_scratch = True
+                except OSError:
+                    pass
+                existing_shebang = False
+                if target.is_file() and not target.is_symlink():
+                    try:
+                        existing_shebang = target.read_bytes()[:64].startswith(b"#!")
+                    except OSError:
+                        pass
+                is_plain_prose = (
+                    Path(rel).name.lower() != "cmakelists.txt"
+                    and Path(rel).suffix.lower() in PROSE_EXTENSIONS
+                    and not content.startswith("#!")
+                    and not existing_shebang
+                )
+                if not in_scratch and not is_plain_prose:
+                    return (
+                        f"error: this cycle is a step back; no code edits allowed ({rel}); "
+                        "update STATE.md and close with `loom done stepback`."
+                    )
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(content, encoding="utf-8")
             return f"wrote {rel} ({len(content)} chars)"
@@ -1290,28 +1349,91 @@ def _is_local_url(url: str) -> bool:
     return host in ("localhost", "127.0.0.1", "::1")
 
 
+def _retry_backoff(attempt: int) -> float:
+    raw = os.environ.get("LOOM_API_RETRY_DELAY", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if math.isfinite(val) and val >= 0:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_API_RETRY_BACKOFFS[min(attempt, len(DEFAULT_API_RETRY_BACKOFFS) - 1)]
+
+
+def _nonneg_int(val) -> int | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int):
+        return val if val >= 0 else None
+    if isinstance(val, float) and math.isfinite(val) and val >= 0 and val.is_integer():
+        return int(val)
+    return None
+
+
+def _accumulate_usage(
+    usage,
+    in_key: str,
+    out_key: str,
+    totals: list[int | None],
+) -> None:
+    if not isinstance(usage, dict):
+        return
+    tin = _nonneg_int(usage.get(in_key))
+    tout = _nonneg_int(usage.get(out_key))
+    if tin is not None:
+        totals[0] = (totals[0] or 0) + tin
+    if tout is not None:
+        totals[1] = (totals[1] or 0) + tout
+
+
 def _http_post_json(url: str, payload: dict, headers: dict[str, str], timeout: float) -> dict:
     data = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(url, data=data, headers=headers, method="POST")
     # Never route loopback requests (Ollama, vLLM, local mocks) through HTTP_PROXY.
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({})) \
         if _is_local_url(url) else urllib.request.build_opener()
-    try:
-        with opener.open(req, timeout=max(1.0, timeout)) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        body = ""
+    budget = max(1.0, float(timeout))
+    deadline = time.monotonic() + budget
+    max_retries = len(DEFAULT_API_RETRY_BACKOFFS)
+
+    for attempt in range(max_retries + 1):
+        req_timeout = budget if attempt == 0 else max(0.5, deadline - time.monotonic())
+        req = urllib.request.Request(url, data=data, headers=headers, method="POST")
         try:
-            body = exc.read().decode("utf-8", errors="replace").strip()[:240]
-        except OSError:
-            pass
-        msg = f"HTTP {exc.code}: {body or exc.reason}"
-        if exc.code in (429, 503, 529) or is_rate_limit_error(msg):
-            retry_header = exc.headers.get("Retry-After") if exc.headers else None
-            raise RateLimitError(msg, retry_after=parse_retry_after(retry_header)) from exc
-        raise AgentError(msg) from exc
-    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
-        raise AgentError(f"request failed: {exc}") from exc
+            with opener.open(req, timeout=req_timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            body = ""
+            try:
+                body = exc.read().decode("utf-8", errors="replace").strip()[:240]
+            except OSError:
+                pass
+            msg = f"HTTP {exc.code}: {body or exc.reason}"
+            if exc.code in (429, 503, 529) or is_rate_limit_error(msg):
+                retry_header = exc.headers.get("Retry-After") if exc.headers else None
+                raise RateLimitError(msg, retry_after=parse_retry_after(retry_header)) from exc
+            if exc.code in TRANSIENT_HTTP_CODES and attempt < max_retries:
+                rem_after = deadline - time.monotonic()
+                delay = _retry_backoff(attempt)
+                min_after_sleep = 0.5 if delay > 0 else 0.0
+                if rem_after > delay and (rem_after - delay) >= min_after_sleep:
+                    if delay > 0:
+                        time.sleep(delay)
+                    continue
+            raise AgentError(msg) from exc
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+            if attempt < max_retries:
+                rem_after = deadline - time.monotonic()
+                delay = _retry_backoff(attempt)
+                min_after_sleep = 0.5 if delay > 0 else 0.0
+                if rem_after > delay and (rem_after - delay) >= min_after_sleep:
+                    if delay > 0:
+                        time.sleep(delay)
+                    continue
+            raise AgentError(f"request failed: {exc}") from exc
+        except (OSError, json.JSONDecodeError) as exc:
+            raise AgentError(f"request failed: {exc}") from exc
+    raise AgentError("request failed: exhausted retries")
 
 
 def _run_api(
@@ -1368,28 +1490,49 @@ def _loop_openai(
         headers["Authorization"] = f"Bearer {api_key}"
     tools = [{"type": "function", "function": t} for t in TOOL_DEFS]
     messages: list[dict] = [{"role": "user", "content": prompt}]
+    totals: list[int | None] = [None, None]
+    tool_env = dict(env)
+    tool_env.pop("LOOM_CYCLE_TOKENS_IN", None)
+    tool_env.pop("LOOM_CYCLE_TOKENS_OUT", None)
 
     for _ in range(spec.max_turns):
         if deadline is not None and time.monotonic() >= deadline:
-            return RunResult(ok=False, reason=f"{spec.label} timed out")
+            return RunResult(
+                ok=False, reason=f"{spec.label} timed out",
+                tokens_in=totals[0], tokens_out=totals[1],
+            )
         try:
+            req_payload: dict = {"model": spec.api_model, "messages": messages, "tools": tools}
+            if spec.max_tokens is not None:
+                req_payload["max_tokens"] = spec.max_tokens
             data = _http_post_json(
                 url,
-                {"model": spec.api_model, "messages": messages, "tools": tools},
+                req_payload,
                 headers,
                 min(180.0, remaining()),
             )
             if isinstance(data, dict) and data.get("error"):
                 raise AgentError(str(data["error"])[:240])
+            if isinstance(data, dict):
+                _accumulate_usage(data.get("usage"), "prompt_tokens", "completion_tokens", totals)
             msg = data["choices"][0]["message"]
         except RateLimitError as exc:
             return RunResult(
                 ok=False, reason=f"{spec.label}: {exc}",
                 rate_limited=True, retry_after=exc.retry_after,
+                tokens_in=totals[0], tokens_out=totals[1],
             )
         except (AgentError, KeyError, IndexError, TypeError) as exc:
             msg = f"{spec.label}: {exc}"
-            return RunResult(ok=False, reason=msg, rate_limited=is_rate_limit_error(msg))
+            return RunResult(
+                ok=False, reason=msg, rate_limited=is_rate_limit_error(msg),
+                tokens_in=totals[0], tokens_out=totals[1],
+            )
+
+        if totals[0] is not None:
+            tool_env["LOOM_CYCLE_TOKENS_IN"] = str(totals[0])
+        if totals[1] is not None:
+            tool_env["LOOM_CYCLE_TOKENS_OUT"] = str(totals[1])
 
         tool_calls = msg.get("tool_calls") or []
         assistant_entry: dict = {"role": "assistant", "content": msg.get("content") or ""}
@@ -1402,11 +1545,14 @@ def _loop_openai(
         if not tool_calls:
             if msg.get("content"):
                 print(str(msg["content"]).strip(), flush=True)
-            return RunResult(ok=True)
+            return RunResult(ok=True, tokens_in=totals[0], tokens_out=totals[1])
 
         for call in tool_calls:
             if deadline is not None and time.monotonic() >= deadline:
-                return RunResult(ok=False, reason=f"{spec.label} timed out")
+                return RunResult(
+                    ok=False, reason=f"{spec.label} timed out",
+                    tokens_in=totals[0], tokens_out=totals[1],
+                )
             if not isinstance(call, dict):
                 continue
             fn = call.get("function") if isinstance(call.get("function"), dict) else {}
@@ -1424,7 +1570,7 @@ def _loop_openai(
                 if not isinstance(parsed, dict):
                     raise ValueError("tool arguments must be a JSON object")
                 result = _exec_tool(
-                    name, parsed, cwd, env, min(300.0, remaining()), track_pgids=spawned_pgids,
+                    name, parsed, cwd, tool_env, min(300.0, remaining()), track_pgids=spawned_pgids,
                 )
             except (json.JSONDecodeError, ValueError, TypeError) as exc:
                 result = f"error: invalid tool arguments: {exc}"
@@ -1434,9 +1580,12 @@ def _loop_openai(
                 "content": result,
             })
             if cycle_closed():
-                return RunResult(ok=True)
+                return RunResult(ok=True, tokens_in=totals[0], tokens_out=totals[1])
 
-    return RunResult(ok=False, reason=f"{spec.label} reached max turns ({spec.max_turns})")
+    return RunResult(
+        ok=False, reason=f"{spec.label} reached max turns ({spec.max_turns})",
+        tokens_in=totals[0], tokens_out=totals[1],
+    )
 
 
 def _loop_anthropic(
@@ -1462,19 +1611,29 @@ def _loop_anthropic(
         for t in TOOL_DEFS
     ]
     messages: list[dict] = [{"role": "user", "content": prompt}]
+    max_tokens = spec.max_tokens if spec.max_tokens is not None else DEFAULT_ANTHROPIC_MAX_TOKENS
+    totals: list[int | None] = [None, None]
+    tool_env = dict(env)
+    tool_env.pop("LOOM_CYCLE_TOKENS_IN", None)
+    tool_env.pop("LOOM_CYCLE_TOKENS_OUT", None)
 
     for _ in range(spec.max_turns):
         if deadline is not None and time.monotonic() >= deadline:
-            return RunResult(ok=False, reason=f"{spec.label} timed out")
+            return RunResult(
+                ok=False, reason=f"{spec.label} timed out",
+                tokens_in=totals[0], tokens_out=totals[1],
+            )
         try:
             data = _http_post_json(
                 url,
-                {"model": spec.api_model, "max_tokens": 4096, "messages": messages, "tools": tools},
+                {"model": spec.api_model, "max_tokens": max_tokens, "messages": messages, "tools": tools},
                 headers,
                 min(180.0, remaining()),
             )
             if isinstance(data, dict) and data.get("error"):
                 raise AgentError(str(data["error"])[:240])
+            if isinstance(data, dict):
+                _accumulate_usage(data.get("usage"), "input_tokens", "output_tokens", totals)
             blocks = data.get("content") or []
             if not isinstance(blocks, list):
                 raise ValueError("missing content blocks")
@@ -1482,10 +1641,19 @@ def _loop_anthropic(
             return RunResult(
                 ok=False, reason=f"{spec.label}: {exc}",
                 rate_limited=True, retry_after=exc.retry_after,
+                tokens_in=totals[0], tokens_out=totals[1],
             )
         except (AgentError, ValueError, TypeError) as exc:
             msg = f"{spec.label}: {exc}"
-            return RunResult(ok=False, reason=msg, rate_limited=is_rate_limit_error(msg))
+            return RunResult(
+                ok=False, reason=msg, rate_limited=is_rate_limit_error(msg),
+                tokens_in=totals[0], tokens_out=totals[1],
+            )
+
+        if totals[0] is not None:
+            tool_env["LOOM_CYCLE_TOKENS_IN"] = str(totals[0])
+        if totals[1] is not None:
+            tool_env["LOOM_CYCLE_TOKENS_OUT"] = str(totals[1])
 
         messages.append({"role": "assistant", "content": blocks})
         uses = [b for b in blocks if isinstance(b, dict) and b.get("type") == "tool_use"]
@@ -1494,15 +1662,18 @@ def _loop_anthropic(
                      if isinstance(b, dict) and b.get("type") == "text" and b.get("text")]
             if texts:
                 print("\n".join(texts), flush=True)
-            return RunResult(ok=True)
+            return RunResult(ok=True, tokens_in=totals[0], tokens_out=totals[1])
 
         results = []
         for block in uses:
             if deadline is not None and time.monotonic() >= deadline:
-                return RunResult(ok=False, reason=f"{spec.label} timed out")
+                return RunResult(
+                    ok=False, reason=f"{spec.label} timed out",
+                    tokens_in=totals[0], tokens_out=totals[1],
+                )
             args = block.get("input") if isinstance(block.get("input"), dict) else {}
             output = _exec_tool(
-                str(block.get("name", "")), args, cwd, env,
+                str(block.get("name", "")), args, cwd, tool_env,
                 min(300.0, remaining()), track_pgids=spawned_pgids,
             )
             results.append({
@@ -1511,10 +1682,13 @@ def _loop_anthropic(
                 "content": output,
             })
             if cycle_closed():
-                return RunResult(ok=True)
+                return RunResult(ok=True, tokens_in=totals[0], tokens_out=totals[1])
         messages.append({"role": "user", "content": results})
 
-    return RunResult(ok=False, reason=f"{spec.label} reached max turns ({spec.max_turns})")
+    return RunResult(
+        ok=False, reason=f"{spec.label} reached max turns ({spec.max_turns})",
+        tokens_in=totals[0], tokens_out=totals[1],
+    )
 
 
 def invoke(

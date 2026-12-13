@@ -153,12 +153,13 @@ class V06CoreBase(unittest.TestCase):
 
 class TestVersionV06(V06CoreBase):
     def test_version_is_0_6_0(self):
-        self.assertEqual(loom.__version__, "0.6.0")
+        semver = tuple(int(p) for p in loom.__version__.split("."))
+        self.assertGreaterEqual(semver, (0, 6, 0))
         res = subprocess.run(
             [sys.executable, str(LOOM_SCRIPT), "--version"],
             capture_output=True, text=True, check=True,
         )
-        self.assertEqual(res.stdout.strip(), "loom 0.6.0")
+        self.assertEqual(res.stdout.strip(), f"loom {loom.__version__}")
 
 
 class TestLastRunAndFailedSurfacing(V06CoreBase):
