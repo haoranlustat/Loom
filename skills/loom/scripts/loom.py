@@ -33,6 +33,7 @@ import difflib
 import fcntl
 import hashlib
 import importlib.util
+import io
 import json
 import math
 import os
@@ -47,7 +48,7 @@ import time
 import tomllib
 from pathlib import Path
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 STORE = ".loom"
 
@@ -75,6 +76,30 @@ _agents = _load_sibling("agents")
 _claims = _load_sibling("claims")
 _pool = _load_sibling("pool")
 _hooks = _load_sibling("hooks")
+_ops = _load_sibling("ops") if (Path(__file__).resolve().parent / "ops.py").is_file() else None
+
+
+class _SelfModule:
+    """Live proxy to this module's globals even when loaded without sys.modules registration."""
+
+    def __getattr__(self, name: str):
+        g = globals()
+        if name in g:
+            return g[name]
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+    def __setattr__(self, name: str, value) -> None:
+        globals()[name] = value
+
+    def __dir__(self) -> list[str]:
+        return sorted(globals())
+
+
+def _self_module():
+    mod = sys.modules.get(__name__)
+    if mod is not None and getattr(mod, "__dict__", None) is globals():
+        return mod
+    return _SelfModule()
 
 # Re-exported helpers for callers and tests that import loom.py directly.
 grounded = _claims.grounded
@@ -106,7 +131,7 @@ def load_toml(path: Path) -> dict:
 
 def atomic_write(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}"
+    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
     try:
         with tmp.open("w", encoding="utf-8") as handle:
             handle.write(text)
@@ -177,6 +202,7 @@ DEFAULTS = {
         "gpu_pool": "",
         "gpu_wait_seconds": 0,
         "auto_clean_scratch": False,
+        "log_max_mb": 5,
     },
     "agents": {},
     "ignore": ["data", "results", "checkpoints", "wandb", "venv", "node_modules"],
@@ -236,6 +262,7 @@ scratch = "scratch" # temporary files go here and may be deleted at any time
 # gpu = "0"         # optional: pin GPU ("0", "0,1", "none") or lease dynamically ("pool", "pool:2")
 # gpu_pool = "0,1,2,3"  # optional: candidate GPUs for dynamic pool leasing (default: auto-detect)
 # auto_clean_scratch = false  # set true to auto-empty scratch/ if disk or thread_gb hits limit
+# log_max_mb = 5    # optional: rotate .loom/run.log above this size in MB (0 = disabled)
 
 # Optional per-role agent defaults (always overridable by CLI `--agent`).
 # [agents]
@@ -576,6 +603,7 @@ def _validate_config(config: dict) -> None:
         raise LoomError(f"{CONFIG}: resources.disk_stop_at must be >= resources.disk_clean_at")
     _req_num("resources", "thread_gb", resources.get("thread_gb"), 0)
     _req_num("resources", "gpu_wait_seconds", resources.get("gpu_wait_seconds", 0), 0)
+    _req_num("resources", "log_max_mb", resources.get("log_max_mb", 5), 0)
     if not isinstance(resources.get("auto_clean_scratch"), bool):
         raise LoomError(f"{CONFIG}: resources.auto_clean_scratch must be true or false")
     gpu_val = resources.get("gpu", "")
@@ -754,6 +782,7 @@ def clean_scratch(thread: Thread) -> int:
 MAX_TEXT_SNAPSHOT_BYTES = 2 * 1024 * 1024  # 2 MiB cap for line counting
 MAX_CACHE_BYTES = 256 * 1024               # 256 KiB cap for difflib text cache
 MAX_IGNORED_SCAN_ENTRIES = 10000           # entry cap when sizing ignored folders
+MAX_NOTE_CHARS = 500                       # cap cycle notes to keep cycles.jsonl & briefs compact
 SPACE_REDUCTIONS = {
     "smaller code",
     "smaller scratch/",
@@ -1082,7 +1111,42 @@ def _prune_snapshot_cache(thread: Thread, snap: dict) -> None:
             cached.unlink(missing_ok=True)
 
 
+def _cache_snapshot_texts(thread: Thread, snap: dict) -> None:
+    cache_dir = thread.store / "snapshot_cache"
+    for rel_str, meta in snap.get("files", {}).items():
+        if not isinstance(meta, dict):
+            continue
+        sha = meta.get("sha256")
+        size = meta.get("bytes")
+        if not sha or sha == "unreadable" or meta.get("lines") is None:
+            continue
+        if not isinstance(size, int) or size > MAX_CACHE_BYTES:
+            continue
+        cache_path = cache_dir / f"{sha}.txt"
+        if cache_path.is_file():
+            continue
+        full = thread.root / rel_str
+        if full.is_symlink() or not full.is_file():
+            continue
+        try:
+            if full.lstat().st_size > MAX_CACHE_BYTES:
+                continue
+            raw = full.read_bytes()
+        except OSError:
+            continue
+        if b"\x00" in raw[:4096]:
+            continue
+        if hashlib.sha256(raw).hexdigest() != sha:
+            continue
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        atomic_write(cache_path, text)
+
+
 def save_snapshot(thread: Thread, snap: dict) -> None:
+    _cache_snapshot_texts(thread, snap)
     atomic_write(thread.store / "snapshot.json", json.dumps(snap, ensure_ascii=False) + "\n")
     _prune_snapshot_cache(thread, snap)
 
@@ -1143,6 +1207,27 @@ def diff_snapshots(prev: dict, cur: dict, thread: Thread | None = None) -> dict:
                 return None
         return None
 
+    def _live_lines(rel_path: str, expected_sha: str | None) -> list[str] | None:
+        if thread is None or not expected_sha or expected_sha == "unreadable":
+            return None
+        full = thread.root / rel_path
+        if full.is_symlink() or not full.is_file():
+            return None
+        try:
+            if full.lstat().st_size > MAX_CACHE_BYTES:
+                return None
+            raw = full.read_bytes()
+        except OSError:
+            return None
+        if b"\x00" in raw[:4096]:
+            return None
+        if hashlib.sha256(raw).hexdigest() != expected_sha:
+            return None
+        try:
+            return raw.decode("utf-8").splitlines()
+        except UnicodeDecodeError:
+            return None
+
     lines_added = 0
     lines_deleted = 0
     for p in added_paths:
@@ -1156,6 +1241,8 @@ def diff_snapshots(prev: dict, cur: dict, thread: Thread | None = None) -> dict:
     for p in modified_paths:
         old_lines = _cached_lines(pf[p].get("sha256"))
         new_lines = _cached_lines(cf[p].get("sha256"))
+        if new_lines is None:
+            new_lines = _live_lines(p, cf[p].get("sha256"))
         if old_lines is not None and new_lines is not None:
             sm = difflib.SequenceMatcher(None, old_lines, new_lines)
             for tag, i1, i2, j1, j2 in sm.get_opcodes():
@@ -1480,10 +1567,16 @@ def inspect(thread: Thread) -> dict:
     next_problem = None
     if not state.strip():
         blocking.append(f"{STATE} is missing. Write it: Big picture, Next, Waiting on the researcher.")
-    elif blank(sections(state).get("next")):
-        next_problem = f'{STATE} has nothing under "## Next". Write the one next step.'
-        if not is_finished:
-            blocking.append(next_problem)
+    else:
+        state_sections = sections(state)
+        if blank(state_sections.get("big picture")):
+            blocking.append(
+                f'{STATE} has nothing under "## Big picture". Summarize where the thread stands.'
+            )
+        if blank(state_sections.get("next")):
+            next_problem = f'{STATE} has nothing under "## Next". Write the one next step.'
+            if not is_finished:
+                blocking.append(next_problem)
     if lines > budget["state_lines"]:
         budget_problems.append(f"{STATE} is {lines} lines; the limit is {budget['state_lines']}. "
                                "Rewrite it shorter: keep what the next cycle needs, drop the history.")
@@ -1541,16 +1634,24 @@ def next_step(thread: Thread) -> str:
 def step_back_due(thread: Thread) -> str | None:
     rule = thread.config()["cycle"]
     since = streak = 0
+    work_nexts: list[str] = []
     for cycle in thread.cycles():
-        if cycle["kind"] == "stepback":
+        kind = cycle.get("kind")
+        if kind in ("stepback", "rollback"):
             since = streak = 0
-        elif cycle["kind"] in WORK:
+            work_nexts = []
+        elif kind in WORK:
             since += 1
-            streak = streak + 1 if cycle["kind"] == "detail" else 0
+            streak = streak + 1 if kind == "detail" else 0
+            nxt = cycle.get("next")
+            if nxt:
+                work_nexts.append(nxt)
     if streak >= rule["detail_streak"]:
         return f"{streak} detail cycles in a row"
     if since >= rule["step_back_every"] - 1:
         return f"{since} cycles of work since the last step back"
+    if len(work_nexts) >= 2 and work_nexts[-1] in work_nexts[:-1]:
+        return "oscillating 'Next' plan (repeated step since last step back)"
     return None
 
 
@@ -1694,11 +1795,11 @@ def cmd_done(args) -> int:
         raise LoomError("cannot run `loom done` inside cycle.verify_cmd")
     thread = Thread(args.home)
     config = thread.config()
-    kind, note = args.kind, flat(args.note)
+    kind, note = args.kind, clip(flat(args.note), MAX_NOTE_CHARS)
     report, due = inspect(thread), step_back_due(thread)
     prev_snap = load_snapshot(thread)
     cleanup_base = load_cleanup_baseline(thread)
-    cur_snap = take_snapshot(thread, report=report, cache_text=True)
+    cur_snap = take_snapshot(thread, report=report, cache_text=False)
     diff = diff_snapshots(prev_snap, cur_snap, thread=thread) if prev_snap is not None else None
     cycles = thread.cycles()
     refusal = []
@@ -1833,7 +1934,7 @@ def cmd_done(args) -> int:
             disk_to_record = report["disk"]
             if len(cycles) != initial_cycle_count:
                 prev_now = load_snapshot(thread)
-                snap_to_save = take_snapshot(thread, cache_text=True)
+                snap_to_save = take_snapshot(thread, cache_text=False)
                 diff_to_record = (
                     diff_snapshots(prev_now, snap_to_save, thread=thread)
                     if prev_now is not None else None
@@ -1913,6 +2014,8 @@ def cmd_status(args) -> int:
         for gid, holder in leases.items():
             if holder:
                 who = holder.get("thread") or f"pid {holder.get('pid', '?')}"
+                if holder.get("mode") == "static":
+                    who += " [static]"
                 parts.append(f"{gid}:{who}")
             else:
                 parts.append(f"{gid}:free")
@@ -2067,9 +2170,115 @@ def _resolve_cycle_agents(args, config: dict, mode: str) -> list:
     )
 
 
+def _log_max_bytes(config: dict) -> int:
+    mb = float(config["resources"].get("log_max_mb", 5))
+    return 0 if mb <= 0 else max(1, int(mb * 1024 * 1024))
+
+
+def _rotate_run_log(thread: Thread, max_bytes: int, *, in_process: bool = False) -> bool:
+    """Rotate `.loom/run.log` to `.loom/run.log.1` when size >= `max_bytes`.
+
+    When `in_process=True`, rotates ONLY if `sys.stdout.fileno()` points to the exact
+    `(st_dev, st_ino)` of `.loom/run.log`, flushing streams and atomically `dup2`ing
+    a fresh `O_APPEND` descriptor onto stdout (and stderr when matching) so child
+    processes and subsequent writes target the new inode with zero leaked FDs.
+    """
+    if max_bytes <= 0:
+        return False
+    log_path = thread.store / "run.log"
+    backup_path = thread.store / "run.log.1"
+    if not in_process:
+        try:
+            log_st = os.stat(log_path)
+        except OSError:
+            return False
+        if log_st.st_size < max_bytes:
+            return False
+        try:
+            os.replace(log_path, backup_path)
+            return True
+        except OSError:
+            return False
+
+    try:
+        stdout_fd = sys.stdout.fileno()
+    except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
+        return False
+    try:
+        log_st = os.stat(log_path)
+        out_st = os.fstat(stdout_fd)
+    except OSError:
+        return False
+    if (out_st.st_dev, out_st.st_ino) != (log_st.st_dev, log_st.st_ino):
+        return False
+
+    stderr_fd = None
+    stderr_matches = False
+    try:
+        stderr_fd = sys.stderr.fileno()
+        err_st = os.fstat(stderr_fd)
+        stderr_matches = (err_st.st_dev, err_st.st_ino) == (log_st.st_dev, log_st.st_ino)
+    except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
+        stderr_matches = False
+
+    try:
+        sys.stdout.flush()
+    except OSError:
+        pass
+    if stderr_matches:
+        try:
+            sys.stderr.flush()
+        except OSError:
+            pass
+
+    try:
+        log_st = os.stat(log_path)
+    except OSError:
+        return False
+    if (out_st.st_dev, out_st.st_ino) != (log_st.st_dev, log_st.st_ino) or log_st.st_size < max_bytes:
+        return False
+
+    new_fd = None
+    try:
+        os.replace(log_path, backup_path)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_CLOEXEC", 0)
+        new_fd = os.open(str(log_path), flags, 0o666)
+        os.dup2(new_fd, stdout_fd)
+        if stderr_matches and stderr_fd is not None and stderr_fd != stdout_fd:
+            os.dup2(new_fd, stderr_fd)
+    except OSError:
+        return False
+    finally:
+        if new_fd is not None:
+            try:
+                os.close(new_fd)
+            except OSError:
+                pass
+    print(f"[loom] rotated {STORE}/run.log (previous log saved to {STORE}/run.log.1)", flush=True)
+    return True
+
+
+def _read_log_tail(path: Path, max_bytes: int = 8192, max_lines: int = 10) -> list[str]:
+    """Read at most the last `max_bytes` of a log file without loading the entire file."""
+    try:
+        with path.open("rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            start = max(0, size - max_bytes)
+            handle.seek(start)
+            data = handle.read(max_bytes)
+    except OSError:
+        return []
+    lines = data.decode("utf-8", errors="replace").splitlines()
+    if start > 0 and len(lines) > max_lines:
+        lines = lines[1:]
+    return lines[-max_lines:]
+
+
 def _spawn_background(thread: Thread, args) -> int:
     log_path = thread.store / "run.log"
     thread.store.mkdir(parents=True, exist_ok=True)
+    config = thread.config()
     cmd = [sys.executable, str(Path(__file__).resolve()), "--home", str(thread.root), "run",
            "--max-cycles", str(args.max_cycles), "--pause", str(args.pause)]
     if args.hours is not None:
@@ -2096,9 +2305,11 @@ def _spawn_background(thread: Thread, args) -> int:
     child_env = dict(os.environ)
     for key in ("LOOM_THREAD", "LOOM_ROOT", "LOOM_SCRATCH", "LOOM_CYCLE_AGENT", "LOOM_GPU", "LOOM_IN_VERIFY"):
         child_env.pop(key, None)
-    eff_gpu_raw = args.gpu if args.gpu is not None else thread.config()["resources"].get("gpu", "")
+    eff_gpu_raw = args.gpu if args.gpu is not None else config["resources"].get("gpu", "")
     if parse_gpu_spec(eff_gpu_raw):
         child_env.pop("CUDA_VISIBLE_DEVICES", None)
+
+    _rotate_run_log(thread, _log_max_bytes(config), in_process=False)
 
     with log_path.open("a", encoding="utf-8") as log_handle:
         log_handle.write(f"\n--- loom run started {now()} ---\n")
@@ -2117,8 +2328,7 @@ def _spawn_background(thread: Thread, args) -> int:
     while time.monotonic() < deadline:
         rc = proc.poll()
         if rc is not None:
-            tail = log_path.read_text(encoding="utf-8").splitlines()[-10:]
-            for line in tail:
+            for line in _read_log_tail(log_path):
                 print(line)
             return rc
         if running_info(thread) is not None:
@@ -2224,15 +2434,26 @@ def cmd_run(args) -> int:
     initial_specs = role_specs.get(cycle_mode(thread), role_specs["work"])
     gpu_spec, pool_count, gpu_pool_obj, gpu_wait = _resolve_gpu_settings(thread, config, args)
 
+    is_static_gpu = bool(gpu_spec and gpu_spec.lower() != "none" and pool_count == 0)
+
     if args.bg:
         info = running_info(thread)
         if info is not None:
             raise LoomError(f"thread {thread.root.name} is already running ({_format_runner_info(info)})")
         if any(all(spec.kind == "app" for spec in specs) for specs in role_specs.values()):
             raise LoomError("`--agent app` is interactive and cannot be run with `--bg`")
+        if is_static_gpu:
+            static_ids = _pool.parse_gpu_pool_list(gpu_spec)
+            cur_leases = _pool.pool_status(_pool.default_pool_dir(thread.root), static_ids)
+            for gid in static_ids:
+                holder = cur_leases.get(gid)
+                if holder:
+                    who = holder.get("thread") or f"pid {holder.get('pid', '?')}"
+                    raise _pool.PoolError(f"GPU {gid} is already leased by {who}")
         return _spawn_background(thread, args)
 
     timeout = float(config["cycle"]["timeout_seconds"]) if args.timeout is None else float(args.timeout)
+    log_max_bytes = _log_max_bytes(config)
     stop_file, started, unclosed, closed_in_run = thread.store / "STOP", time.monotonic(), 0, 0
     hours_deadline = (started + args.hours * 3600) if args.hours else None
 
@@ -2243,25 +2464,46 @@ def cmd_run(args) -> int:
     lock.acquire({"pid": os.getpid(), "agent": initial_specs[0].label,
                   "started": now(), "cycle": len(thread.cycles()) + 1,
                   "gpu": "" if pool_count > 0 else gpu_spec,
-                  "gpu_mode": "pool" if pool_count > 0 else ""})
-    # Clear any stale STOP marker only AFTER we exclusively own the thread lock.
-    stop_file.unlink(missing_ok=True)
+                  "gpu_mode": "pool" if pool_count > 0 else ("static" if is_static_gpu else "")})
 
+    static_lease = None
+    static_meta: dict = {}
     prev_sigterm = None
     in_main_thread = threading.current_thread() is threading.main_thread()
     stopping = False
-    if in_main_thread:
-        def _on_sigterm(_signum, _frame):
-            nonlocal stopping
-            if not stopping:
-                stopping = True
-                raise _StopSignal()
-        prev_sigterm = signal.getsignal(signal.SIGTERM)
-        signal.signal(signal.SIGTERM, _on_sigterm)
 
     try:
+        if is_static_gpu:
+            static_ids = _pool.parse_gpu_pool_list(gpu_spec)
+            static_meta = {
+                "thread": thread.root.name,
+                "root": str(thread.root),
+                "pid": os.getpid(),
+                "cycle": len(thread.cycles()) + 1,
+                "mode": "static",
+                "acquired": now(),
+            }
+            static_lease = _pool.acquire_static(
+                static_ids,
+                _pool.default_pool_dir(thread.root),
+                meta=static_meta,
+            )
+
+        # Clear any stale STOP marker only AFTER we exclusively own thread + static GPU locks.
+        stop_file.unlink(missing_ok=True)
+
+        if in_main_thread:
+            def _on_sigterm(_signum, _frame):
+                nonlocal stopping
+                if not stopping:
+                    stopping = True
+                    raise _StopSignal()
+            prev_sigterm = signal.getsignal(signal.SIGTERM)
+            signal.signal(signal.SIGTERM, _on_sigterm)
+
         attempts = 0
         while attempts < args.max_cycles:
+            _rotate_run_log(thread, log_max_bytes, in_process=True)
             report = inspect(thread)
             if stop_file.exists():
                 say("stopped: .loom/STOP is present.")
@@ -2302,6 +2544,9 @@ def cmd_run(args) -> int:
                 return 0
 
             before = len(thread.cycles())
+            if static_lease is not None and static_meta.get("cycle") != before + 1:
+                static_meta["cycle"] = before + 1
+                static_lease.update(static_meta)
             mode = cycle_mode(thread, report)
             specs = _resolve_cycle_agents(args, config, mode)
 
@@ -2358,7 +2603,7 @@ def cmd_run(args) -> int:
                     gpu_mode = "pool:idle"
             else:
                 cycle_gpu = gpu_spec
-                gpu_mode = ""
+                gpu_mode = "static" if is_static_gpu else ""
 
             cycle_closed = False
             all_unavailable = True
@@ -2521,6 +2766,8 @@ def cmd_run(args) -> int:
         say("stopped: received SIGTERM.")
         return 0
     finally:
+        if static_lease is not None:
+            static_lease.release()
         lock.release()
         if in_main_thread and prev_sigterm is not None:
             signal.signal(signal.SIGTERM, prev_sigterm)
@@ -2762,7 +3009,8 @@ def render_watch(roots: list[Path], snap: dict | None = None) -> str:
     leases = snap["gpu_pool"]
     if leases:
         parts = [
-            f"GPU {gid}: {holder.get('thread', '?')} (c{holder.get('cycle', '?')})"
+            f"GPU {gid}: {holder.get('thread', '?')} (c{holder.get('cycle', '?')}"
+            + (", static" if holder.get("mode") == "static" else "") + ")"
             if holder else f"GPU {gid}: free"
             for gid, holder in leases.items()
         ]
@@ -2958,6 +3206,8 @@ def main(argv=None) -> int:
 
     _hooks.register(sub, parents=[home_parent])
     _claims.register(sub, parents=[home_parent])
+    if _ops is not None:
+        _ops.register(sub, parents=[home_parent], core=_self_module())
 
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     up_cmd: list[str] | None = None
@@ -2980,9 +3230,12 @@ def main(argv=None) -> int:
     args = parser.parse_args(raw_argv)
     if up_cmd is not None:
         args.cmd = up_cmd
+    caught_errors = (LoomError, _agents.AgentError, _claims.ClaimError, _pool.PoolError, _hooks.HookError)
+    if _ops is not None:
+        caught_errors = (*caught_errors, _ops.OpsError)
     try:
         return args.func(args)
-    except (LoomError, _agents.AgentError, _claims.ClaimError, _pool.PoolError, _hooks.HookError) as exc:
+    except caught_errors as exc:
         print(f"loom: {exc}", file=sys.stderr)
         return 2
     except BrokenPipeError:

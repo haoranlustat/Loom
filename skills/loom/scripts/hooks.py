@@ -15,6 +15,7 @@ interactive Claude Code App/CLI sessions as headless `loom run`:
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import importlib.util
 import json
@@ -22,7 +23,10 @@ import os
 import re
 import shlex
 import sys
+import threading
 from pathlib import Path
+
+MAX_HOOK_SESSIONS = 16
 
 HOOK_MARKER = "scripts/hooks.py"
 FILE_WRITE_TOOLS = {
@@ -414,6 +418,19 @@ def _load_loom_module():
     return module
 
 
+def _open_hook_lock(store: Path):
+    lock_path = store / "hook_session.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(str(lock_path), flags, 0o666)
+    try:
+        os.set_inheritable(fd, False)
+        return os.fdopen(fd, "r+", encoding="utf-8")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def _load_hook_sessions(store: Path) -> dict:
     path = store / "hook_session.json"
     if not path.is_file():
@@ -425,8 +442,15 @@ def _load_hook_sessions(store: Path) -> dict:
         return {}
 
 
+def _trim_hook_sessions(sessions: dict, max_entries: int = MAX_HOOK_SESSIONS) -> dict:
+    if len(sessions) <= max_entries:
+        return sessions
+    keys = list(sessions.keys())[-max_entries:]
+    return {k: sessions[k] for k in keys}
+
+
 def _save_hook_sessions(store: Path, sessions: dict) -> None:
-    _atomic_write_json(store / "hook_session.json", sessions)
+    _atomic_write_json(store / "hook_session.json", _trim_hook_sessions(sessions))
 
 
 def _code_hashes(loom, thread) -> dict[str, str]:
@@ -442,14 +466,32 @@ def _code_hashes(loom, thread) -> dict[str, str]:
 
 
 def _ensure_session_baseline(loom, thread, session_id: str, overwrite: bool = False) -> dict:
-    sessions = _load_hook_sessions(thread.store)
-    if overwrite or session_id not in sessions:
-        sessions[session_id] = {
-            "cycles": len(thread.cycles()),
-            "code_hashes": _code_hashes(loom, thread),
-        }
-        _save_hook_sessions(thread.store, sessions)
-    return sessions[session_id]
+    with _open_hook_lock(thread.store) as lock_handle:
+        fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
+        try:
+            sessions = _load_hook_sessions(thread.store)
+            changed = False
+            if overwrite or session_id not in sessions:
+                sessions.pop(session_id, None)
+                sessions[session_id] = {
+                    "cycles": len(thread.cycles()),
+                    "code_hashes": _code_hashes(loom, thread),
+                }
+                changed = True
+            else:
+                last_key = next(reversed(sessions))
+                if last_key != session_id:
+                    entry = sessions.pop(session_id)
+                    sessions[session_id] = entry
+                    changed = True
+            if len(sessions) > MAX_HOOK_SESSIONS:
+                sessions = _trim_hook_sessions(sessions)
+                changed = True
+            if changed:
+                _save_hook_sessions(thread.store, sessions)
+            return sessions[session_id]
+        finally:
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
 
 
 def _deny_json(reason: str) -> str:
@@ -729,7 +771,7 @@ def _read_settings(path: Path) -> dict:
 
 def _atomic_write_json(path: Path, data: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}"
+    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
     try:
         with tmp.open("w", encoding="utf-8") as handle:
             json.dump(data, handle, indent=2, ensure_ascii=False)

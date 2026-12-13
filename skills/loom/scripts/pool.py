@@ -401,6 +401,70 @@ class GpuPool:
             cur_poll = min(max_poll, cur_poll * 1.25)
 
 
+def acquire_static(gpu_ids: list[str] | str, pool_dir: Path, meta: dict) -> GpuLease:
+    """Atomically acquire exclusive OS leases on specific static GPU IDs.
+
+    Shares `pool.lock` and `gpu-<id>.lock` (`LOCK_EX | LOCK_NB`) with `GpuPool`
+    so static `--gpu` pins and dynamic `--gpu pool`/`auto` leases cannot collide.
+    Rolls back all partial locks on any conflict and raises `PoolError`.
+    """
+    deduped = parse_gpu_pool_list(gpu_ids)
+    if not deduped:
+        raise PoolError("static GPU lease requires at least one GPU ID")
+    pool_dir.mkdir(parents=True, exist_ok=True)
+    acquired_ids: list[str] = []
+    acquired_handles = []
+    pool_handle = _open_lockfile(pool_dir / "pool.lock")
+    try:
+        fcntl.flock(pool_handle.fileno(), fcntl.LOCK_EX)
+        try:
+            for gid in deduped:
+                lock_path = pool_dir / f"gpu-{gid}.lock"
+                handle = _open_lockfile(lock_path)
+                try:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    handle.close()
+                    holder = _read_json(lock_path)
+                    GpuLease(acquired_ids, pool_dir, acquired_handles).release()
+                    acquired_ids, acquired_handles = [], []
+                    who_parts = []
+                    if holder.get("thread"):
+                        who_parts.append(str(holder["thread"]))
+                    if holder.get("pid"):
+                        who_parts.append(f"pid {holder['pid']}")
+                    if holder.get("mode"):
+                        who_parts.append(str(holder["mode"]))
+                    who = ", ".join(who_parts) or "another process"
+                    raise PoolError(f"GPU {gid} is already leased by {who}")
+                except BaseException:
+                    handle.close()
+                    raise
+                acquired_ids.append(gid)
+                acquired_handles.append(handle)
+        except BaseException:
+            GpuLease(acquired_ids, pool_dir, acquired_handles).release()
+            raise
+        finally:
+            try:
+                fcntl.flock(pool_handle.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+    finally:
+        try:
+            pool_handle.close()
+        except OSError:
+            pass
+
+    lease = GpuLease(acquired_ids, pool_dir, acquired_handles)
+    try:
+        lease.update({**meta, "mode": "static", "acquired": meta.get("acquired") or _now()})
+    except BaseException:
+        lease.release()
+        raise
+    return lease
+
+
 def pool_status(pool_dir: Path, gpu_ids: list[str] | None = None) -> dict[str, dict | None]:
     """Inspect active GPU leases using non-blocking shared locks (never interferes with holders)."""
     found_ids: list[str] = list(gpu_ids or [])
