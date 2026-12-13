@@ -48,7 +48,7 @@ import time
 import tomllib
 from pathlib import Path
 
-__version__ = "0.8.0"
+__version__ = "0.9.0"
 
 STORE = ".loom"
 
@@ -1746,8 +1746,15 @@ def inspect(thread: Thread) -> dict:
         "thread_quota_problem": thread_quota_problem,
         "untidy": untidy,
         "facts": facts,
+        "files": len(files),
+        "max_files": budget["files"],
+        "depth": depth,
+        "max_depth": budget["depth"],
+        "state_lines": lines,
+        "max_state_lines": budget["state_lines"],
         "disk": used,
         "disk_free": free,
+        "clean_at": config["resources"]["disk_clean_at"],
         "stop_at": config["resources"]["disk_stop_at"],
         "thread_bytes": thread_bytes,
         "thread_gb": thread_gb,
@@ -1858,6 +1865,79 @@ def cmd_check(args) -> int:
     thread = Thread(args.home)
     report, due = inspect(thread), step_back_due(thread)
     problems = report["blocking"] + report["untidy"]
+    as_json = bool(getattr(args, "json", False))
+    want_verify = bool(getattr(args, "verify", False))
+
+    verify_info: dict | None = None
+    exit_code = 1 if problems else 0
+    if want_verify:
+        if report["sealed"] != "sealed":
+            verify_info = {
+                "ran": False,
+                "ok": False,
+                "detail": f"{CHARTER} and {CONFIG} must be sealed before running cycle.verify_cmd.",
+            }
+            exit_code = 1
+        else:
+            config = thread.config()
+            raw_verify = config["cycle"].get("verify_cmd")
+            if not raw_verify or (isinstance(raw_verify, str) and not raw_verify.strip()):
+                verify_info = {
+                    "ran": False,
+                    "ok": None,
+                    "detail": f"No verify_cmd configured in {CONFIG}.",
+                }
+                exit_code = 1 if problems else 0
+            elif os.environ.get("LOOM_IN_VERIFY") == "1":
+                verify_info = {
+                    "ran": False,
+                    "ok": False,
+                    "detail": "already running inside cycle.verify_cmd.",
+                }
+                exit_code = 1
+            else:
+                ok_verify, verify_err = run_verify_cmd(thread, config)
+                if ok_verify:
+                    verify_info = {"ran": True, "ok": True, "detail": "Verify passed."}
+                    exit_code = 1 if problems else 0
+                else:
+                    verify_info = {"ran": True, "ok": False, "detail": verify_err}
+                    exit_code = 1
+
+    if as_json:
+        mode = (
+            "stop" if report["sealed"] != "sealed"
+            else "cleanup" if problems
+            else "stepback" if due
+            else "work"
+        )
+        payload = {
+            "thread": thread.root.name,
+            "ok": exit_code == 0,
+            "sealed": report["sealed"],
+            "mode": mode,
+            "facts": report["facts"],
+            "files": report["files"],
+            "max_files": report["max_files"],
+            "depth": report["depth"],
+            "max_depth": report["max_depth"],
+            "state_lines": report["state_lines"],
+            "max_state_lines": report["max_state_lines"],
+            "disk_pct": report["disk"],
+            "clean_at": report["clean_at"],
+            "stop_at": report["stop_at"],
+            "thread_bytes": report["thread_bytes"],
+            "thread_gb": report["thread_gb"],
+            "blocking": report["blocking"],
+            "untidy": report["untidy"],
+            "step_back_due": due,
+            "finished": report["finished"],
+        }
+        if verify_info is not None:
+            payload["verify"] = verify_info
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return exit_code
+
     print(report["facts"])
     for problem in problems:
         print(f"- {problem}")
@@ -1865,25 +1945,17 @@ def cmd_check(args) -> int:
         print(f"The next cycle is a step back: {due}.")
     if not problems:
         print("Within budget.")
-    if not getattr(args, "verify", False):
-        return 1 if problems else 0
-    if report["sealed"] != "sealed":
-        print(f"Verify refused: {CHARTER} and {CONFIG} must be sealed before running cycle.verify_cmd.")
-        return 1
-    config = thread.config()
-    raw_verify = config["cycle"].get("verify_cmd")
-    if not raw_verify or (isinstance(raw_verify, str) and not raw_verify.strip()):
-        print(f"No verify_cmd configured in {CONFIG}.")
-        return 1 if problems else 0
-    if os.environ.get("LOOM_IN_VERIFY") == "1":
-        print("Verify refused: already running inside cycle.verify_cmd.")
-        return 1
-    ok_verify, verify_err = run_verify_cmd(thread, config)
-    if ok_verify:
-        print("Verify passed.")
-        return 1 if problems else 0
-    print(f"Verify failed: {verify_err}")
-    return 1
+    if verify_info is not None:
+        if not verify_info["ran"]:
+            if verify_info["ok"] is None:
+                print(verify_info["detail"])
+            else:
+                print(f"Verify refused: {verify_info['detail']}")
+        elif verify_info["ok"]:
+            print("Verify passed.")
+        else:
+            print(f"Verify failed: {verify_info['detail']}")
+    return exit_code
 
 
 def cmd_seal(args) -> int:
@@ -2162,21 +2234,24 @@ def cmd_status(args) -> int:
         root = Thread(args.home).root
     except LoomError:
         root = Path(args.home or ".").expanduser().resolve()
+    if not root.exists():
+        raise LoomError(f"folder not found: {root}")
     has_thread = (root / CHARTER).is_file()
     config = Thread(str(root)).config() if has_thread else DEFAULTS
     limits = config["resources"]
     used, free = disk(root)
     note = "stop writing" if used >= limits["disk_stop_at"] else \
         "clean up first" if used >= limits["disk_clean_at"] else "fine"
-    print(f"Disk   {used}% full, {human(free)} free: {note} "
-          f"(clean at {limits['disk_clean_at']}%, stop at {limits['disk_stop_at']}%)")
+    thread_info: dict | None = None
     if has_thread and limits["thread_gb"] > 0:
         sz = folder_size(root)
         qnote = "over limit" if sz > limits["thread_gb"] * 2 ** 30 else "fine"
-        print(f"Thread {human(sz)} of {limits['thread_gb']:g} GB: {qnote}")
+        thread_info = {
+            "bytes": sz,
+            "limit_gb": float(limits["thread_gb"]),
+            "status": qnote,
+        }
     found = gpus()
-    for line in gpu_lines(found) or ["GPU    none found"]:
-        print(line)
     pool_dir = _pool.default_pool_dir(root)
     configured_pool = os.environ.get("LOOM_GPU_POOL", "").strip() or limits.get("gpu_pool", "")
     try:
@@ -2184,6 +2259,54 @@ def cmd_status(args) -> int:
     except _pool.PoolError:
         pool_ids = None
     leases = _pool.pool_status(pool_dir, pool_ids)
+    load1_raw: float | None = None
+    try:
+        load1_raw = os.getloadavg()[0]
+    except (AttributeError, OSError):
+        pass
+    cpu_cores = os.cpu_count()
+    agents_list = _agents.available_summary()
+    cooldowns = _agents.active_cooldowns()
+    sizes = sorted(
+        ((folder_size(child), child.name) for child in root.iterdir()
+         if child.is_dir() and not child.is_symlink()),
+        reverse=True,
+    )[:6] if root.is_dir() else []
+
+    if getattr(args, "json", False):
+        payload = {
+            "root": str(root),
+            "has_thread": has_thread,
+            "disk": {
+                "used_pct": used,
+                "free_bytes": free,
+                "clean_at": limits["disk_clean_at"],
+                "stop_at": limits["disk_stop_at"],
+                "status": note,
+            },
+            "thread": thread_info,
+            "gpus": found,
+            "pool": leases,
+            "cpu": {
+                "load_1m": round(load1_raw, 2) if load1_raw is not None else None,
+                "cores": cpu_cores,
+            },
+            "agents": agents_list,
+            "cooldowns": cooldowns,
+            "largest_folders": [
+                {"name": name, "bytes": size, "scratch": name == limits["scratch"]}
+                for size, name in sizes
+            ],
+        }
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 0
+
+    print(f"Disk   {used}% full, {human(free)} free: {note} "
+          f"(clean at {limits['disk_clean_at']}%, stop at {limits['disk_stop_at']}%)")
+    if thread_info is not None:
+        print(f"Thread {human(thread_info['bytes'])} of {limits['thread_gb']:g} GB: {thread_info['status']}")
+    for line in gpu_lines(found) or ["GPU    none found"]:
+        print(line)
     if leases:
         parts = []
         for gid, holder in leases.items():
@@ -2195,20 +2318,15 @@ def cmd_status(args) -> int:
             else:
                 parts.append(f"{gid}:free")
         print("Pool   " + ", ".join(parts))
-    try:
-        print(f"CPU    load {os.getloadavg()[0]:.1f} on {os.cpu_count()} cores")
-    except (AttributeError, OSError):
-        pass
-    print("Agents " + ", ".join(_agents.available_summary()))
-    cooldowns = _agents.active_cooldowns()
+    if load1_raw is not None:
+        print(f"CPU    load {load1_raw:.1f} on {cpu_cores} cores")
+    print("Agents " + ", ".join(agents_list))
     if cooldowns:
         parts = [
             f"{prov} ({int(math.ceil(info['remaining']))}s left)"
             for prov, info in sorted(cooldowns.items())
         ]
         print("Cool   " + ", ".join(parts))
-    sizes = sorted(((folder_size(child), child.name) for child in root.iterdir()
-                    if child.is_dir() and not child.is_symlink()), reverse=True)[:6]
     if sizes:
         print(f"Largest folders in {root}")
         for size, name in sizes:
@@ -3584,10 +3702,14 @@ def main(argv=None) -> int:
                              help="the seal, the budget and the disk; exit 1 if any is broken")
     command.add_argument("--verify", action="store_true",
                          help="also run sealed cycle.verify_cmd without modifying .loom/ state")
+    command.add_argument("--json", action="store_true",
+                         help="emit machine-readable JSON")
     command.set_defaults(func=cmd_check)
-    sub.add_parser("status", parents=[home_parent],
-                   help="disk, GPU, CPU, ready agents, and largest folders") \
-        .set_defaults(func=cmd_status)
+    command = sub.add_parser("status", parents=[home_parent],
+                             help="disk, GPU, CPU, ready agents, and largest folders")
+    command.add_argument("--json", action="store_true",
+                         help="emit machine-readable JSON")
+    command.set_defaults(func=cmd_status)
 
     command = sub.add_parser("threads", parents=[home_parent], help="one short block per thread")
     command.add_argument("folders", nargs="*", help="threads, or folders that contain threads")

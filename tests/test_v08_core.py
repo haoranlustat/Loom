@@ -121,12 +121,13 @@ class V08CoreBase(unittest.TestCase):
 
 class TestVersionV08(V08CoreBase):
     def test_version_is_0_8_0(self):
-        self.assertEqual(loom.__version__, "0.8.0")
+        semver = tuple(int(p) for p in loom.__version__.split("."))
+        self.assertGreaterEqual(semver, (0, 8, 0))
         res = subprocess.run(
             [sys.executable, str(LOOM_SCRIPT), "--version"],
             capture_output=True, text=True, check=True,
         )
-        self.assertEqual(res.stdout.strip(), "loom 0.8.0")
+        self.assertEqual(res.stdout.strip(), f"loom {loom.__version__}")
 
 
 class TestApiEditFileTool(V08CoreBase):

@@ -1179,10 +1179,15 @@ def _run_app(prompt: str) -> RunResult:
 TOOL_DEFS = [
     {
         "name": "read_file",
-        "description": "Read a UTF-8 text file inside the current research thread folder.",
+        "description": "Read a UTF-8 text file inside the current research thread folder. "
+                       "Optionally pass 1-based inclusive start_line and/or end_line to read a slice.",
         "parameters": {
             "type": "object",
-            "properties": {"path": {"type": "string", "description": "Relative file path"}},
+            "properties": {
+                "path": {"type": "string", "description": "Relative file path"},
+                "start_line": {"type": "integer", "description": "Optional 1-based inclusive start line"},
+                "end_line": {"type": "integer", "description": "Optional 1-based inclusive end line"},
+            },
             "required": ["path"],
         },
     },
@@ -1350,16 +1355,95 @@ def _exec_tool(name: str, args: dict, cwd: Path, env: dict[str, str],
                cmd_timeout: float, *, track_pgids: list[int] | None = None) -> str:
     try:
         if name == "read_file":
+            start_line = args.get("start_line")
+            end_line = args.get("end_line")
+            if start_line is not None and (
+                isinstance(start_line, bool) or not isinstance(start_line, int) or start_line <= 0
+            ):
+                return "error: start_line must be a positive integer"
+            if end_line is not None and (
+                isinstance(end_line, bool) or not isinstance(end_line, int) or end_line <= 0
+            ):
+                return "error: end_line must be a positive integer"
+            if start_line is not None and end_line is not None and end_line < start_line:
+                return "error: end_line must be >= start_line"
             target = _safe_path(cwd, args.get("path", ""))
             if not target.is_file():
                 return f"error: file not found: {args.get('path', '')}"
-            blob = target.read_bytes()
-            if b"\x00" in blob[:4096]:
-                return f"error: binary file ({len(blob)} bytes)"
-            text = blob[:MAX_FILE_BYTES].decode("utf-8", errors="replace")
-            if len(blob) > MAX_FILE_BYTES:
-                text += f"\n...[truncated, {len(blob)} bytes total]"
-            return text
+            total_bytes = target.stat().st_size
+            with target.open("rb") as fh:
+                head = fh.read(4096)
+                if b"\x00" in head:
+                    return f"error: binary file ({total_bytes} bytes)"
+                if start_line is None and end_line is None:
+                    rest = fh.read(max(0, MAX_FILE_BYTES - len(head)))
+                    chunk = head + rest
+                    text = chunk[:MAX_FILE_BYTES].decode("utf-8", errors="replace")
+                    if total_bytes > MAX_FILE_BYTES:
+                        text += f"\n...[truncated, {total_bytes} bytes total]"
+                    return text
+                fh.seek(0)
+                rel = target.relative_to(cwd.resolve()).as_posix()
+                s = 1 if start_line is None else start_line
+                collected: list[bytes] = []
+                collected_bytes = 0
+                truncated_slice = False
+                total = 0
+                for idx, raw_line in enumerate(fh, 1):
+                    total = idx
+                    if idx < s:
+                        continue
+                    if not truncated_slice:
+                        if collected_bytes + len(raw_line) > MAX_FILE_BYTES + 256:
+                            take = max(0, MAX_FILE_BYTES + 256 - collected_bytes)
+                            if take:
+                                collected.append(raw_line[:take])
+                                collected_bytes += take
+                            truncated_slice = True
+                        else:
+                            collected.append(raw_line)
+                            collected_bytes += len(raw_line)
+                    if end_line is not None and idx >= end_line:
+                        rem_bytes = 0
+                        rem_newlines = 0
+                        last_byte = b""
+                        while True:
+                            buf = fh.read(65536)
+                            if not buf:
+                                break
+                            rem_bytes += len(buf)
+                            rem_newlines += buf.count(b"\n")
+                            last_byte = buf[-1:]
+                        if rem_bytes > 0:
+                            total += rem_newlines + (0 if last_byte == b"\n" else 1)
+                        break
+                    if truncated_slice and end_line is None:
+                        rem_bytes = 0
+                        rem_newlines = 0
+                        last_byte = raw_line[-1:]
+                        while True:
+                            buf = fh.read(65536)
+                            if not buf:
+                                break
+                            rem_bytes += len(buf)
+                            rem_newlines += buf.count(b"\n")
+                            last_byte = buf[-1:]
+                        if rem_bytes > 0:
+                            total += rem_newlines + (0 if last_byte == b"\n" else 1)
+                        break
+            if s > total:
+                return f"# {rel}: empty slice (file has {total} lines)"
+            e = total if end_line is None else min(end_line, total)
+            header = f"# {rel}: lines {s}-{e} of {total}\n"
+            body = b"".join(collected).decode("utf-8", errors="replace")
+            out = header + body
+            out_bytes = out.encode("utf-8")
+            if truncated_slice or len(out_bytes) > MAX_FILE_BYTES:
+                suffix = f"\n...[truncated, slice exceeded {MAX_FILE_BYTES} bytes]"
+                limit = max(0, MAX_FILE_BYTES - len(suffix.encode("utf-8")))
+                clipped = out_bytes[:limit].decode("utf-8", errors="ignore")
+                return clipped + suffix
+            return out
         if name == "write_file":
             content = args.get("content")
             if not isinstance(content, str):
