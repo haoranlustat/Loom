@@ -1745,63 +1745,88 @@ def cmd_doctor(args, core) -> int:
                 "aliases": [],
             })
 
-    # 8. claude_hooks & antigravity_hooks
+    # 8. claude_hooks & antigravity_hooks (with stale script path detection)
     hook_home = str(thread.root) if thread is not None else (str(target_dir) if target_dir.is_dir() else None)
-    proj_settings = core._hooks.resolve_settings_path("project", None, hook_home)
-    user_settings = core._hooks.resolve_settings_path("user", None, hook_home)
-    proj_hooks = core._hooks.hooks_installed(proj_settings)
-    user_hooks = core._hooks.hooks_installed(user_settings)
-    hooks_ready = ("PreToolUse" in proj_hooks and "Stop" in proj_hooks) or (
-        "PreToolUse" in user_hooks and "Stop" in user_hooks
-    )
-    if hooks_ready:
-        where = []
-        if proj_hooks:
-            where.append(f"project ({', '.join(proj_hooks)})")
-        if user_hooks:
-            where.append(f"user ({', '.join(user_hooks)})")
-        hook_detail = "installed: " + "; ".join(where)
-    else:
-        hook_detail = "not installed (optional: run `loom hooks install` for interactive Claude Code)"
-    checks.append({
-        "name": "claude_hooks",
-        "status": "ok" if hooks_ready else "warn",
-        "detail": hook_detail,
-        "project": proj_hooks,
-        "user": user_hooks,
-    })
-
-    agy_proj_hooks: list[str] = []
-    agy_user_hooks: list[str] = []
+    health_fn = getattr(core._hooks, "hooks_health", None)
     resolve_sig = _inspect.signature(core._hooks.resolve_settings_path)
     installed_sig = _inspect.signature(core._hooks.hooks_installed)
-    if "client" in resolve_sig.parameters and "client" in installed_sig.parameters:
-        agy_proj_path = core._hooks.resolve_settings_path("project", None, hook_home, client="antigravity")
-        agy_user_path = core._hooks.resolve_settings_path("user", None, hook_home, client="antigravity")
-        agy_proj_hooks = core._hooks.hooks_installed(agy_proj_path, client="antigravity")
-        agy_user_hooks = core._hooks.hooks_installed(agy_user_path, client="antigravity")
-    agy_ready = ("PreToolUse" in agy_proj_hooks and "Stop" in agy_proj_hooks) or (
-        "PreToolUse" in agy_user_hooks and "Stop" in agy_user_hooks
-    )
-    if agy_ready:
-        where = []
-        if agy_proj_hooks:
-            where.append(f"project ({', '.join(agy_proj_hooks)})")
-        if agy_user_hooks:
-            where.append(f"user ({', '.join(agy_user_hooks)})")
-        agy_detail = "installed: " + "; ".join(where)
-    else:
-        agy_detail = (
-            "not installed (optional: run `loom hooks install --client antigravity` "
-            "for Antigravity)"
+
+    def _build_hook_check(check_name: str, client: str, reinstall_cmd: str, label: str) -> dict:
+        if client != "claude" and (
+            "client" not in resolve_sig.parameters or "client" not in installed_sig.parameters
+        ):
+            return {
+                "name": check_name,
+                "status": "warn",
+                "detail": f"not installed (optional: run `{reinstall_cmd}` for {label})",
+                "project": [],
+                "user": [],
+                "stale": [],
+            }
+        proj_path = (
+            core._hooks.resolve_settings_path("project", None, hook_home, client=client)
+            if "client" in resolve_sig.parameters
+            else core._hooks.resolve_settings_path("project", None, hook_home)
         )
-    checks.append({
-        "name": "antigravity_hooks",
-        "status": "ok" if agy_ready else "warn",
-        "detail": agy_detail,
-        "project": agy_proj_hooks,
-        "user": agy_user_hooks,
-    })
+        user_path = (
+            core._hooks.resolve_settings_path("user", None, hook_home, client=client)
+            if "client" in resolve_sig.parameters
+            else core._hooks.resolve_settings_path("user", None, hook_home)
+        )
+        if callable(health_fn):
+            proj_info = health_fn(proj_path, client)
+            user_info = health_fn(user_path, client)
+            proj_events = list(proj_info.get("events") or [])
+            user_events = list(user_info.get("events") or [])
+            stale = sorted(set(proj_info.get("missing_scripts") or []) | set(user_info.get("missing_scripts") or []))
+        else:
+            proj_events = (
+                core._hooks.hooks_installed(proj_path, client=client)
+                if "client" in installed_sig.parameters
+                else core._hooks.hooks_installed(proj_path)
+            )
+            user_events = (
+                core._hooks.hooks_installed(user_path, client=client)
+                if "client" in installed_sig.parameters
+                else core._hooks.hooks_installed(user_path)
+            )
+            stale = []
+
+        ready = ("PreToolUse" in proj_events and "Stop" in proj_events) or (
+            "PreToolUse" in user_events and "Stop" in user_events
+        )
+        if stale:
+            status = "warn"
+            detail = (
+                f"stale hook script missing on disk ({', '.join(stale)}); "
+                f"re-run `{reinstall_cmd}`"
+            )
+        elif ready:
+            where = []
+            if proj_events:
+                where.append(f"project ({', '.join(proj_events)})")
+            if user_events:
+                where.append(f"user ({', '.join(user_events)})")
+            status = "ok"
+            detail = "installed: " + "; ".join(where)
+        else:
+            status = "warn"
+            detail = f"not installed (optional: run `{reinstall_cmd}` for {label})"
+        return {
+            "name": check_name,
+            "status": status,
+            "detail": detail,
+            "project": proj_events,
+            "user": user_events,
+            "stale": stale,
+        }
+
+    checks.append(_build_hook_check(
+        "claude_hooks", "claude", "loom hooks install", "interactive Claude Code",
+    ))
+    checks.append(_build_hook_check(
+        "antigravity_hooks", "antigravity", "loom hooks install --client antigravity", "Antigravity",
+    ))
 
     # 9. thread_* checks (only if pointing at / inside a thread, or explicit path missing)
     if explicit_missing:

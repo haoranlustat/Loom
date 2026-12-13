@@ -92,7 +92,8 @@ and do not move code into an ignored folder to hide it from the count. If the bu
 is truly too small for the goal, say so under "Waiting on the researcher"; raising
 it is their call.
 
-`loom check` gives the same checks as an exit code, and `loom status` shows the disk,
+`loom check` gives the same checks as an exit code (`loom check --verify` also runs a
+sealed `cycle.verify_cmd` read-only on demand), and `loom status` shows the disk,
 the GPUs and pool leases, ready agents, active provider cooldowns, and the largest folders.
 
 ## Setting a thread up
@@ -116,7 +117,7 @@ loom run --agent codex           # Codex CLI (or o3@codex)
 loom run --agent agy             # Antigravity CLI (--mode accept-edits)
 loom run --agent grok            # Grok Build CLI
 loom run --agent dsh             # DeepSeek Harness CLI
-loom run --agent deepseek        # direct API with retries & token telemetry (also: xai, openai, gemini, anthropic, api)
+loom run --agent deepseek        # direct API with edit_file, retries, turn-budget notice & token/cache telemetry (also: xai, openai, gemini, anthropic, api)
 loom run --agent app             # copy-paste handoff for Claude Code App / Antigravity / Web
 loom run --dry-run --agent claude  # read-only pre-flight check without acquiring locks
 loom run -- claude -p --dangerously-skip-permissions   # any custom command
@@ -168,7 +169,7 @@ loom answer "Use lr=1e-4"        # record decision in STATE.md and unblock waiti
 loom history --last 20           # chronological cycle timeline (alias: loom log; --json)
 loom rollback 3 --dry-run        # preview or execute thread-scoped restore to cycle 3
 loom report ~/research --json    # portfolio metrics: cycles, GPU-s, total_tokens_in/out (--json / --csv)
-loom doctor                      # check Python, git, GPUs, CLIs/APIs, hooks, and thread health
+loom doctor                      # check Python, git, GPUs, CLIs/APIs, hook health/stale scripts, and thread seal/budget
 ```
 
 ## When a result has to be trusted

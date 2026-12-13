@@ -62,6 +62,11 @@ _LOOM_HOOK_CMD_RE = re.compile(
     r"(?:--client(?:=|\s+)(?:auto|claude|antigravity)\s+)?"
     r"(?:pre-tool(?:-use)?|stop|session-start)\b"
 )
+_LOOM_CLI_HOOK_CMD_RE = re.compile(
+    r"(?:^|[/\\])loom\.py['\"]?\s+"
+    r"(?:--home(?:=|\s+)\S+\s+)?"
+    r"hooks?\s+"
+)
 FILE_WRITE_TOOLS = {
     "edit",
     "write",
@@ -1005,6 +1010,7 @@ def _is_loom_hook_command(cmd: str) -> bool:
         or "hooks.py stop" in cmd
         or "hooks.py session-start" in cmd
         or bool(_LOOM_HOOK_CMD_RE.search(cmd))
+        or bool(_LOOM_CLI_HOOK_CMD_RE.search(cmd))
     )
 
 
@@ -1146,36 +1152,130 @@ def uninstall_antigravity_hooks(settings_path: Path) -> bool:
     return True
 
 
-def hooks_installed(settings_path: Path, *, client: str = "claude") -> list[str]:
-    norm_client = _normalize_config_client(client)
-    if not settings_path.is_file():
-        return []
+def _extract_hook_script_tokens(cmd: str) -> tuple[list[str], bool]:
+    """Parse a hook command via shlex.split and return (script_tokens, malformed)."""
     try:
-        data = _read_settings(settings_path)
+        tokens = shlex.split(cmd)
+    except ValueError:
+        return [], True
+    found: list[str] = []
+    for tok in tokens:
+        if not tok or tok.startswith("-"):
+            continue
+        if Path(tok).name in ("hooks.py", "loom.py"):
+            found.append(tok)
+    return found, False
+
+
+def _script_token_exists(tok: str, settings_path: Path, client: str) -> bool:
+    try:
+        p = Path(tok).expanduser()
+        if p.is_absolute():
+            return p.is_file()
+        candidates = [settings_path.parent / p]
+        if client == "claude" and settings_path.parent.name == ".claude":
+            candidates.append(settings_path.parent.parent / p)
+        candidates.append(p)
+        return any(cand.is_file() for cand in candidates)
+    except (OSError, ValueError):
+        return False
+
+
+def _collect_missing_scripts(commands: list[str], settings_path: Path, client: str) -> list[str]:
+    missing: set[str] = set()
+    for cmd in commands:
+        tokens, malformed = _extract_hook_script_tokens(cmd)
+        if malformed:
+            missing.add(cmd.strip()[:120] or "<malformed-hook-command>")
+            continue
+        for tok in tokens:
+            if not _script_token_exists(tok, settings_path, client):
+                missing.add(tok)
+    return sorted(missing)
+
+
+def hooks_health(settings_path: Path, client: str = "claude") -> dict:
+    """Inspect installed Loom hooks read-only and detect missing script targets.
+
+    Returns {"events": list[str], "missing_scripts": list[str]}. Never executes commands.
+    """
+    norm_client = _normalize_config_client(client)
+    path = Path(settings_path)
+    if not path.is_file():
+        return {"events": [], "missing_scripts": []}
+    try:
+        data = _read_settings(path)
     except HookError:
-        return []
+        return {"events": [], "missing_scripts": []}
+
+    events: list[str] = []
+    commands: list[str] = []
+
     if norm_client == "antigravity":
         entry = data.get(ANTIGRAVITY_HOOK_KEY)
         if not isinstance(entry, dict) or entry.get("enabled") is False:
-            return []
-        found: list[str] = []
+            return {"events": [], "missing_scripts": []}
         pre_entries = entry.get("PreToolUse")
-        if isinstance(pre_entries, list) and any(_is_loom_hook_entry(e) for e in pre_entries):
-            found.append("PreToolUse")
+        if isinstance(pre_entries, list):
+            pre_cmds = [
+                str(item.get("command", ""))
+                for group in pre_entries
+                if isinstance(group, dict) and isinstance(group.get("hooks"), list)
+                for item in group["hooks"]
+                if _is_loom_handler(item)
+            ]
+            if pre_cmds:
+                events.append("PreToolUse")
+                commands.extend(pre_cmds)
         stop_entries = entry.get("Stop")
-        if isinstance(stop_entries, list) and any(_is_loom_handler(e) for e in stop_entries):
-            found.append("Stop")
-        return found
+        if isinstance(stop_entries, list):
+            stop_cmds = [
+                str(item.get("command", ""))
+                for item in stop_entries
+                if _is_loom_handler(item)
+            ]
+            if stop_cmds:
+                events.append("Stop")
+                commands.extend(stop_cmds)
+        sess_entries = entry.get("SessionStart")
+        if isinstance(sess_entries, list):
+            commands.extend(
+                str(item.get("command", ""))
+                for item in sess_entries
+                if _is_loom_handler(item)
+            )
+        return {"events": events, "missing_scripts": _collect_missing_scripts(commands, path, "antigravity")}
 
     existing_hooks = data.get("hooks")
     if not isinstance(existing_hooks, dict):
-        return []
-    found = []
+        return {"events": [], "missing_scripts": []}
     for event in ("PreToolUse", "Stop"):
         entries = existing_hooks.get(event)
-        if isinstance(entries, list) and any(_is_loom_hook_entry(e) for e in entries):
-            found.append(event)
-    return found
+        if isinstance(entries, list):
+            ev_cmds = [
+                str(item.get("command", ""))
+                for group in entries
+                if isinstance(group, dict) and isinstance(group.get("hooks"), list)
+                for item in group["hooks"]
+                if _is_loom_handler(item)
+            ]
+            if ev_cmds:
+                events.append(event)
+                commands.extend(ev_cmds)
+    sess_entries = existing_hooks.get("SessionStart")
+    if isinstance(sess_entries, list):
+        commands.extend(
+            str(item.get("command", ""))
+            for group in sess_entries
+            if isinstance(group, dict) and isinstance(group.get("hooks"), list)
+            for item in group["hooks"]
+            if _is_loom_handler(item)
+        )
+    return {"events": events, "missing_scripts": _collect_missing_scripts(commands, path, "claude")}
+
+
+def hooks_installed(settings_path: Path, *, client: str = "claude") -> list[str]:
+    return hooks_health(settings_path, client)["events"]
 
 
 def cmd_hooks(args) -> int:

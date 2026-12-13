@@ -119,7 +119,7 @@ loom run --agent codex           # Codex CLI (or o3@codex)
 loom run --agent agy             # Antigravity CLI (--mode accept-edits)
 loom run --agent grok            # Grok Build CLI
 loom run --agent dsh             # DeepSeek Harness CLI
-loom run --agent deepseek        # direct API with retries & token telemetry (also: xai, openai, gemini, anthropic, api)
+loom run --agent deepseek        # direct API with edit_file, retries & token/cache telemetry (also: xai, openai, gemini, anthropic, api)
 loom run --agent app             # interactive handoff for Claude Code App / Antigravity / Web
 loom run --dry-run --agent claude  # read-only pre-flight check (seal, budget, agents, GPUs)
 ```
@@ -164,7 +164,8 @@ loom report ~/research         # portfolio metrics table: cycles, GPU-s, tokens 
 loom answer "Use lr=1e-4"      # record researcher decision and unblock a waiting thread
 loom history                   # chronological cycle timeline (alias: loom log)
 loom rollback 3 --dry-run      # thread-scoped checkpoint restore from cycle 3
-loom doctor                    # check Python, git, GPUs, CLIs/APIs, hooks, seal
+loom doctor                    # check Python, git, GPUs, CLIs/APIs, hooks (incl. stale paths), seal
+loom check --verify            # run sealed verify_cmd read-only without closing a cycle
 loom status                    # disk, GPUs, GPU pool leases, ready agents, cooldowns
 loom stop ~/research           # stop running threads cleanly after their current cycle
 ```

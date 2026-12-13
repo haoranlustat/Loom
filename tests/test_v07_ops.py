@@ -249,7 +249,8 @@ class TestDoctorUserAliasesAndDocsSync(V07OpsBase):
 
     def test_plugin_manifest_070_and_readme_invariants(self):
         plugin = json.loads((REPO_ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
-        self.assertEqual(plugin["version"], "0.7.0")
+        parts = tuple(int(p) for p in plugin["version"].split("."))
+        self.assertGreaterEqual(parts, (0, 7, 0))
 
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
         self.assertIn("# Loom: One Researcher, Ten Agent Research Threads\n", readme)

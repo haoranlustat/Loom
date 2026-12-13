@@ -74,7 +74,8 @@ and terminates hung process groups cleanly on timeout or `SIGTERM`.
   launch) before starting an unattended run.
 - **Optional Finish Gate (`cycle.verify_cmd`):** Sealed in `loom.toml`. Runs in
   `thread.root` in its own process group before `loom done finished` is accepted;
-  non-zero exit or timeout refuses closure.
+  non-zero exit or timeout refuses closure. `loom check --verify` runs the
+  sealed `verify_cmd` read-only on demand (refusing unsealed/changed threads).
 - **Optional Git Checkpointing (`cycle.auto_commit = true`):** Acquires
   `<git-common-dir>/loom-commit.lock`, verifies no merge/rebase is active and no
   pre-existing staged changes exist in the index, stages only non-ignored project
@@ -87,11 +88,12 @@ and terminates hung process groups cleanly on timeout or `SIGTERM`.
 - **Model/Harness Freedom (`agents.py`):** Uniform `AgentSpec` interface over CLI
   harnesses (`claude`, `codex`, `agy --mode accept-edits`, `grok`, `dsh`), direct
   OpenAI-compatible and Anthropic APIs (`deepseek`, `xai`, `openai`, `gemini`,
-  `anthropic`, `api`, with transient 500/502/504/network retries, Anthropic
-  `max_tokens = 8192` default, instant `stepback` `write_file` code guard, and
-  per-cycle token accounting), interactive GUI app handoff (`app`), role
-  overrides (`--stepback-agent`, `--cleanup-agent`), user aliases
-  (`~/.loom/agents.toml`), and raw `-- <cmd>`.
+  `anthropic`, `api`, with transient 500/502/504/network retries, surgical
+  `edit_file` + `write_file` sharing protected-target and `stepback` guards,
+  turn-budget wrap-up notices, Anthropic `max_tokens = 8192` default, and
+  per-cycle + Anthropic prompt-cache token accounting), interactive GUI app
+  handoff (`app`), role overrides (`--stepback-agent`, `--cleanup-agent`), user
+  aliases (`~/.loom/agents.toml`), and raw `-- <cmd>`.
 - **Shared Rate-Limit Cooldown Pool (`~/.loom/cooldown.json`):** Protected by
   `<cooldown>.lock` (`flock`) + atomic `os.replace`. When an API call hits HTTP
   `429`/`503`/`529` or a CLI exits non-zero with rate-limit output (captured via
@@ -153,7 +155,8 @@ and terminates hung process groups cleanly on timeout or `SIGTERM`.
   - `loom doctor [FOLDER] [--json]` runs read-only checks on Python, `git`,
     GPUs/pool writability, cooldowns, CLIs (`shutil.which` only), API env var
     names (never secret values), `~/.loom/agents.toml`, both Claude Code and
-    Antigravity hooks, and thread config/seal/budget/lock health.
+    Antigravity hooks (including stale missing-script detection via
+    `hooks_health`), and thread config/seal/budget/lock health.
   - `loom report [FOLDERS...] [--json | --csv]` computes a standardized
     single-pass O(budget_files + cycles) portfolio report (without running
     `folder_size()` when `thread_gb == 0`) covering:
