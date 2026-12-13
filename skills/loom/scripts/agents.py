@@ -88,6 +88,7 @@ API_HINTS = {
 }
 
 MAX_FILE_BYTES = 32768
+MAX_EDIT_BYTES = 256 * 1024
 MAX_OUTPUT_CHARS = 16384
 MAX_CLI_TAIL_CHARS = 8192
 DEFAULT_MAX_CAPTURE_BYTES = 64 * 1024
@@ -101,6 +102,9 @@ MAX_COOLDOWN_SECONDS = 600.0
 PROTECTED_FILES = {"CHARTER.md", "loom.toml"}
 PROTECTED_FILES_LOWER = {name.lower() for name in PROTECTED_FILES}
 PROSE_EXTENSIONS = {".txt", ".md", ".rst"}
+WRAP_UP_WARNING = (
+    "\n[loom] 3 tool turns remaining in this cycle; update STATE.md and close with `loom done ...`."
+)
 POSIX_SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
 
 RATE_LIMIT_RE = re.compile(
@@ -1196,6 +1200,21 @@ TOOL_DEFS = [
         },
     },
     {
+        "name": "edit_file",
+        "description": "Replace a single exact substring in an existing UTF-8 text file inside the "
+                       "current research thread folder. Fails if old_string is missing or matches "
+                       "more than once. Cannot modify CHARTER.md or loom.toml.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Relative file path"},
+                "old_string": {"type": "string", "description": "Exact unique text to replace"},
+                "new_string": {"type": "string", "description": "Replacement text"},
+            },
+            "required": ["path", "old_string", "new_string"],
+        },
+    },
+    {
         "name": "run_shell",
         "description": "Run a shell command in the thread folder (for experiments, `loom check`, "
                        "and closing the cycle with `loom done`).",
@@ -1242,6 +1261,91 @@ def _same_inode_as_protected(target: Path, root: Path) -> str | None:
     return None
 
 
+def _validate_write_target(
+    cwd: Path,
+    raw_path: str,
+    new_text: str,
+    env: dict[str, str],
+) -> tuple[Path | None, str, str | None]:
+    """Validate a target file path and new content against Loom's write and stepback guards."""
+    root_resolved = cwd.resolve()
+    target = _safe_path(cwd, raw_path)
+    rel = target.relative_to(root_resolved).as_posix()
+    parts_lower = [part.lower() for part in Path(rel).parts]
+    if (
+        rel.lower() in PROTECTED_FILES_LOWER
+        or Path(rel).name.lower() == "charter.md"
+        or (parts_lower and parts_lower[0] == ".loom")
+    ):
+        return None, rel, f"error: {rel} is protected by Loom and cannot be edited directly."
+    if target.exists():
+        matched = _same_inode_as_protected(target, root_resolved)
+        if matched is not None:
+            return None, rel, f"error: {rel} points to protected {matched} and cannot be edited directly."
+    if target == root_resolved or target.is_dir():
+        return None, rel, f"error: cannot overwrite directory: {rel}"
+    if env.get("LOOM_CYCLE_MODE") == "stepback" and rel.lower() != "state.md":
+        in_scratch = False
+        scratch_env = (env.get("LOOM_SCRATCH") or "").strip()
+        raw_scratch = (
+            (Path(scratch_env).expanduser()
+             if Path(scratch_env).expanduser().is_absolute()
+             else root_resolved / Path(scratch_env).expanduser())
+            if scratch_env else (root_resolved / "scratch")
+        )
+        try:
+            # Reject symlinked scratch directory (or symlinked ancestor under thread root,
+            # or `..` traversal under thread root) BEFORE resolving symlinks, so a symlink
+            # `sub -> src` with `LOOM_SCRATCH=sub/scratch` cannot bypass the stepback guard.
+            scratch_dir = raw_scratch.resolve()
+            has_symlink = raw_scratch.is_symlink()
+            if not has_symlink and scratch_dir.is_relative_to(root_resolved) \
+                    and scratch_dir != root_resolved:
+                cur_check = Path(raw_scratch.anchor) if raw_scratch.is_absolute() else Path(".")
+                walk_parts = raw_scratch.parts[1:] if raw_scratch.is_absolute() else raw_scratch.parts
+                under_root = False
+                for part in walk_parts:
+                    cur_check = cur_check / part
+                    if not under_root:
+                        try:
+                            if cur_check.resolve() == root_resolved:
+                                under_root = True
+                        except OSError:
+                            pass
+                    else:
+                        if part == ".." or cur_check.is_symlink():
+                            has_symlink = True
+                            break
+                if not under_root:
+                    has_symlink = True
+            if not has_symlink and scratch_dir.is_relative_to(root_resolved) \
+                    and scratch_dir != root_resolved \
+                    and target.is_relative_to(scratch_dir):
+                in_scratch = True
+        except OSError:
+            pass
+        existing_shebang = False
+        if target.is_file() and not target.is_symlink():
+            try:
+                existing_shebang = target.read_bytes()[:64].startswith(b"#!")
+            except OSError:
+                pass
+        is_plain_prose = (
+            Path(rel).name.lower() != "cmakelists.txt"
+            and Path(rel).suffix.lower() in PROSE_EXTENSIONS
+            and not new_text.startswith("#!")
+            and not existing_shebang
+        )
+        if not in_scratch and not is_plain_prose:
+            return (
+                None,
+                rel,
+                f"error: this cycle is a step back; no code edits allowed ({rel}); "
+                "update STATE.md and close with `loom done stepback`.",
+            )
+    return target, rel, None
+
+
 def _exec_tool(name: str, args: dict, cwd: Path, env: dict[str, str],
                cmd_timeout: float, *, track_pgids: list[int] | None = None) -> str:
     try:
@@ -1257,74 +1361,58 @@ def _exec_tool(name: str, args: dict, cwd: Path, env: dict[str, str],
                 text += f"\n...[truncated, {len(blob)} bytes total]"
             return text
         if name == "write_file":
-            root_resolved = cwd.resolve()
-            target = _safe_path(cwd, args.get("path", ""))
-            rel = target.relative_to(root_resolved).as_posix()
-            parts_lower = [part.lower() for part in Path(rel).parts]
-            if (
-                rel.lower() in PROTECTED_FILES_LOWER
-                or Path(rel).name.lower() == "charter.md"
-                or (parts_lower and parts_lower[0] == ".loom")
-            ):
-                return f"error: {rel} is protected by Loom and cannot be edited directly."
-            if target.exists():
-                matched = _same_inode_as_protected(target, root_resolved)
-                if matched is not None:
-                    return f"error: {rel} points to protected {matched} and cannot be edited directly."
-            if target == root_resolved or target.is_dir():
-                return f"error: cannot overwrite directory: {rel}"
             content = args.get("content")
             if not isinstance(content, str):
                 return "error: content must be a string"
-            if env.get("LOOM_CYCLE_MODE") == "stepback" and rel.lower() != "state.md":
-                in_scratch = False
-                scratch_env = (env.get("LOOM_SCRATCH") or "").strip()
-                raw_scratch = (
-                    (Path(scratch_env).expanduser()
-                     if Path(scratch_env).expanduser().is_absolute()
-                     else root_resolved / Path(scratch_env).expanduser())
-                    if scratch_env else (root_resolved / "scratch")
-                )
-                try:
-                    # Reject symlinked scratch directory (or symlinked ancestor under thread root)
-                    # so a symlink scratch -> src cannot bypass the stepback code guard.
-                    scratch_dir = raw_scratch.resolve()
-                    has_symlink = raw_scratch.is_symlink()
-                    if not has_symlink and scratch_dir.is_relative_to(root_resolved) \
-                            and scratch_dir != root_resolved:
-                        rel_scratch = scratch_dir.relative_to(root_resolved)
-                        cur_check = root_resolved
-                        for part in rel_scratch.parts:
-                            cur_check = cur_check / part
-                            if cur_check.is_symlink():
-                                has_symlink = True
-                                break
-                    if not has_symlink and scratch_dir.is_relative_to(root_resolved) \
-                            and scratch_dir != root_resolved \
-                            and target.is_relative_to(scratch_dir):
-                        in_scratch = True
-                except OSError:
-                    pass
-                existing_shebang = False
-                if target.is_file() and not target.is_symlink():
-                    try:
-                        existing_shebang = target.read_bytes()[:64].startswith(b"#!")
-                    except OSError:
-                        pass
-                is_plain_prose = (
-                    Path(rel).name.lower() != "cmakelists.txt"
-                    and Path(rel).suffix.lower() in PROSE_EXTENSIONS
-                    and not content.startswith("#!")
-                    and not existing_shebang
-                )
-                if not in_scratch and not is_plain_prose:
-                    return (
-                        f"error: this cycle is a step back; no code edits allowed ({rel}); "
-                        "update STATE.md and close with `loom done stepback`."
-                    )
+            target, rel, err = _validate_write_target(cwd, args.get("path", ""), content, env)
+            if err is not None:
+                return err
+            assert target is not None
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(content, encoding="utf-8")
             return f"wrote {rel} ({len(content)} chars)"
+        if name == "edit_file":
+            old_string = args.get("old_string")
+            new_string = args.get("new_string")
+            if not isinstance(old_string, str) or not old_string:
+                return "error: old_string must be a non-empty string"
+            if not isinstance(new_string, str):
+                return "error: new_string must be a string"
+            target, rel, err = _validate_write_target(cwd, args.get("path", ""), "", env)
+            if err is not None:
+                return err
+            assert target is not None
+            if not target.exists():
+                return f"error: file not found: {rel}"
+            if not target.is_file():
+                return f"error: not a regular file: {rel}"
+            size = target.stat().st_size
+            if size > MAX_EDIT_BYTES:
+                return f"error: {rel} is too large to edit ({size} bytes; max {MAX_EDIT_BYTES} bytes)"
+            blob = target.read_bytes()
+            if len(blob) > MAX_EDIT_BYTES:
+                return f"error: {rel} is too large to edit ({len(blob)} bytes; max {MAX_EDIT_BYTES} bytes)"
+            if b"\x00" in blob:
+                return f"error: binary file ({len(blob)} bytes)"
+            try:
+                original = blob.decode("utf-8")
+            except UnicodeDecodeError:
+                return f"error: {rel} is not valid UTF-8 text"
+            count = original.count(old_string)
+            if count == 0:
+                return f"error: old_string not found in {rel}"
+            if count > 1:
+                return (
+                    f"error: old_string appears {count} times in {rel}; "
+                    "provide more surrounding context so it matches once"
+                )
+            updated = original.replace(old_string, new_string, 1)
+            target, rel, err = _validate_write_target(cwd, args.get("path", ""), updated, env)
+            if err is not None:
+                return err
+            assert target is not None
+            target.write_bytes(updated.encode("utf-8"))
+            return f"edited {rel} (replaced 1 occurrence; {len(updated)} chars)"
         if name == "run_shell":
             command = args.get("command", "")
             if not isinstance(command, str) or not command.strip():
@@ -1373,16 +1461,18 @@ def _nonneg_int(val) -> int | None:
 
 def _accumulate_usage(
     usage,
-    in_key: str,
+    in_keys: str | tuple[str, ...],
     out_key: str,
     totals: list[int | None],
 ) -> None:
     if not isinstance(usage, dict):
         return
-    tin = _nonneg_int(usage.get(in_key))
+    keys = (in_keys,) if isinstance(in_keys, str) else in_keys
+    for key in keys:
+        tin = _nonneg_int(usage.get(key))
+        if tin is not None:
+            totals[0] = (totals[0] or 0) + tin
     tout = _nonneg_int(usage.get(out_key))
-    if tin is not None:
-        totals[0] = (totals[0] or 0) + tin
     if tout is not None:
         totals[1] = (totals[1] or 0) + tout
 
@@ -1495,7 +1585,7 @@ def _loop_openai(
     tool_env.pop("LOOM_CYCLE_TOKENS_IN", None)
     tool_env.pop("LOOM_CYCLE_TOKENS_OUT", None)
 
-    for _ in range(spec.max_turns):
+    for turn_idx in range(spec.max_turns):
         if deadline is not None and time.monotonic() >= deadline:
             return RunResult(
                 ok=False, reason=f"{spec.label} timed out",
@@ -1547,6 +1637,7 @@ def _loop_openai(
                 print(str(msg["content"]).strip(), flush=True)
             return RunResult(ok=True, tokens_in=totals[0], tokens_out=totals[1])
 
+        added_tool_msgs = 0
         for call in tool_calls:
             if deadline is not None and time.monotonic() >= deadline:
                 return RunResult(
@@ -1579,8 +1670,11 @@ def _loop_openai(
                 "tool_call_id": str(call.get("id", "")),
                 "content": result,
             })
+            added_tool_msgs += 1
             if cycle_closed():
                 return RunResult(ok=True, tokens_in=totals[0], tokens_out=totals[1])
+        if added_tool_msgs and spec.max_turns >= 4 and turn_idx == spec.max_turns - 4:
+            messages[-1]["content"] += WRAP_UP_WARNING
 
     return RunResult(
         ok=False, reason=f"{spec.label} reached max turns ({spec.max_turns})",
@@ -1617,7 +1711,7 @@ def _loop_anthropic(
     tool_env.pop("LOOM_CYCLE_TOKENS_IN", None)
     tool_env.pop("LOOM_CYCLE_TOKENS_OUT", None)
 
-    for _ in range(spec.max_turns):
+    for turn_idx in range(spec.max_turns):
         if deadline is not None and time.monotonic() >= deadline:
             return RunResult(
                 ok=False, reason=f"{spec.label} timed out",
@@ -1633,7 +1727,12 @@ def _loop_anthropic(
             if isinstance(data, dict) and data.get("error"):
                 raise AgentError(str(data["error"])[:240])
             if isinstance(data, dict):
-                _accumulate_usage(data.get("usage"), "input_tokens", "output_tokens", totals)
+                _accumulate_usage(
+                    data.get("usage"),
+                    ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"),
+                    "output_tokens",
+                    totals,
+                )
             blocks = data.get("content") or []
             if not isinstance(blocks, list):
                 raise ValueError("missing content blocks")
@@ -1683,6 +1782,8 @@ def _loop_anthropic(
             })
             if cycle_closed():
                 return RunResult(ok=True, tokens_in=totals[0], tokens_out=totals[1])
+        if results and spec.max_turns >= 4 and turn_idx == spec.max_turns - 4:
+            results[-1]["content"] += WRAP_UP_WARNING
         messages.append({"role": "user", "content": results})
 
     return RunResult(

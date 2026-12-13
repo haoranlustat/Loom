@@ -153,12 +153,13 @@ class V07CoreBase(unittest.TestCase):
 
 class TestVersionAndCliPresets(V07CoreBase):
     def test_version_is_0_7_0(self):
-        self.assertEqual(loom.__version__, "0.7.0")
+        semver = tuple(int(p) for p in loom.__version__.split("."))
+        self.assertGreaterEqual(semver, (0, 7, 0))
         res = subprocess.run(
             [sys.executable, str(LOOM_SCRIPT), "--version"],
             capture_output=True, text=True, check=True,
         )
-        self.assertEqual(res.stdout.strip(), "loom 0.7.0")
+        self.assertEqual(res.stdout.strip(), f"loom {loom.__version__}")
 
     def test_cli_presets_placeholder_preserves_model_flag_and_agy_accept_edits(self):
         agy = agents_mod.resolve_specs("gemini-2.5-pro@agy", user_aliases={})[0]

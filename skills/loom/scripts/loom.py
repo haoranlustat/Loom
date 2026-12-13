@@ -48,7 +48,7 @@ import time
 import tomllib
 from pathlib import Path
 
-__version__ = "0.7.0"
+__version__ = "0.8.0"
 
 STORE = ".loom"
 
@@ -1865,7 +1865,25 @@ def cmd_check(args) -> int:
         print(f"The next cycle is a step back: {due}.")
     if not problems:
         print("Within budget.")
-    return 1 if problems else 0
+    if not getattr(args, "verify", False):
+        return 1 if problems else 0
+    if report["sealed"] != "sealed":
+        print(f"Verify refused: {CHARTER} and {CONFIG} must be sealed before running cycle.verify_cmd.")
+        return 1
+    config = thread.config()
+    raw_verify = config["cycle"].get("verify_cmd")
+    if not raw_verify or (isinstance(raw_verify, str) and not raw_verify.strip()):
+        print(f"No verify_cmd configured in {CONFIG}.")
+        return 1 if problems else 0
+    if os.environ.get("LOOM_IN_VERIFY") == "1":
+        print("Verify refused: already running inside cycle.verify_cmd.")
+        return 1
+    ok_verify, verify_err = run_verify_cmd(thread, config)
+    if ok_verify:
+        print("Verify passed.")
+        return 1 if problems else 0
+    print(f"Verify failed: {verify_err}")
+    return 1
 
 
 def cmd_seal(args) -> int:
@@ -3562,9 +3580,11 @@ def main(argv=None) -> int:
     command.add_argument("note", help="one sentence: how this cycle moved toward the goal")
     command.set_defaults(func=cmd_done)
 
-    sub.add_parser("check", parents=[home_parent],
-                   help="the seal, the budget and the disk; exit 1 if any is broken") \
-        .set_defaults(func=cmd_check)
+    command = sub.add_parser("check", parents=[home_parent],
+                             help="the seal, the budget and the disk; exit 1 if any is broken")
+    command.add_argument("--verify", action="store_true",
+                         help="also run sealed cycle.verify_cmd without modifying .loom/ state")
+    command.set_defaults(func=cmd_check)
     sub.add_parser("status", parents=[home_parent],
                    help="disk, GPU, CPU, ready agents, and largest folders") \
         .set_defaults(func=cmd_status)
