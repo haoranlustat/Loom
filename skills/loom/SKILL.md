@@ -142,11 +142,13 @@ loom watch ~/research            # live threads, GPU leases, cooldowns (--once /
 loom stop ~/research             # clean stop after current cycle (--force for SIGTERM)
 ```
 
-For interactive Claude Code CLI/App sessions, install native `PreToolUse` and `Stop`
-lifecycle hooks so sealed files and cycle-closure reminders are enforced automatically:
+For interactive Claude Code or Antigravity sessions, install native `PreToolUse` and
+`Stop` lifecycle hooks so sealed files and cycle-closure reminders are enforced
+automatically:
 
 ```bash
-loom hooks install               # project .claude/settings.json (or --scope user)
+loom hooks install                        # Claude Code (.claude/settings.json, or --scope user)
+loom hooks install --client antigravity   # Antigravity (.agents/hooks.json, or --scope user)
 ```
 
 `loom run` stops after `--max-cycles` (default 20), `--hours`, or per-cycle `--timeout`,
@@ -158,9 +160,10 @@ cycle (with an automatic nudge on retry).
 the last cycle, the next step, what it is asking the researcher, GPU conflicts, and
 anything over budget. Hand that to the researcher as it is.
 
-For operational recovery, metrics, and environment checks:
+For operational recovery, unblocking waiting threads, metrics, and environment checks:
 
 ```bash
+loom answer "Use lr=1e-4"        # record decision in STATE.md and unblock waiting thread (--next STEP)
 loom history --last 20           # chronological cycle timeline (alias: loom log; --json)
 loom rollback 3 --dry-run        # preview or execute thread-scoped restore to cycle 3
 loom report ~/research --json    # portfolio metrics table, --json, or --csv

@@ -3,6 +3,7 @@
 Standard library only, Python 3.11+. Implements:
   - loom history (alias: log)     chronological cycle timeline
   - loom rollback <N> [--dry-run] thread-scoped git checkpoint restore
+  - loom answer [--next STEP] MSG record researcher decision and unblock waiting thread
   - loom report [--json | --csv]  standardized portfolio metrics
   - loom doctor [FOLDER] [--json] environment, GPU, agent, hook, and thread health
 """
@@ -11,11 +12,14 @@ from __future__ import annotations
 import csv
 import datetime as _dt
 import fcntl
+import hashlib
+import inspect as _inspect
 import json
 import math
 import os
 import re
 import shutil
+import statistics
 import subprocess
 import sys
 import threading
@@ -83,6 +87,11 @@ REPORT_CSV_COLUMNS = (
     "running",
     "agents",
     "error",
+    "last_exit_code",
+    "last_stop_reason",
+    "total_cycle_seconds",
+    "median_cycle_seconds",
+    "total_gpu_seconds",
 )
 
 
@@ -93,6 +102,15 @@ class OpsError(Exception):
 # ---------------------------------------------------------------------------
 # loom history (alias: loom log)
 # ---------------------------------------------------------------------------
+
+def _format_cycle_duration(raw) -> str | None:
+    dur = _as_float(raw)
+    if dur is None:
+        return None
+    rounded = round(dur, 1)
+    text = str(int(rounded)) if rounded == int(rounded) else f"{rounded:.1f}"
+    return f"[{text}s]"
+
 
 def cmd_history(args, core) -> int:
     if args.last < 0:
@@ -113,6 +131,12 @@ def cmd_history(args, core) -> int:
         parts = [f"{cyc_tag:<4}", ts, f"{kind:<9}"]
         if cycle.get("agent"):
             parts.append(f"[{cycle['agent']}]")
+        dur_tag = _format_cycle_duration(cycle.get("duration_s"))
+        if dur_tag:
+            parts.append(dur_tag)
+        gpu_raw = str(cycle.get("gpu") or "").strip()
+        if gpu_raw and gpu_raw.lower() != "none":
+            parts.append(f"gpu:{gpu_raw}")
         diff_str = core.format_diff(cycle.get("diff"))
         if diff_str:
             parts.append(diff_str)
@@ -769,8 +793,11 @@ def cmd_rollback(args, core) -> int:
                         }
                         core.append_jsonl(thread.store / "cycles.jsonl", entry)
 
-                        # 5. Clear cleanup baseline and refresh snapshot.json immediately.
+                        # 5. Clear cleanup baseline, clear stale last_run, and refresh snapshot.json immediately.
                         core.clear_cleanup_baseline(thread)
+                        clear_last_run = getattr(core, "clear_last_run", None)
+                        if callable(clear_last_run):
+                            clear_last_run(thread)
                         core.save_snapshot(thread, core.take_snapshot(thread, cache_text=True))
                     finally:
                         fcntl.flock(commit_handle.fileno(), fcntl.LOCK_UN)
@@ -793,6 +820,178 @@ def cmd_rollback(args, core) -> int:
 
 
 # ---------------------------------------------------------------------------
+# loom answer [--home THREAD] [--next STEP] MESSAGE
+# ---------------------------------------------------------------------------
+
+def _parse_state_sections(text: str) -> tuple[list[str], list[tuple[str, list[str]]]]:
+    """Split STATE.md into preamble lines and an ordered list of (heading, body_lines)."""
+    preamble: list[str] = []
+    ordered: list[tuple[str, list[str]]] = []
+    current: list[str] | None = None
+    for line in text.splitlines():
+        if line.startswith("## "):
+            heading = line[3:].strip()
+            body: list[str] = []
+            ordered.append((heading, body))
+            current = body
+        elif current is None:
+            preamble.append(line)
+        else:
+            current.append(line)
+    while preamble and not preamble[-1].strip():
+        preamble.pop()
+    if not preamble:
+        preamble = ["# State"]
+    return preamble, ordered
+
+
+def _render_state_sections(
+    preamble: list[str],
+    ordered: list[tuple[str, str]],
+) -> str:
+    blocks = ["\n".join(preamble).rstrip()]
+    for heading, body in ordered:
+        body_clean = body.strip()
+        blocks.append(f"## {heading}\n{body_clean}" if body_clean else f"## {heading}")
+    return "\n\n".join(blocks) + "\n"
+
+
+def _next_step_hash(text: str, core) -> str:
+    return hashlib.sha256(core.flat(text).encode()).hexdigest()[:12]
+
+
+def cmd_answer(args, core) -> int:
+    flat_msg = core.flat(args.message)
+    if not flat_msg or core.blank(flat_msg):
+        raise OpsError("answer message must not be blank")
+    flat_next: str | None = None
+    if args.next_step is not None:
+        flat_next = core.flat(args.next_step)
+        if not flat_next or core.blank(flat_next):
+            raise OpsError("--next must not be blank")
+        if flat_next.startswith("## "):
+            flat_next = "- " + flat_next
+
+    thread = core.Thread(args.home)
+    config = thread.config()
+    sealed = thread.seal()
+    if sealed != "sealed":
+        raise OpsError(
+            f"{core.CHARTER} is {sealed}; seal the thread with `loom seal` before running `loom answer`"
+        )
+    state_path = thread.root / core.STATE
+    if state_path.is_symlink():
+        raise OpsError(f"{core.STATE} must be a regular file, not a symlink")
+    if not state_path.is_file() or not state_path.read_text(encoding="utf-8").strip():
+        raise OpsError(f"{core.STATE} is missing or empty; create it before running `loom answer`")
+
+    cycles = thread.cycles()
+    lock = core.ThreadLock(thread)
+    lock.acquire({
+        "pid": os.getpid(),
+        "agent": "answer",
+        "started": core.now(),
+        "cycle": len(cycles) + 1,
+        "gpu": "",
+        "gpu_mode": "",
+    })
+    try:
+        # Re-validate under ThreadLock to avoid TOCTOU races.
+        sealed = thread.seal()
+        if sealed != "sealed":
+            raise OpsError(
+                f"{core.CHARTER} is {sealed}; seal the thread with `loom seal` before running `loom answer`"
+            )
+        state_text = state_path.read_text(encoding="utf-8") if state_path.is_file() else ""
+        if not state_text.strip():
+            raise OpsError(f"{core.STATE} is missing or empty; create it before running `loom answer`")
+
+        cycles = thread.cycles()
+        prev_next_hash = core.next_step(thread)
+        last_cycle_next_hash = str(cycles[-1].get("next") or "") if cycles else ""
+        forbidden_hashes = {h for h in (prev_next_hash, last_cycle_next_hash) if h}
+
+        preamble, raw_sections = _parse_state_sections(state_text)
+        # Preserve original heading casing and all custom sections; deduplicate the 3
+        # standard Loom headings by keeping their last occurrence (matching core.sections).
+        standard_keys = ("big picture", "next", "waiting on the researcher")
+        last_idx: dict[str, int] = {}
+        for idx, (heading, _body) in enumerate(raw_sections):
+            low = heading.lower()
+            if low in standard_keys:
+                last_idx[low] = idx
+
+        sec_map = core.sections(state_text)
+        old_big = (sec_map.get("big picture") or "").strip()
+        old_next = (sec_map.get("next") or "").strip()
+
+        date_str = core.now()[:10]
+        decision_line = f"- Researcher decision ({date_str}): {flat_msg}"
+        new_big = decision_line if core.blank(old_big) else f"{old_big}\n{decision_line}"
+
+        if flat_next is not None:
+            new_next = flat_next
+        elif not core.blank(old_next):
+            new_next = f"{core.first_line(old_next)} — apply researcher decision: {core.clip(flat_msg, 160)}"
+        else:
+            new_next = f"Apply researcher decision: {core.clip(flat_msg, 180)}"
+
+        if _next_step_hash(new_next, core) in forbidden_hashes:
+            new_next = f"{new_next} (answered)"
+        suffix_n = 2
+        while _next_step_hash(new_next, core) in forbidden_hashes:
+            new_next = f"{new_next} ({date_str}-{suffix_n})"
+            suffix_n += 1
+
+        new_bodies = {
+            "big picture": new_big,
+            "next": new_next,
+            "waiting on the researcher": "Nothing.",
+        }
+        canonical_titles = {
+            "big picture": "Big picture",
+            "next": "Next",
+            "waiting on the researcher": "Waiting on the researcher",
+        }
+
+        rebuilt: list[tuple[str, str]] = []
+        placed: set[str] = set()
+        for idx, (heading, body_lines) in enumerate(raw_sections):
+            low = heading.lower()
+            if low in standard_keys:
+                if idx != last_idx[low]:
+                    continue
+                rebuilt.append((heading, new_bodies[low]))
+                placed.add(low)
+            else:
+                rebuilt.append((heading, "\n".join(body_lines).strip()))
+
+        for key in standard_keys:
+            if key not in placed:
+                rebuilt.append((canonical_titles[key], new_bodies[key]))
+
+        rendered = _render_state_sections(preamble, rebuilt)
+        core.atomic_write(state_path, rendered)
+
+        clear_last_run = getattr(core, "clear_last_run", None)
+        if callable(clear_last_run):
+            clear_last_run(thread)
+    finally:
+        lock.release()
+
+    line_count = len(rendered.splitlines())
+    limit = int(config["budget"]["state_lines"])
+    print(f"Answered {thread.root.name}: updated {core.STATE} and cleared waiting state.")
+    print(f"  next  {core.clip(new_next, 110)}")
+    if line_count > limit:
+        print(
+            f"Warning: {core.STATE} is {line_count} lines (budget is {limit}); "
+            "shorten it or let the next cleanup cycle trim it."
+        )
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # loom report [FOLDERS...] [--json | --csv]
 # ---------------------------------------------------------------------------
 
@@ -809,6 +1008,45 @@ def _as_int(value, default: int = 0) -> int:
         except ValueError:
             return default
     return default
+
+
+def _as_float(value) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        num = float(value)
+        return num if math.isfinite(num) and num >= 0.0 else None
+    if isinstance(value, str):
+        try:
+            num = float(value.strip())
+        except ValueError:
+            return None
+        return num if math.isfinite(num) and num >= 0.0 else None
+    return None
+
+
+def _concrete_gpu_count(raw_gpu, core) -> int:
+    if not raw_gpu or isinstance(raw_gpu, bool):
+        return 0
+    try:
+        parsed = core.parse_gpu_spec(raw_gpu)
+    except (core._pool.PoolError, ValueError, TypeError):
+        return 0
+    if not parsed or parsed.lower() == "none" or core._pool.pool_request_count(parsed) > 0:
+        return 0
+    return len([tok for tok in parsed.split(",") if tok.strip()])
+
+
+def _fallback_is_last_run_failed(last_run: dict | None, cycles: list[dict], *, finished: bool = False) -> bool:
+    if not isinstance(last_run, dict) or finished:
+        return False
+    if _as_int(last_run.get("exit_code"), 0) == 0:
+        return False
+    for key in ("last_cycle_n", "cycles_total"):
+        val = last_run.get(key)
+        if isinstance(val, int) and not isinstance(val, bool):
+            return len(cycles) <= val
+    return not cycles or str(last_run.get("ts", "")) >= str(cycles[-1].get("ts", ""))
 
 
 def _parse_iso_ts(raw) -> _dt.datetime | None:
@@ -867,6 +1105,11 @@ def _error_report_row(root: Path, exc: Exception) -> dict:
         "running": False,
         "agents": [],
         "error": str(exc),
+        "last_exit_code": None,
+        "last_stop_reason": "",
+        "total_cycle_seconds": 0.0,
+        "median_cycle_seconds": None,
+        "total_gpu_seconds": 0.0,
     }
 
 
@@ -889,11 +1132,41 @@ def _collect_thread_metrics(root: Path, core) -> tuple[dict, dict | None]:
         and last.get("kind") == "finished"
         and bool(last.get("verified"))
     )
+
+    load_last_run = getattr(core, "load_last_run", None)
+    last_run = load_last_run(thread) if callable(load_last_run) else None
+    if last_run is None and not callable(load_last_run):
+        lr_path = thread.store / "last_run.json"
+        if lr_path.is_file():
+            try:
+                raw_lr = json.loads(lr_path.read_text(encoding="utf-8"))
+                if isinstance(raw_lr, dict):
+                    last_run = raw_lr
+            except (OSError, json.JSONDecodeError):
+                last_run = None
+    is_failed_fn = getattr(core, "is_last_run_failed", None)
+    if callable(is_failed_fn):
+        last_run_failed = bool(is_failed_fn(last_run, cycles, finished=finished))
+    else:
+        last_run_failed = _fallback_is_last_run_failed(last_run, cycles, finished=finished)
+
+    is_waiting_fn = getattr(core, "is_thread_waiting", None)
+    if callable(is_waiting_fn):
+        is_waiting = bool(is_waiting_fn(thread, cycles))
+    else:
+        is_waiting = bool(
+            last and last.get("kind") == "waiting"
+            and core.next_step(thread) == last.get("next")
+            and not core.blank(core.sections(thread.text(core.STATE)).get("waiting on the researcher"))
+        )
+
     if live is not None:
         status = "running"
     elif finished:
         status = "finished"
-    elif last and last.get("kind") == "waiting":
+    elif last_run_failed:
+        status = "failed"
+    elif is_waiting:
         status = "waiting"
     else:
         status = "idle"
@@ -921,6 +1194,8 @@ def _collect_thread_metrics(root: Path, core) -> tuple[dict, dict | None]:
     agents_set: set[str] = set()
     first_ts: _dt.datetime | None = None
     last_ts: _dt.datetime | None = None
+    cycle_durations: list[float] = []
+    total_gpu_seconds = 0.0
 
     for cycle in cycles:
         kind = str(cycle.get("kind") or "")
@@ -947,6 +1222,13 @@ def _collect_thread_metrics(root: Path, core) -> tuple[dict, dict | None]:
             lines_added += _as_int(diff.get("lines_added", 0))
             lines_deleted += _as_int(diff.get("lines_deleted", 0))
 
+        dur = _as_float(cycle.get("duration_s"))
+        if dur is not None:
+            cycle_durations.append(dur)
+            gpu_count = _concrete_gpu_count(cycle.get("gpu"), core)
+            if gpu_count > 0:
+                total_gpu_seconds += dur * gpu_count
+
         c_disk = cycle.get("disk")
         if isinstance(c_disk, (int, float)) and not isinstance(c_disk, bool) and math.isfinite(c_disk):
             disk_peak = max(disk_peak, int(c_disk))
@@ -972,6 +1254,17 @@ def _collect_thread_metrics(root: Path, core) -> tuple[dict, dict | None]:
         if first_ts is not None and last_ts is not None
         else 0
     )
+    total_cycle_seconds = round(sum(cycle_durations), 3)
+    median_cycle_seconds = round(float(statistics.median(cycle_durations)), 3) if cycle_durations else None
+    total_gpu_seconds = round(total_gpu_seconds, 3)
+
+    if isinstance(last_run, dict):
+        raw_rc = last_run.get("exit_code")
+        last_exit_code = None if (raw_rc is None or isinstance(raw_rc, bool)) else _as_int(raw_rc, 0)
+        last_stop_reason = str(last_run.get("reason") or "")
+    else:
+        last_exit_code = None
+        last_stop_reason = ""
 
     row = {
         "thread": thread.root.name,
@@ -1013,6 +1306,11 @@ def _collect_thread_metrics(root: Path, core) -> tuple[dict, dict | None]:
         "running": live is not None,
         "agents": agents_seen,
         "error": "",
+        "last_exit_code": last_exit_code,
+        "last_stop_reason": last_stop_reason,
+        "total_cycle_seconds": total_cycle_seconds,
+        "median_cycle_seconds": median_cycle_seconds,
+        "total_gpu_seconds": total_gpu_seconds,
     }
     return row, live
 
@@ -1024,6 +1322,7 @@ def _build_portfolio_summary(rows: list[dict], gpu_owners: dict[str, list[str]],
     finished_unverified = sum(1 for r in rows if r["finished_unverified"])
     within_budget = sum(1 for r in rows if r["within_budget"] and r["status"] != "error")
     running = sum(1 for r in rows if r["status"] == "running")
+    failed = sum(1 for r in rows if r["status"] == "failed")
     waiting = sum(1 for r in rows if r["status"] == "waiting")
     idle = sum(1 for r in rows if r["status"] == "idle")
     errors = sum(1 for r in rows if r["status"] == "error")
@@ -1032,6 +1331,7 @@ def _build_portfolio_summary(rows: list[dict], gpu_owners: dict[str, list[str]],
     total_detail = sum(r["cycles_detail"] for r in rows)
     total_work = total_principle + total_detail
     principle_ratio = round(total_principle / total_work, 4) if total_work > 0 else None
+    total_gpu_seconds = round(sum(float(r.get("total_gpu_seconds") or 0.0) for r in rows), 3)
 
     gpu_conflicts = sum(1 for owners in gpu_owners.values() if len(owners) > 1)
     pool_dir = core._pool.default_pool_dir(roots[0] if roots else Path.cwd())
@@ -1052,6 +1352,7 @@ def _build_portfolio_summary(rows: list[dict], gpu_owners: dict[str, list[str]],
         "finished_unverified": finished_unverified,
         "threads_within_budget": within_budget,
         "threads_running": running,
+        "threads_failed": failed,
         "threads_waiting": waiting,
         "threads_idle": idle,
         "threads_error": errors,
@@ -1063,6 +1364,7 @@ def _build_portfolio_summary(rows: list[dict], gpu_owners: dict[str, list[str]],
         "principle_ratio": principle_ratio,
         "oscillations_total": sum(r["oscillations"] for r in rows),
         "stepback_code_edits_total": sum(r["stepback_code_edits"] for r in rows),
+        "total_gpu_seconds": total_gpu_seconds,
         "gpu_conflicts": gpu_conflicts,
         "active_gpu_leases": active_gpu_leases,
         "active_cooldowns": active_cooldowns,
@@ -1102,12 +1404,13 @@ def _render_report_table(rows: list[dict], summary: dict, core) -> str:
     pr = f"{summary['principle_ratio']:.2f}" if summary["principle_ratio"] is not None else "-"
     comp = f"{summary['completion_rate'] * 100:.0f}%"
     budg = f"{summary['budget_compliance_rate'] * 100:.0f}%"
+    failed_part = f", {summary['threads_failed']} failed" if summary["threads_failed"] else ""
     out += [
         "",
         (
             f"Portfolio: {summary['threads_finished']}/{summary['threads_total']} finished "
             f"({comp}; {summary['finished_verified']} verified, "
-            f"{summary['finished_unverified']} unverified), "
+            f"{summary['finished_unverified']} unverified{failed_part}), "
             f"{summary['threads_within_budget']}/{summary['threads_total']} within budget ({budg}), "
             f"{summary['cycles_total']} cycles (principle ratio {pr}), "
             f"{summary['oscillations_total']} oscillations, "
@@ -1116,7 +1419,8 @@ def _render_report_table(rows: list[dict], summary: dict, core) -> str:
         (
             f"Resources: {summary['gpu_conflicts']} GPU conflict(s), "
             f"{summary['active_gpu_leases']} active GPU lease(s), "
-            f"{summary['active_cooldowns']} active cooldown(s)."
+            f"{summary['active_cooldowns']} active cooldown(s), "
+            f"{summary['total_gpu_seconds']:.1f} GPU-s."
         ),
     ]
     if errors:
@@ -1172,8 +1476,9 @@ def cmd_report(args, core) -> int:
         for row in rows:
             csv_row = dict(row)
             csv_row["agents"] = ";".join(row["agents"])
-            if csv_row["principle_ratio"] is None:
-                csv_row["principle_ratio"] = ""
+            for nullable in ("principle_ratio", "last_exit_code", "median_cycle_seconds"):
+                if csv_row.get(nullable) is None:
+                    csv_row[nullable] = ""
             writer.writerow(csv_row)
     else:
         sys.stdout.write(_render_report_table(rows, summary, core))
@@ -1383,7 +1688,7 @@ def cmd_doctor(args, core) -> int:
                 "detail": _sanitize_alias_error(agents_path, exc),
             })
 
-    # 8. claude_hooks
+    # 8. claude_hooks & antigravity_hooks
     hook_home = str(thread.root) if thread is not None else (str(target_dir) if target_dir.is_dir() else None)
     proj_settings = core._hooks.resolve_settings_path("project", None, hook_home)
     user_settings = core._hooks.resolve_settings_path("user", None, hook_home)
@@ -1407,6 +1712,38 @@ def cmd_doctor(args, core) -> int:
         "detail": hook_detail,
         "project": proj_hooks,
         "user": user_hooks,
+    })
+
+    agy_proj_hooks: list[str] = []
+    agy_user_hooks: list[str] = []
+    resolve_sig = _inspect.signature(core._hooks.resolve_settings_path)
+    installed_sig = _inspect.signature(core._hooks.hooks_installed)
+    if "client" in resolve_sig.parameters and "client" in installed_sig.parameters:
+        agy_proj_path = core._hooks.resolve_settings_path("project", None, hook_home, client="antigravity")
+        agy_user_path = core._hooks.resolve_settings_path("user", None, hook_home, client="antigravity")
+        agy_proj_hooks = core._hooks.hooks_installed(agy_proj_path, client="antigravity")
+        agy_user_hooks = core._hooks.hooks_installed(agy_user_path, client="antigravity")
+    agy_ready = ("PreToolUse" in agy_proj_hooks and "Stop" in agy_proj_hooks) or (
+        "PreToolUse" in agy_user_hooks and "Stop" in agy_user_hooks
+    )
+    if agy_ready:
+        where = []
+        if agy_proj_hooks:
+            where.append(f"project ({', '.join(agy_proj_hooks)})")
+        if agy_user_hooks:
+            where.append(f"user ({', '.join(agy_user_hooks)})")
+        agy_detail = "installed: " + "; ".join(where)
+    else:
+        agy_detail = (
+            "not installed (optional: run `loom hooks install --client antigravity` "
+            "for Antigravity)"
+        )
+    checks.append({
+        "name": "antigravity_hooks",
+        "status": "ok" if agy_ready else "warn",
+        "detail": agy_detail,
+        "project": agy_proj_hooks,
+        "user": agy_user_hooks,
     })
 
     # 9. thread_* checks (only if pointing at / inside a thread, or explicit path missing)
@@ -1525,7 +1862,7 @@ def cmd_doctor(args, core) -> int:
         print(hdr)
         for c in checks:
             tag = c["status"].upper()
-            print(f"  [{tag:<4}] {c['name']:<15} {c['detail']}")
+            print(f"  [{tag:<4}] {c['name']:<18} {c['detail']}")
         ok_n = sum(1 for c in checks if c["status"] == "ok")
         warn_n = sum(1 for c in checks if c["status"] == "warn")
         fail_n = sum(1 for c in checks if c["status"] == "fail")
@@ -1571,6 +1908,20 @@ def register(sub, parents=None, core=None) -> None:
         help="preview files to restore/remove without modifying disk",
     )
     cmd.set_defaults(func=lambda args, _c=core: cmd_rollback(args, _c))
+
+    cmd = sub.add_parser(
+        "answer",
+        parents=shared,
+        help="record researcher decision in STATE.md and unblock a waiting thread",
+    )
+    cmd.add_argument(
+        "--next",
+        dest="next_step",
+        metavar="STEP",
+        help="explicit replacement text for `## Next` in STATE.md",
+    )
+    cmd.add_argument("message", help="researcher answer or decision to record")
+    cmd.set_defaults(func=lambda args, _c=core: cmd_answer(args, _c))
 
     cmd = sub.add_parser(
         "report",

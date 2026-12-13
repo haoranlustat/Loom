@@ -1,7 +1,7 @@
 {
   "name": "loom",
   "description": "Keeps research agents on the goal, simple, within resources, and working: one researcher, ten agent research threads.",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "author": {
     "name": "Haoran Lu",
     "url": "https://github.com/haoranlustat"

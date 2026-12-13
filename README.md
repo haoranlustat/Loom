@@ -147,7 +147,8 @@ loom stop ~/research             # stop running or GPU-waiting threads cleanly
 Every cycle is diff-checked without requiring git: `stepback` rejects code edits,
 `cleanup` verifies measurable reduction, `loom.toml` accepts optional `verify_cmd`
 (finish gate) and `auto_commit = true` (per-cycle git checkpointing), and interactive
-Claude Code sessions can enforce the same guards via `loom hooks install`.
+Claude Code or Antigravity sessions can enforce the same guards via
+`loom hooks install` (or `--client antigravity`).
 
 Every run stops by itself after 20 cycles (`--max-cycles`, `--hours`, `--timeout`),
 when the thread is finished or waiting on you, when the disk reaches its stop mark,
@@ -159,6 +160,7 @@ or when you run `loom stop`.
 loom watch ~/research          # live portfolio view (or --once / --json)
 loom threads ~/research        # live status, goal, last cycle, next step, asks
 loom report ~/research         # portfolio metrics table (or --json / --csv)
+loom answer "Use lr=1e-4"      # record researcher decision and unblock a waiting thread
 loom history                   # chronological cycle timeline (alias: loom log)
 loom rollback 3 --dry-run      # thread-scoped checkpoint restore from cycle 3
 loom doctor                    # check Python, git, GPUs, CLIs/APIs, hooks, seal

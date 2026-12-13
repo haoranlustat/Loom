@@ -15,7 +15,7 @@ and no external runtime dependencies.
 | Layer 3: Heterogeneous Execution, Interactive Hooks & Cooldowns       |
 |   CLIs (claude/codex/agy/grok/dsh), OpenAI/Anthropic APIs, App mode   |
 |   Shared rate-limit cooldowns (~/.loom/cooldown.json)                 |
-|   Claude Code lifecycle hooks (PreToolUse / Stop / SessionStart)      |
+|   Dual-client native hooks: Claude Code + Antigravity (PreToolUse/Stop)|
 +-----------------------------------------------------------------------+
 | Layer 2: Cycle Execution, Diff/Verify Enforcement & Checkpointing     |
 |   Fresh-context loop, auto-nudge, process-group timeout               |
@@ -62,9 +62,13 @@ and terminates hung process groups cleanly on timeout or `SIGTERM`.
   cleanup` rejects no-op cleanups, file additions, or code growth, requiring a
   measurable reduction (fewer files, shallower depth, shorter `STATE.md`, smaller
   code or `scratch/`, or reduced disk usage).
-- **Objective Cycle Deltas:** Every record in `.loom/cycles.jsonl` captures
-  `diff` (`added`, `removed`, `modified`, `code_changed`, `loc_delta`,
-  `lines_added`, `lines_deleted`, `bytes_delta`, `state_delta`).
+- **Objective Cycle Deltas & Telemetry:** Every record in `.loom/cycles.jsonl`
+  captures `diff` (`added`, `removed`, `modified`, `code_changed`, `loc_delta`,
+  `lines_added`, `lines_deleted`, `bytes_delta`, `state_delta`), plus optional
+  per-cycle `duration_s` and concrete `gpu` IDs exported by `loom run`.
+  Termination status is recorded in constant-space `.loom/last_run.json` and
+  surfaced as `FAILED` in `loom watch`, `loom threads`, and `loom report` until
+  a subsequent cycle, seal, rollback, or `loom answer` clears it.
 - **Optional Finish Gate (`cycle.verify_cmd`):** Sealed in `loom.toml`. Runs in
   `thread.root` in its own process group before `loom done finished` is accepted;
   non-zero exit or timeout refuses closure.
@@ -90,14 +94,18 @@ and terminates hung process groups cleanly on timeout or `SIGTERM`.
   providers to the next fallback; if all providers are cooling, runners wait
   cleanly (interruptible by `.loom/STOP` and `--hours`) and clear cooldown on
   success.
-- **Native Interactive Lifecycle Hooks (`hooks.py`):** `loom hooks install`
-  merges Claude Code `PreToolUse` and `Stop` hooks non-destructively into
-  `.claude/settings.json` or `~/.claude/settings.json`. `PreToolUse` blocks
-  direct edits or shell writes to sealed `CHARTER.md`, sealed `loom.toml`, and
-  `.loom/`, plus code edits during `stepback` and new file creation during
-  over-budget `cleanup`. `Stop` reminds the agent to update `STATE.md` and run
-  `loom done` when code changed without closing a cycle (guarded by
-  `stop_hook_active` so it never loops). Hooks fail open outside Loom threads.
+- **Dual-Client Native Interactive Lifecycle Hooks (`hooks.py`):** `loom hooks
+  install [--client claude|antigravity]` merges native `PreToolUse` and `Stop`
+  hooks non-destructively into Claude Code (`.claude/settings.json` /
+  `~/.claude/settings.json`) or Antigravity (`.agents/hooks.json` /
+  `~/.gemini/config/hooks.json`, emitting strict protojson responses).
+  `PreToolUse` blocks direct edits or shell writes to sealed `CHARTER.md`,
+  sealed `loom.toml`, and `.loom/`, plus code edits during `stepback` and new
+  file creation during over-budget `cleanup`. `Stop` reminds the agent to
+  update `STATE.md` and run `loom done` when code changed without closing a
+  cycle (guarded by `stop_hook_active` / `continuationActive` and
+  `terminationReason` so it never loops or hijacks cancellations). Hooks fail
+  open outside Loom threads.
 
 ### Layer 4: Portfolio Control & Dynamic Shared GPU Pool
 
@@ -120,18 +128,26 @@ and terminates hung process groups cleanly on timeout or `SIGTERM`.
   `loom stop` stops running or GPU-waiting threads cleanly (or `--force` with `SIGTERM`).
 - **Operational Recovery, Diagnostics & Metrics (`ops.py`):**
   - `loom history` (alias `loom log`) prints chronological cycle records from
-    `.loom/cycles.jsonl` (`--last N`, `--json`).
+    `.loom/cycles.jsonl` (`--last N`, `--json`), including `[<d>s]` duration
+    and `gpu:<id>` tags when recorded.
+  - `loom answer [--next STEP] MESSAGE` unblocks a `WAITING` (or active) thread
+    under `ThreadLock`: appends the researcher's decision to `## Big picture`,
+    advances `## Next` so `loom up` resumes immediately, resets
+    `## Waiting on the researcher` to `Nothing.`, preserves custom `STATE.md`
+    sections, clears stale failed `last_run.json`, and never touches sealed
+    `CHARTER.md`, `loom.toml`, or `snapshot.json`.
   - `loom rollback <N> [--dry-run]` performs a thread-scoped git checkpoint
     restore without `git reset --hard` or mutating `.git/index`: it extracts
     cycle `N`'s files strictly under `thread.root` via `git cat-file`, removes
     post-`N` project files, preserves sealed `CHARTER.md` and `loom.toml` plus
-    `.loom/`, `scratch/`, `ignore`, `.env*`, hidden files, and nested child
-    threads, optionally creates one forward commit when `auto_commit = true`,
-    appends a `"kind": "rollback"` ledger entry, and refreshes `.loom/snapshot.json`.
+    `STATE.md` (when absent from `<sha>`), `.loom/`, `scratch/`, `ignore`,
+    `.env*`, hidden files, and nested child threads, optionally creates one
+    forward commit when `auto_commit = true`, appends a `"kind": "rollback"`
+    ledger entry, clears stale `last_run.json`, and refreshes `.loom/snapshot.json`.
   - `loom doctor [FOLDER] [--json]` runs read-only checks on Python, `git`,
     GPUs/pool writability, cooldowns, CLIs (`shutil.which` only), API env var
-    names (never secret values), `~/.loom/agents.toml`, Claude hooks, and
-    thread config/seal/budget/lock health.
+    names (never secret values), `~/.loom/agents.toml`, both Claude Code and
+    Antigravity hooks, and thread config/seal/budget/lock health.
   - `loom report [FOLDERS...] [--json | --csv]` computes a standardized
     single-pass O(budget_files + cycles) portfolio report (without running
     `folder_size()` when `thread_gb == 0`) covering:
@@ -144,15 +160,16 @@ and terminates hung process groups cleanly on timeout or `SIGTERM`.
       `state_lines_budget`, `within_budget`, `budget_violations`,
       `net_loc_delta`, `net_bytes_delta`, `lines_added`, `lines_deleted`,
       `disk_peak_pct`, `commits`, `elapsed_seconds`, `gpu_config`, `running`,
-      `agents`, `error`.
+      `agents`, `error`, `last_exit_code`, `last_stop_reason`,
+      `total_cycle_seconds`, `median_cycle_seconds`, `total_gpu_seconds`.
     - **Portfolio summary:** `threads_total`, `threads_finished`,
       `threads_verified`, `finished_verified`, `finished_unverified`,
-      `threads_within_budget`, `threads_running`, `threads_waiting`,
-      `threads_idle`, `threads_error`, `completion_rate`,
+      `threads_within_budget`, `threads_running`, `threads_failed`,
+      `threads_waiting`, `threads_idle`, `threads_error`, `completion_rate`,
       `budget_compliance_rate`, `cycles_total`, `rollbacks_total`,
       `baseline_missing_cycles_total`, `principle_ratio`, `oscillations_total`,
-      `stepback_code_edits_total`, `gpu_conflicts`, `active_gpu_leases`,
-      `active_cooldowns`.
+      `stepback_code_edits_total`, `total_gpu_seconds`, `gpu_conflicts`,
+      `active_gpu_leases`, `active_cooldowns`.
 
 ## 2. Lock Ordering Invariant
 
@@ -171,8 +188,8 @@ All `fcntl.flock` locks are opened non-inheritable (`O_CLOEXEC`) and follow a st
 | File | Responsibility |
 |---|---|
 | `skills/loom/scripts/loom.py` | Thread state, seal, snapshots, cycle-diff & `verify_cmd`, `auto_commit`, log rotation, `run`, `up`, `watch`, CLI |
-| `skills/loom/scripts/ops.py` | Operational recovery & observability: `history`/`log`, thread-scoped `rollback`, `report`, `doctor` |
+| `skills/loom/scripts/ops.py` | Operational recovery & observability: `history`/`log`, `answer`, thread-scoped `rollback`, `report`, `doctor` |
 | `skills/loom/scripts/agents.py` | CLI/API/App runners, live output tee, shared `~/.loom/cooldown.json` pool |
 | `skills/loom/scripts/pool.py` | OS-`flock` shared GPU pool (dynamic & static leases), lock-safe status |
-| `skills/loom/scripts/hooks.py` | Claude Code `PreToolUse` / `Stop` / `SessionStart` hooks and settings installer |
+| `skills/loom/scripts/hooks.py` | Dual-client Claude Code & Antigravity `PreToolUse` / `Stop` / `SessionStart` hooks and installers |
 | `skills/loom/scripts/claims.py` | Optional typed claims, frozen evidence, blind falsification packets, `delta` |
