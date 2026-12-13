@@ -37,7 +37,10 @@ Every research thread is a standalone folder containing:
 - `loom.toml`: Budgets (`files`, `depth`, `state_lines`), cycle rules
   (`step_back_every`, `detail_streak`, `timeout_seconds`, optional `verify_cmd`,
   `verify_timeout_seconds`, `auto_commit`), resource rules (`disk_clean_at`,
-  `disk_stop_at`, `thread_gb`, `scratch`, `gpu`, `gpu_pool`), and optional `[agents]`.
+  `disk_stop_at`, `thread_gb`, `scratch`, `gpu`, `gpu_pool`, `log_max_mb`), and
+  optional `[agents]`. Validated strictly against the known schema with typo
+  suggestions so misconfigured keys fail fast at `loom seal` instead of silently
+  falling back to defaults.
 - `STATE.md`: The thread's only cross-cycle memory (`Big picture`, `Next`,
   `Waiting on the researcher`), rewritten every cycle.
 - `.loom/seal.json`: SHA-256 fingerprint of `CHARTER.md` and `loom.toml`. Any
@@ -88,13 +91,14 @@ and terminates hung process groups cleanly on timeout or `SIGTERM`.
 
 - **Model/Harness Freedom (`agents.py`):** Uniform `AgentSpec` interface over CLI
   harnesses (`claude`, `codex`, `agy --mode accept-edits`, `grok`, `dsh`), direct
-  OpenAI-compatible and Anthropic APIs (`deepseek`, `xai`, `openai`, `gemini`,
-  `anthropic`, `api`, with transient 500/502/504/network retries, line-range
-  `read_file`, surgical `edit_file` + `write_file` sharing protected-target and
-  `stepback` guards, turn-budget wrap-up notices, Anthropic `max_tokens = 8192`
-  default, and per-cycle + Anthropic prompt-cache token accounting), interactive
-  GUI app handoff (`app`), role overrides (`--stepback-agent`, `--cleanup-agent`),
-  user aliases (`~/.loom/agents.toml`), and raw `-- <cmd>`.
+  OpenAI-compatible and Anthropic APIs (`deepseek`, `xai`, `openai` including
+  `o1`/`o3`/`o4`/`gpt-5` `max_completion_tokens`, `gemini`, `anthropic`, `api`,
+  with transient 500/502/504/network retries, line-range `read_file`, surgical
+  `edit_file` + `write_file` sharing protected-target and `stepback` guards,
+  turn-budget wrap-up notices, Anthropic `max_tokens = 8192` default, and
+  per-cycle + Anthropic prompt-cache token accounting), interactive GUI app
+  handoff (`app`), role overrides (`--stepback-agent`, `--cleanup-agent`), user
+  aliases (`~/.loom/agents.toml`), and raw `-- <cmd>`.
 - **Shared Rate-Limit Cooldown Pool (`~/.loom/cooldown.json`):** Protected by
   `<cooldown>.lock` (`flock`) + atomic `os.replace`. When an API call hits HTTP
   `429`/`503`/`529` or a CLI exits non-zero with rate-limit output (captured via
@@ -111,9 +115,11 @@ and terminates hung process groups cleanly on timeout or `SIGTERM`.
   including `apply_patch` header enforcement), or Antigravity
   (`.agents/hooks.json` / `~/.gemini/config/hooks.json`, emitting strict
   protojson responses). `PreToolUse` blocks direct edits, `apply_patch`
-  updates/deletes, or shell writes to sealed `CHARTER.md`, sealed `loom.toml`,
-  and `.loom/`, plus code edits during `stepback` and new file creation during
-  over-budget `cleanup`. `Stop` reminds the agent to update `STATE.md` and run
+  updates/deletes, or shell writes (including wrapped `env`/`command`/`exec`/
+  `nice`/`nohup`/`timeout`/`sudo`, in-place `sed`/`perl`/`awk`, and destructive
+  `git rm`/`mv`/`checkout`/`restore`/`clean`/`reset --hard`) to sealed
+  `CHARTER.md`, sealed `loom.toml`, and `.loom/`, plus code edits during
+  `stepback` and new file creation during over-budget `cleanup`. `Stop` reminds the agent to update `STATE.md` and run
   `loom done` when code changed without closing a cycle (guarded by
   `stop_hook_active` / `continuationActive` and `terminationReason` so it never
   loops or hijacks cancellations). Hooks fail open outside Loom threads.

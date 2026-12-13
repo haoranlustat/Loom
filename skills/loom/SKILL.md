@@ -104,7 +104,7 @@ This part is the researcher's, or yours when they ask you to set one up.
 ```bash
 loom init sparse-attention     # CHARTER.md, STATE.md, loom.toml, scratch/
 # the researcher fills in CHARTER.md, and adjusts the budget in loom.toml if needed
-loom seal                      # from here on, a change to either file is flagged
+loom seal                      # validates loom.toml strictly against typos and freezes both files
 ```
 
 To keep an agent working without anyone prompting it, `loom run` starts a fresh
@@ -118,7 +118,7 @@ loom run --agent codex           # Codex CLI (or o3@codex)
 loom run --agent agy             # Antigravity CLI (--mode accept-edits)
 loom run --agent grok            # Grok Build CLI
 loom run --agent dsh             # DeepSeek Harness CLI
-loom run --agent deepseek        # direct API with line-range read_file, edit_file, retries, turn-budget notice & token/cache telemetry (also: xai, openai, gemini, anthropic, api)
+loom run --agent deepseek        # direct API with line-range read_file, edit_file, retries, reasoning max_completion_tokens & token/cache telemetry (also: xai, openai, gemini, anthropic, api)
 loom run --agent app             # copy-paste handoff for Claude Code App / Antigravity / Web
 loom run --dry-run --agent claude  # read-only pre-flight check without acquiring locks
 loom run -- claude -p --dangerously-skip-permissions   # any custom command
@@ -146,8 +146,9 @@ loom stop ~/research             # clean stop after current cycle (--force for S
 ```
 
 For interactive Claude Code, Codex, or Antigravity sessions, install native
-`PreToolUse` and `Stop` lifecycle hooks so sealed files and cycle-closure reminders
-are enforced automatically:
+`PreToolUse` and `Stop` lifecycle hooks so sealed files (including shell wrappers,
+in-place edits, `apply_patch`, and destructive `git` commands) and cycle-closure
+reminders are enforced automatically:
 
 ```bash
 loom hooks install                        # Claude Code (.claude/settings.json, or --scope user)

@@ -80,7 +80,7 @@ in when you like.
 
 ## How to use it
 
-**1. Install the skill** for the agent you use. Python 3.11 or newer; nothing else.
+**1. Install the skill** for the agent you use. Python 3.11 or newer on Linux or macOS; nothing else.
 
 ```bash
 git clone https://github.com/haoranlustat/loom && cd loom
@@ -119,7 +119,7 @@ loom run --agent codex           # Codex CLI (or o3@codex)
 loom run --agent agy             # Antigravity CLI (--mode accept-edits)
 loom run --agent grok            # Grok Build CLI
 loom run --agent dsh             # DeepSeek Harness CLI
-loom run --agent deepseek        # direct API with line-range read_file, edit_file, retries & token/cache telemetry (also: xai, openai, gemini, anthropic, api)
+loom run --agent deepseek        # direct API with line-range read_file, edit_file, retries, reasoning max_completion_tokens & token/cache telemetry (also: xai, openai, gemini, anthropic, api)
 loom run --agent app             # interactive handoff for Claude Code App / Antigravity / Web
 loom run --dry-run --agent claude  # read-only pre-flight check (seal, budget, agents, GPUs)
 ```
@@ -145,11 +145,12 @@ loom watch ~/research            # live dashboard: threads, GPU leases, cooldown
 loom stop ~/research             # stop running or GPU-waiting threads cleanly
 ```
 
-Every cycle is diff-checked without requiring git: `stepback` rejects code edits,
-`cleanup` verifies measurable reduction, `loom.toml` accepts optional `verify_cmd`
-(finish gate) and `auto_commit = true` (per-cycle git checkpointing), and interactive
-Claude Code, Codex, or Antigravity sessions can enforce the same guards via
-`loom hooks install` (or `--client codex` / `--client antigravity`).
+Every cycle is diff-checked without requiring git: `loom.toml` is strictly validated
+against typos on `loom seal`, `stepback` rejects code edits, `cleanup` verifies
+measurable reduction, `loom.toml` accepts optional `verify_cmd` (finish gate) and
+`auto_commit = true` (per-cycle git checkpointing), and interactive Claude Code,
+Codex, or Antigravity sessions enforce the same sealed-file, shell/git, and cycle
+guards via `loom hooks install` (or `--client codex` / `--client antigravity`).
 
 Every run stops by itself after 20 cycles (`--max-cycles`, `--hours`, `--timeout`),
 when the thread is finished or waiting on you, when the disk reaches its stop mark,
