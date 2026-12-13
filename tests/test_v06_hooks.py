@@ -848,16 +848,16 @@ class TestStandaloneCLIAndInstallScript(V06HooksBase):
         self.assertEqual(hooks_mod.hooks_installed(claude_cfg, client="claude"), ["PreToolUse", "Stop"])
         self.assertEqual(hooks_mod.hooks_installed(ag_cfg, client="antigravity"), ["PreToolUse", "Stop"])
 
-        # 5. `./install.sh codex --hooks` exits 0 with helpful note on stderr.
-        home3 = self.env_dir / "home_codex"
+        # 5. `./install.sh grok --hooks` (non-hook agent) exits 0 with helpful note on stderr.
+        home3 = self.env_dir / "home_grok"
         home3.mkdir()
         env3 = {**os.environ, "HOME": str(home3)}
-        res_codex = subprocess.run(
-            ["bash", str(INSTALL_SCRIPT), "codex", "--hooks"],
+        res_grok = subprocess.run(
+            ["bash", str(INSTALL_SCRIPT), "grok", "--hooks"],
             env=env3, capture_output=True, text=True,
         )
-        self.assertEqual(res_codex.returncode, 0, res_codex.stdout + res_codex.stderr)
-        self.assertIn("antigravity --hooks", res_codex.stderr)
+        self.assertEqual(res_grok.returncode, 0, res_grok.stdout + res_grok.stderr)
+        self.assertIn("antigravity --hooks", res_grok.stderr)
 
 
 if __name__ == "__main__":
