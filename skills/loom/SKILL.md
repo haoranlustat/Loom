@@ -146,9 +146,10 @@ loom stop ~/research             # clean stop after current cycle (--force for S
 ```
 
 For interactive Claude Code, Codex, or Antigravity sessions, install native
-`PreToolUse` and `Stop` lifecycle hooks so sealed files (including shell wrappers,
-in-place edits, `apply_patch`, and destructive `git` commands) and cycle-closure
-reminders are enforced automatically:
+`PreToolUse` and `Stop` lifecycle hooks so strict thread-root containment,
+sealed files (including shell wrappers, in-place edits, `apply_patch`, and
+destructive `git` commands), and cycle-closure reminders are enforced via the
+same canonical `hooks.check_shell_command` guard shared with direct-API `run_shell`:
 
 ```bash
 loom hooks install                        # Claude Code (.claude/settings.json, or --scope user)

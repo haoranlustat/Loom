@@ -4,9 +4,11 @@
 Standard library only, Python 3.11+. Enforces the same core invariants in
 interactive Claude Code, OpenAI Codex, and Antigravity sessions as headless
 `loom run`:
-  - PreToolUse: blocks direct edits/writes/deletes/patches to sealed CHARTER.md,
-    sealed loom.toml, and .loom/ state; enforces stepback no-code and
-    over-budget cleanup guards.
+  - PreToolUse: enforces strict thread-root containment (never delete, move, or
+    overwrite files outside the active thread root); blocks direct edits,
+    writes, deletes, or patches to sealed CHARTER.md, sealed loom.toml, and
+    .loom/ state; enforces stepback no-code and over-budget cleanup guards
+    across file tools, Codex `apply_patch`, and shell commands.
   - Stop: reminds the agent to update STATE.md and close the cycle with
     `loom done` when code changed or budget checks fail (with strict loop
     and non-normal termination guards).
@@ -16,6 +18,7 @@ interactive Claude Code, OpenAI Codex, and Antigravity sessions as headless
 from __future__ import annotations
 
 import argparse
+import errno
 import fcntl
 import fnmatch
 import hashlib
@@ -25,11 +28,15 @@ import os
 import posixpath
 import re
 import shlex
+import stat
 import sys
 import threading
 from pathlib import Path
 
 MAX_HOOK_SESSIONS = 16
+MAX_HOOK_STDIN_BYTES = 16 * 1024 * 1024
+MAX_SHELL_DEPTH = 6
+MAX_BRACE_EXPANSIONS = 32
 
 HOOK_MARKER = "scripts/hooks.py"
 ANTIGRAVITY_HOOK_KEY = "loom"
@@ -38,86 +45,217 @@ ANTIGRAVITY_PRE_TOOL_MATCHER = (
     "write_file|edit_file|run_command"
 )
 CODEX_PRE_TOOL_MATCHER = "Bash|apply_patch|Write|Edit|MultiEdit"
+CLAUDE_PRE_TOOL_MATCHER = "Edit|Write|MultiEdit|NotebookEdit|Bash"
 VALID_CONFIG_CLIENTS = ("claude", "codex", "antigravity")
 VALID_EXEC_CLIENTS = ("auto", "claude", "codex", "antigravity")
 ANTIGRAVITY_PAYLOAD_KEYS = frozenset({
-    "toolCall",
-    "conversationId",
-    "continuationActive",
-    "terminationReason",
-    "workspacePaths",
-    "hookEventName",
-    "transcriptPath",
-    "artifactDirectoryPath",
-    "stepIdx",
-    "executionNum",
+    "toolCall", "conversationId", "continuationActive", "terminationReason",
+    "workspacePaths", "hookEventName", "transcriptPath", "artifactDirectoryPath",
+    "stepIdx", "executionNum",
 })
 FILE_TARGET_KEYS_LOWER = frozenset({
-    "path",
-    "targetfile",
-    "targetfilepath",
-    "filepath",
-    "file_path",
-    "notebook_path",
-    "target_file",
+    "path", "targetfile", "targetfilepath", "filepath", "file_path",
+    "notebook_path", "target_file", "old_path", "new_path",
+    "source_path", "dest_path", "destination_path",
 })
 _LOOM_HOOK_CMD_RE = re.compile(
     r"(?:^|[/\\])hooks\.py['\"]?\s+"
     r"(?:--client(?:=|\s+)(?:auto|claude|codex|antigravity)\s+)?"
     r"(?:pre-tool(?:-use)?|stop|session-start)\b"
 )
+_LOOM_CLI_HOOK_CMD_RE = re.compile(
+    r"(?:^|[/\\])loom\.py['\"]?\s+(?:--home(?:=|\s+)\S+\s+)?hooks?\s+"
+)
 _APPLY_PATCH_HEADER_RE = re.compile(
-    r"^\s*\*\*\*\s+(Update File|Add File|Delete File|Move to)\s*:\s*(.+?)\s*$",
+    r"^\s*\*\*\*\s+(Update\s+File|Add\s+File|Delete\s+File|Move\s+to)\s*:\s*(.+?)\s*$",
     re.IGNORECASE,
 )
 APPLY_PATCH_TOOLS = {"apply_patch"}
-APPLY_PATCH_TEXT_KEYS_LOWER = frozenset({"patch", "input", "raw", "diff", "content"})
-_LOOM_CLI_HOOK_CMD_RE = re.compile(
-    r"(?:^|[/\\])loom\.py['\"]?\s+"
-    r"(?:--home(?:=|\s+)\S+\s+)?"
-    r"hooks?\s+"
-)
+APPLY_PATCH_TEXT_KEYS_LOWER = frozenset({"patch", "input", "raw", "diff", "content", "text"})
 FILE_WRITE_TOOLS = {
-    "edit",
-    "write",
-    "multiedit",
-    "notebookedit",
-    "write_file",
-    "write_to_file",
-    "edit_file",
-    "replace_file_content",
-    "multi_replace_file_content",
+    "edit", "write", "multiedit", "notebookedit", "write_file", "write_to_file",
+    "edit_file", "replace_file_content", "multi_replace_file_content",
+    "delete_file", "remove_file", "move_file", "rename_file",
 }
-SHELL_TOOLS = {"bash", "run_shell", "run_command"}
+FILE_CREATE_TOOLS = {"write", "write_file", "write_to_file"}
+FILE_DELETE_TOOLS = {"delete_file", "remove_file"}
+SHELL_TOOLS = {"bash", "run_shell", "run_command", "shell", "shell_command", "exec_command"}
+SUBSHELL_INTERPRETERS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "ash", "mksh", "fish"})
 PROTECTED_SEALED = {"charter.md", "loom.toml"}
+SAFE_REDIRECT_DEVICES = frozenset({"/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty"})
+_DEV_FD_RE = re.compile(r"^/dev/fd/\d+$")
 
-MUTATING_CMDS = {"rm", "mv", "cp", "tee", "truncate", "chmod", "chown", "touch", "unlink", "ln", "install"}
-DESTRUCTIVE_DIR_CMDS = {"rm", "mv", "unlink"}
-_ENV_ASSIGN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*")
-_SUDO_VALUE_FLAGS = frozenset({
-    "-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-T", "-U",
-    "--user", "--group", "--chdir", "--close-from", "--host", "--prompt", "--role", "--type",
+MUTATING_CMDS = frozenset({
+    "rm", "rmdir", "mv", "cp", "tee", "sponge", "truncate", "chmod", "chown",
+    "chflags", "chattr", "touch", "unlink", "ln", "install", "shred", "srm",
 })
-_GIT_GLOBAL_VALUE_FLAGS = frozenset({
-    "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env",
+DESTRUCTIVE_DIR_CMDS = frozenset({"rm", "rmdir", "mv", "unlink", "shred", "srm"})
+_CONTROL_PREFIXES = frozenset({
+    "!", "if", "then", "elif", "else", "do", "while", "until", "{", "}",
+    "time", "builtin", "noglob", "nocorrect",
 })
+_ENV_ASSIGN_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=(.*)", re.DOTALL)
+_VAR_REF_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*|\d+|[@*])\}|\$([A-Za-z_][A-Za-z0-9_]*|\d+|[@*])")
+_GIT_GLOBAL_LONG = frozenset({
+    "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env",
+})
+# wrapper: (short_val_chars, long_val_flags, trailing_positional_to_skip, chdir_short_char)
+_WRAPPER_SPECS: dict[str, tuple[str, frozenset[str], int, str]] = {
+    "sudo": ("ugCDhprtTU", frozenset({
+        "--user", "--group", "--chdir", "--close-from", "--host", "--prompt", "--role", "--type",
+    }), 0, "D"),
+    "doas": ("Cu", frozenset(), 0, ""),
+    "exec": ("a", frozenset(), 0, ""),
+    "nice": ("n", frozenset({"--adjustment"}), 0, ""),
+    "nohup": ("", frozenset(), 0, ""),
+    "setsid": ("", frozenset(), 0, ""),
+    "unbuffer": ("", frozenset(), 0, ""),
+    "timeout": ("ks", frozenset({"--kill-after", "--signal"}), 1, ""),
+    "stdbuf": ("ioe", frozenset({"--input", "--output", "--error"}), 0, ""),
+    "ionice": ("cnpPu", frozenset({"--class", "--classdata"}), 0, ""),
+    "chrt": ("p", frozenset({"--pid"}), 1, ""),
+    "caffeinate": ("tw", frozenset(), 0, ""),
+    "taskset": ("cp", frozenset({"--cpu-list", "--pid"}), 1, ""),
+}
+_CMD_VALUE_FLAGS: dict[str, tuple[str, frozenset[str]]] = {
+    "cp": ("tS", frozenset({"--target-directory", "--suffix"})),
+    "mv": ("tS", frozenset({"--target-directory", "--suffix"})),
+    "install": ("tmogS", frozenset({"--target-directory", "--mode", "--owner", "--group", "--suffix"})),
+    "ln": ("tS", frozenset({"--target-directory", "--suffix"})),
+    "truncate": ("sr", frozenset({"--size", "--reference"})),
+    "touch": ("tdr", frozenset({"--date", "--reference"})),
+    "chmod": ("", frozenset({"--reference"})),
+    "chown": ("", frozenset({"--reference"})),
+    "shred": ("ns", frozenset({"--iterations", "--size", "--random-source"})),
+}
 INLINE_WRITE_RE = re.compile(
-    r"(?:write_text|write_bytes|unlink|rmtree|os\.remove|os\.replace|shutil\.move|"
-    r"open\s*\([^)]*,\s*['\"][wax+])",
+    r"(?:"
+    r"write_text|write_bytes|os\.(?:remove|unlink|replace|rename|renames|rmdir|removedirs|"
+    r"truncate|chmod|chown|link|symlink|open)|"
+    r"shutil\.(?:move|copy|copy2|copyfile|copytree|rmtree)|fileinput\.input|"
+    r"\.(?:rename|replace|rmdir|touch|chmod|truncate)\s*\(|"
+    r"\b(?:remove|unlink|rmdir|removedirs|rename|renames|replace|rmtree|remove_tree|"
+    r"truncate|copyfile|copytree|move)\s*(?:\(|['\"`]|qw\b)|"
+    r"(?:io\.)?open\s*\([^)]*(?:(?:,\s*|\bmode\s*=\s*)['\"](?:[wax+]|r[bt]?\+)|['\"]\s*(?:>>?|\+<|\+>))|"
+    r"File\.(?:delete|unlink|write|rename|truncate|chmod|chown|open)|"
+    r"Dir\.(?:delete|rmdir|unlink)|FileUtils\.(?:rm|mv|cp|touch|chmod)|IO\.write|"
+    r"(?:unlink|rm|rmdir|writeFile|appendFile|rename|copyFile|cp|truncate|chmod|chown|open)Sync\b|"
+    r"(?:fs|fsp|promises)\.(?:unlink|rm|rmdir|writeFile|appendFile|rename|copyFile|cp|"
+    r"truncate|chmod|chown|createWriteStream)\b"
+    r")",
     re.IGNORECASE,
 )
+INLINE_DELETE_RE = re.compile(
+    r"(?:unlink|rmtree|remove_tree|os\.(?:remove|unlink|rmdir|removedirs|rename|replace)|"
+    r"shutil\.move|File\.delete|Dir\.(?:delete|rmdir)|FileUtils\.(?:rm|mv)|"
+    r"(?:rm|rmdir|unlink|rename)Sync|(?:fs|fsp|promises)\.(?:rm|rmdir|unlink|rename)\b|"
+    r"\b(?:remove|unlink|rmdir|rename)\s*(?:\(|['\"`]|qw\b))",
+    re.IGNORECASE,
+)
+INLINE_SHELL_EXEC_RE = re.compile(
+    r"(?:os\.(?:system|popen)|subprocess\.(?:run|Popen|call|check_call|check_output)|"
+    r"child_process|execSync|spawnSync|execFileSync|\bsystem\s*\()",
+    re.IGNORECASE,
+)
+_INLINE_HOME_RE = re.compile(
+    r"(?:Path\.home\s*\(|expanduser\s*\(\s*['\"]~|environ\s*\[\s*['\"]HOME['\"]|"
+    r"getenv\s*\(\s*['\"]HOME['\"]|os\.homedir\s*\(|Dir\.home\b|\$ENV\s*\{\s*['\"]?HOME)",
+)
+_INLINE_READONLY_OPEN_RE = re.compile(
+    r"(?:(?:io\.)?open\s*\(\s*(['\"])[^'\"]+\1(?:\s*,\s*['\"]r[bt]?['\"])?\s*\)\s*\.\s*read(?:lines|line)?\s*\(|"
+    r"readFileSync\s*\(\s*(['\"`])[^'\"`]+\2|File\.read\s*\(\s*(['\"])[^'\"]+\3|"
+    r"Path\s*\(\s*(['\"])[^'\"]+\4\s*\)\s*\.\s*read_(?:text|bytes)\s*\()",
+)
+_QUOTED_LITERAL_RE = re.compile(
+    r'"""(.*?)"""|\'\'\'(.*?)\'\'\'|"([^"\n]*)"|\'([^\'\n]*)\'|`([^`\n]*)`',
+    re.DOTALL,
+)
+_SUBPROCESS_LIST_RE = re.compile(r"\[([^\[\]\n]{1,500})\]")
+_SHEBANG_KEYS_LOWER = frozenset({
+    "content", "new_string", "codecontent", "replacementcontent", "new_source", "replacement",
+})
+_ANSI_C_ESC_RE = re.compile(r"\\(?:x([0-9a-fA-F]{1,2})|u([0-9a-fA-F]{1,4})|([0-7]{1,3})|([abefnrtv\\'\"?]))")
+_ANSI_C_SIMPLE = {
+    "a": "\a", "b": "\b", "e": "\x1b", "f": "\f", "n": "\n",
+    "r": "\r", "t": "\t", "v": "\v", "\\": "\\", "'": "'", '"': '"', "?": "?",
+}
 
 
 class HookError(Exception):
     pass
 
 
+# ---------------------------------------------------------------------------
+# Path resolution, protection, and strict thread-root containment
+# ---------------------------------------------------------------------------
+
 def _find_thread_root(start: Path) -> Path | None:
-    here = start.expanduser().resolve()
+    try:
+        here = start.expanduser().resolve()
+    except (OSError, ValueError, RuntimeError):
+        return None
     for folder in (here, *here.parents):
-        if (folder / "CHARTER.md").is_file():
-            return folder
+        try:
+            if (folder / "CHARTER.md").is_file():
+                return folder
+        except OSError:
+            continue
     return None
+
+
+def _find_thread_root_for_target(target: Path) -> Path | None:
+    try:
+        probe = target if target.is_dir() else target.parent
+    except OSError:
+        probe = target.parent
+    return _find_thread_root(probe)
+
+
+def _is_safe_device(raw: str) -> bool:
+    return raw in SAFE_REDIRECT_DEVICES or bool(_DEV_FD_RE.fullmatch(raw))
+
+
+def _resolve_path(raw: str, base: Path) -> tuple[Path | None, str | None]:
+    """Resolve `raw` against `base`, failing closed on NUL bytes or symlink loops."""
+    if "\x00" in raw:
+        return None, "Loom guard: NUL byte is not allowed in path or command."
+    try:
+        cand = Path(raw).expanduser()
+        joined = cand if cand.is_absolute() else base / cand
+        resolved = joined.resolve()
+        try:
+            os.stat(joined)
+        except OSError as st_exc:
+            if st_exc.errno == errno.ELOOP:
+                return None, f"Loom guard: symlink loop detected while resolving {raw!r}."
+        return resolved, None
+    except ValueError:
+        return None, f"Loom guard: invalid path {raw!r}."
+    except RuntimeError:
+        return None, f"Loom guard: symlink loop detected while resolving {raw!r}."
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return None, f"Loom guard: symlink loop detected while resolving {raw!r}."
+        return None, None
+
+
+def _resolve_target(cwd: Path, raw_target: str) -> Path | None:
+    return _resolve_path(raw_target, cwd)[0]
+
+
+def _resolve_dir(raw_dir: str, base_cwd: Path) -> Path:
+    resolved = _resolve_path(raw_dir, base_cwd)[0]
+    return resolved if resolved is not None else base_cwd
+
+
+def _resolve_lexical(raw: str, base: Path) -> Path | None:
+    if "\x00" in raw:
+        return None
+    try:
+        cand = Path(raw).expanduser()
+        return Path(os.path.normpath(str(cand if cand.is_absolute() else base / cand)))
+    except (OSError, ValueError):
+        return None
 
 
 def _same_inode_as_sealed(target: Path, root: Path) -> str | None:
@@ -125,13 +263,13 @@ def _same_inode_as_sealed(target: Path, root: Path) -> str | None:
         target_st = target.stat()
     except OSError:
         return None
-    target_key = (target_st.st_dev, target_st.st_ino)
+    key = (target_st.st_dev, target_st.st_ino)
     for sealed_name in ("CHARTER.md", "loom.toml"):
         try:
-            sealed_st = (root / sealed_name).stat()
+            st = (root / sealed_name).stat()
         except OSError:
             continue
-        if target_key == (sealed_st.st_dev, sealed_st.st_ino):
+        if key == (st.st_dev, st.st_ino):
             return sealed_name
     return None
 
@@ -141,13 +279,18 @@ def _protected_reason_in_root(
 ) -> str | None:
     if protect_root and (target == root or root.is_relative_to(target)):
         return "Loom guard: cannot remove or move the thread root directory."
-    if is_sealed and target.exists():
-        matched = _same_inode_as_sealed(target, root)
-        if matched is not None:
-            return (
-                f"Loom guard: {raw} points to sealed {matched}. Only the researcher edits "
-                "CHARTER.md or loom.toml (and then runs `loom seal`)."
-            )
+    if is_sealed:
+        try:
+            exists = target.exists()
+        except OSError:
+            exists = False
+        if exists:
+            matched = _same_inode_as_sealed(target, root)
+            if matched is not None:
+                return (
+                    f"Loom guard: {raw} points to sealed {matched}. Only the researcher edits "
+                    "CHARTER.md or loom.toml (and then runs `loom seal`)."
+                )
     if not target.is_relative_to(root):
         return None
     rel = target.relative_to(root).as_posix()
@@ -162,22 +305,38 @@ def _protected_reason_in_root(
     return None
 
 
-def _find_thread_root_for_target(target: Path) -> Path | None:
-    probe = target if target.is_dir() else target.parent
-    return _find_thread_root(probe)
-
-
 def _protected_reason(
-    target_raw: str, cwd: Path, root: Path | None, is_sealed: bool, *, protect_root: bool = False,
+    target_raw: str,
+    cwd: Path,
+    root: Path | None,
+    is_sealed: bool,
+    *,
+    protect_root: bool = False,
+    contain_in_root: bool = True,
+    allow_safe_device: bool = False,
+    allow_dash_prefix: bool = False,
+    unlink_only: bool = False,
 ) -> str | None:
+    if "\x00" in target_raw:
+        return "Loom guard: NUL byte is not allowed in path or command."
     raw = target_raw.strip().strip("'\"")
-    if not raw or raw.startswith("-"):
+    if not raw or (not allow_dash_prefix and raw.startswith("-")):
         return None
-    try:
-        candidate = Path(raw).expanduser()
-        target = (candidate if candidate.is_absolute() else cwd / candidate).resolve()
-    except OSError:
+    if allow_safe_device and _is_safe_device(raw):
         return None
+    target, err = _resolve_path(raw, cwd)
+    if err:
+        return err
+    if target is None:
+        return None
+
+    # Check lexical path before symlink dereference so symlinks inside .loom/ are blocked.
+    lex = _resolve_lexical(raw, cwd)
+    if lex is not None and root is not None and lex != target:
+        lex_reason = _protected_reason_in_root(raw, lex, root, is_sealed, protect_root=protect_root)
+        if lex_reason:
+            return lex_reason
+
     if root is not None:
         reason = _protected_reason_in_root(raw, target, root, is_sealed, protect_root=protect_root)
         if reason:
@@ -185,121 +344,539 @@ def _protected_reason(
     other_root = _find_thread_root_for_target(target)
     if other_root is not None and other_root != root:
         other_sealed = (other_root / ".loom" / "seal.json").is_file()
-        return _protected_reason_in_root(raw, target, other_root, other_sealed, protect_root=protect_root)
+        other_reason = _protected_reason_in_root(
+            raw, target, other_root, other_sealed, protect_root=protect_root,
+        )
+        if other_reason:
+            return other_reason
+
+    if contain_in_root and root is not None and not target.is_relative_to(root):
+        # POSIX `rm`/`unlink` on a bare file symlink inside `root` (no trailing `/`, not a dir)
+        # unlinks only the symlink entry itself without touching the external target.
+        if unlink_only and not raw.endswith("/") and lex is not None and lex.is_relative_to(root):
+            try:
+                if lex.is_symlink() and not lex.is_dir():
+                    return None
+            except OSError:
+                pass
+        return (
+            f"Loom guard: {raw} escapes thread root ({root.name}). "
+            "Operations may only modify files inside the thread root."
+        )
     return None
 
 
-def _is_loom_cli_segment(tokens: list[str]) -> bool:
+def _expand_braces(word: str, limit: int = MAX_BRACE_EXPANSIONS) -> list[str]:
+    """Expand simple shell brace expressions `{a,b}` with a strict cardinality cap."""
+    out = [word]
+    for _ in range(8):
+        nxt: list[str] = []
+        changed = False
+        for item in out:
+            start = end = -1
+            depth, comma = 0, False
+            for idx, ch in enumerate(item):
+                if ch == "{" and (idx == 0 or item[idx - 1] not in ("\\", "$")):
+                    if depth == 0:
+                        start, comma = idx, False
+                    depth += 1
+                elif ch == "," and depth == 1:
+                    comma = True
+                elif ch == "}" and depth > 0:
+                    depth -= 1
+                    if depth == 0:
+                        if comma:
+                            end = idx
+                            break
+                        start = -1
+            if start == -1 or end == -1:
+                nxt.append(item)
+                continue
+            changed = True
+            parts, buf, pd = [], [], 0
+            for ch in item[start + 1:end]:
+                pd += (ch == "{") - (ch == "}" and pd > 0)
+                if ch == "," and pd == 0:
+                    parts.append("".join(buf))
+                    buf = []
+                else:
+                    buf.append(ch)
+            parts.append("".join(buf))
+            for part in parts:
+                nxt.append(item[:start] + part + item[end + 1:])
+                if len(nxt) >= limit:
+                    break
+            if len(nxt) >= limit:
+                break
+        out = nxt[:limit]
+        if not changed:
+            break
+    return out
+
+
+def _glob_protected_reason(
+    pattern: str,
+    bases: list[Path],
+    root: Path | None,
+    is_sealed: bool,
+    *,
+    protect_root: bool = False,
+    contain_in_root: bool = True,
+) -> str | None:
+    """Block glob patterns matching protected targets, thread root, or escaping `root`."""
+    if not any(ch in pattern for ch in "*?["):
+        return None
+    norm_pat = re.sub(r"/+", "/", pattern.replace("\\", "/"))
+    while norm_pat.startswith("./"):
+        norm_pat = norm_pat[2:]
+    pat_lower = norm_pat.lower()
+    is_abs = norm_pat.startswith("/")
+    parent_str = Path(norm_pat).parent.as_posix()
+    parent_has_glob = any(ch in parent_str for ch in "*?[")
+
+    seen: set[tuple[Path, Path]] = set()
+    candidates: list[tuple[Path, bool, Path]] = []
+
+    def _add(c_root: Path, c_sealed: bool, c_base: Path) -> None:
+        if (c_root, c_base) not in seen:
+            seen.add((c_root, c_base))
+            candidates.append((c_root, c_sealed, c_base))
+
+    for base in bases:
+        if (b_root := _find_thread_root(base)) is not None:
+            _add(b_root, (b_root / ".loom" / "seal.json").is_file(), base)
+        if parent_str and parent_str != "." and not parent_has_glob:
+            if (p_root := _find_thread_root(_resolve_dir(parent_str, base))) is not None:
+                _add(p_root, (p_root / ".loom" / "seal.json").is_file(), base)
+    if root is not None:
+        for base in (bases or [root]):
+            _add(root, is_sealed, base)
+
+    def _match_pat(target_s: str, pat_s: str, *, allow_globstar: bool = True) -> bool:
+        return fnmatch.fnmatchcase(target_s, pat_s) or (
+            allow_globstar and pat_s.startswith("**/") and fnmatch.fnmatchcase(target_s, pat_s[3:])
+        )
+
+    for cand_root, cand_sealed, base in candidates:
+        rel_targets = [".loom", ".loom/seal.json", ".loom/cycles.jsonl"]
+        if cand_sealed:
+            rel_targets.extend(["charter.md", "loom.toml"])
+        abs_root_str = cand_root.as_posix().lower().rstrip("/")
+        resolved_abs_pat = (
+            (_resolve_dir(parent_str, base) / Path(norm_pat).name).as_posix().lower()
+            if parent_str and parent_str != "." and not parent_has_glob
+            else ""
+        )
+        if protect_root and resolved_abs_pat and fnmatch.fnmatchcase(abs_root_str, resolved_abs_pat):
+            return f"Loom guard: pattern `{pattern}` matches the thread root directory."
+        for rel_name in rel_targets:
+            abs_target = f"{abs_root_str}/{rel_name}"
+            matched = bool(resolved_abs_pat) and fnmatch.fnmatchcase(abs_target, resolved_abs_pat)
+            if not matched:
+                if is_abs:
+                    matched = fnmatch.fnmatchcase(abs_target, pat_lower)
+                elif base == cand_root:
+                    matched = _match_pat(rel_name, pat_lower)
+                elif base.is_relative_to(cand_root):
+                    rel_pat = posixpath.normpath(f"{base.relative_to(cand_root).as_posix().lower()}/{pat_lower}")
+                    matched = _match_pat(rel_name, rel_pat)
+                elif cand_root.is_relative_to(base):
+                    child_target = f"{cand_root.relative_to(base).as_posix().lower()}/{rel_name}"
+                    matched = fnmatch.fnmatchcase(child_target, pat_lower) or _match_pat(rel_name, pat_lower)
+            if matched:
+                if rel_name.startswith(".loom"):
+                    return f"Loom guard: pattern `{pattern}` matches Loom-managed {rel_name}."
+                return (
+                    f"Loom guard: pattern `{pattern}` matches sealed {rel_name}. "
+                    "Only the researcher edits CHARTER.md or loom.toml (and then runs `loom seal`)."
+                )
+
+    if contain_in_root and root is not None:
+        parts = pattern.replace("\\", "/").split("/")
+        prefix_parts = []
+        seen_glob = False
+        for part in parts:
+            if any(ch in part for ch in "*?["):
+                seen_glob = True
+            elif seen_glob and part == "..":
+                return (
+                    f"Loom guard: pattern `{pattern}` uses `..` after a wildcard and may escape "
+                    f"thread root ({root.name})."
+                )
+            if not seen_glob:
+                prefix_parts.append(part)
+        prefix = ("/" + "/".join(p for p in prefix_parts if p)) if is_abs else ("/".join(prefix_parts) or ".")
+        concrete_parts = ["_g" if any(ch in p for ch in "*?[") else p for p in parts]
+        concrete = ("/" + "/".join(p for p in concrete_parts if p)) if is_abs else "/".join(concrete_parts)
+        for base in (bases or [root]):
+            for probe in (prefix, concrete):
+                if not probe:
+                    continue
+                resolved, err = _resolve_path(probe, base)
+                if err:
+                    return err
+                if resolved is not None and not resolved.is_relative_to(root):
+                    return (
+                        f"Loom guard: pattern `{pattern}` escapes thread root ({root.name}). "
+                        "Operations may only modify files inside the thread root."
+                    )
+    return None
+
+
+def _check_shell_target(
+    raw: str,
+    cwd: Path,
+    root: Path | None,
+    is_sealed: bool,
+    *,
+    protect_root: bool = False,
+    contain_in_root: bool = True,
+    allow_safe_device: bool = False,
+    allow_dash_prefix: bool = False,
+    unlink_only: bool = False,
+    mutating_out: list[tuple[Path, bool, bool]] | None = None,
+    creating: bool = False,
+    deleting: bool = False,
+) -> str | None:
+    if "\x00" in raw:
+        return "Loom guard: NUL byte is not allowed in path or command."
+    for cand in _expand_braces(raw):
+        reason = _protected_reason(
+            cand, cwd, root, is_sealed,
+            protect_root=protect_root, contain_in_root=contain_in_root,
+            allow_safe_device=allow_safe_device, allow_dash_prefix=allow_dash_prefix,
+            unlink_only=unlink_only,
+        )
+        if reason:
+            return reason
+        if any(ch in cand for ch in "*?["):
+            g_reason = _glob_protected_reason(
+                cand, [cwd], root, is_sealed,
+                protect_root=protect_root, contain_in_root=contain_in_root,
+            )
+            if g_reason:
+                return g_reason
+        elif mutating_out is not None:
+            cleaned = cand.strip().strip("'\"")
+            if cleaned and (allow_dash_prefix or not cleaned.startswith("-")):
+                if not (allow_safe_device and _is_safe_device(cleaned)):
+                    resolved = _resolve_target(cwd, cleaned)
+                    if resolved is not None:
+                        mutating_out.append((resolved, creating, deleting))
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Generic CLI flag parser & quote-aware shell lexers
+# ---------------------------------------------------------------------------
+
+def _parse_cli_flags(
+    args: list[str],
+    *,
+    short_val: str = "",
+    opt_short_val: str = "",
+    long_val: frozenset[str] = frozenset(),
+    stop_at_positional: bool = False,
+    stop_on_flags: frozenset[str] = frozenset(),
+) -> tuple[list[tuple[str, str]], list[tuple[str, bool]]]:
+    """Unified POSIX/GNU flag scanner returning ([(flag, val), ...], [(pos_arg, after_dash), ...]).
+
+    `opt_short_val` lists short flags (e.g. `sed`/`perl` `-i`) whose remaining same-token chars
+    are an optional attached suffix rather than separate flags or a next-token value.
+    """
+    flags: list[tuple[str, str]] = []
+    pos: list[tuple[str, bool]] = []
+    i, after_dash, n = 0, False, len(args)
+    while i < n:
+        a = args[i]
+        if not after_dash and a == "--":
+            after_dash = True
+            i += 1
+            if stop_at_positional:
+                return flags, [(x, True) for x in args[i:]]
+            continue
+        if not after_dash and a.startswith("-") and a != "-":
+            if a.startswith("--"):
+                if "=" in a:
+                    k, v = a.split("=", 1)
+                    flags.append((k, v))
+                    i += 1
+                elif a in long_val:
+                    flags.append((a, args[i + 1] if i + 1 < n else ""))
+                    i += 2
+                else:
+                    flags.append((a, ""))
+                    i += 1
+                if stop_on_flags and flags[-1][0] in stop_on_flags:
+                    return flags, [(x, False) for x in args[i:]]
+                continue
+            consumed_next, stopped = False, False
+            for idx_c, ch in enumerate(a[1:]):
+                key = f"-{ch}"
+                if ch in short_val:
+                    rest = a[2 + idx_c:]
+                    if rest:
+                        flags.append((key, rest))
+                    else:
+                        flags.append((key, args[i + 1] if i + 1 < n else ""))
+                        consumed_next = True
+                    stopped = key in stop_on_flags
+                    break
+                if ch in opt_short_val:
+                    flags.append((key, a[2 + idx_c:]))
+                    stopped = key in stop_on_flags
+                    break
+                flags.append((key, ""))
+                if key in stop_on_flags:
+                    stopped = True
+                    break
+            i += 2 if consumed_next else 1
+            if stopped:
+                return flags, [(x, False) for x in args[i:]]
+            continue
+        if stop_at_positional:
+            return flags, [(x, after_dash) for x in args[i:]]
+        pos.append((a, after_dash))
+        i += 1
+    return flags, pos
+
+
+def _decode_ansi_c_quotes(text: str) -> str:
+    """Decode bash/zsh ANSI-C `$'...'` literals into standard quoted strings for accurate lexing."""
+    if "$'" not in text:
+        return text
+
+    def _unescape(body: str) -> str:
+        def _repl(m: re.Match) -> str:
+            if m.group(1):
+                return chr(int(m.group(1), 16))
+            if m.group(2):
+                return chr(int(m.group(2), 16))
+            if m.group(3):
+                return chr(int(m.group(3), 8) & 0xFF)
+            return _ANSI_C_SIMPLE[m.group(4)]
+        return _ANSI_C_ESC_RE.sub(_repl, body)
+
+    out: list[str] = []
+    quote: str | None = None
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if quote == "'":
+            out.append(ch)
+            if ch == "'":
+                quote = None
+            i += 1
+            continue
+        if quote == '"':
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+            else:
+                if ch == '"':
+                    quote = None
+                i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            out.extend((ch, text[i + 1]))
+            i += 2
+            continue
+        if text[i:i + 2] == "$'":
+            j = i + 2
+            body: list[str] = []
+            while j < n:
+                if text[j] == "\\" and j + 1 < n:
+                    body.extend((text[j], text[j + 1]))
+                    j += 2
+                    continue
+                if text[j] == "'":
+                    j += 1
+                    break
+                body.append(text[j])
+                j += 1
+            decoded = _unescape("".join(body))
+            out.append(shlex.quote(decoded))
+            i = j
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _is_loom_cli_segment(tokens: list[str], cwd: Path) -> bool:
+    """Return True only for the genuine `loom` CLI or the canonical `loom.py`/`hooks.py` scripts."""
     if not tokens:
         return False
-    first = Path(tokens[0]).name.lower()
-    if first == "loom":
+    tok0 = tokens[0]
+    if tok0 == "loom":
         return True
+    first = Path(tok0).name.lower()
     if first.startswith("python") and len(tokens) >= 2:
-        script = Path(tokens[1]).name.lower()
-        if script in ("loom.py", "hooks.py"):
+        script_dir = Path(__file__).resolve().parent
+        resolved = _resolve_target(cwd, tokens[1])
+        if resolved is not None and resolved in (script_dir / "loom.py", script_dir / "hooks.py"):
             return True
     return False
 
 
-def _split_shell_segments(command: str) -> list[str]:
-    """Split a shell command on unquoted &&, ||, ;, or newline."""
-    segments: list[str] = []
+def _split_shell(text: str, *, mode: str = "segments") -> list[str]:
+    """Quote-, escape-, and paren-depth-aware shell splitter (`segments` or `pipeline`)."""
+    parts: list[str] = []
     buf: list[str] = []
     quote: str | None = None
-    i = 0
-    n = len(command)
+    paren_depth = 0
+    brace_depth = 0
+    i, n = 0, len(text)
     while i < n:
-        ch = command[i]
+        ch = text[i]
         if quote == "'":
             buf.append(ch)
             if ch == "'":
                 quote = None
             i += 1
-        elif quote == '"':
+            continue
+        if quote == '"':
             buf.append(ch)
             if ch == "\\" and i + 1 < n:
-                buf.append(command[i + 1])
+                buf.append(text[i + 1])
                 i += 2
             else:
                 if ch == '"':
                     quote = None
                 i += 1
-        else:
-            if ch == "\\" and i + 1 < n:
-                buf.append(ch)
-                buf.append(command[i + 1])
-                i += 2
-            elif ch in ("'", '"'):
-                quote = ch
-                buf.append(ch)
-                i += 1
-            elif command[i:i + 2] in ("&&", "||"):
-                segments.append("".join(buf))
+            continue
+        if ch == "\\" and i + 1 < n:
+            buf.extend((ch, text[i + 1]))
+            i += 2
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "(":
+            paren_depth += 1
+        elif ch == ")" and paren_depth > 0:
+            paren_depth -= 1
+        elif ch == "{" and (i == 0 or text[i - 1] in (" ", "\t", "\n", ";", "&", "|", "(")) and i + 1 < n and text[i + 1] in (" ", "\t", "\n"):
+            brace_depth += 1
+        elif ch == "}" and brace_depth > 0:
+            brace_depth -= 1
+        elif paren_depth == 0 and brace_depth == 0:
+            if mode == "segments":
+                if text[i:i + 2] in ("&&", "||"):
+                    parts.append("".join(buf))
+                    buf = []
+                    i += 2
+                    continue
+                if ch in (";", "\n"):
+                    parts.append("".join(buf))
+                    buf = []
+                    i += 1
+                    continue
+                if ch == "&":
+                    prev_ch = text[i - 1] if i > 0 else ""
+                    next_ch = text[i + 1] if i + 1 < n else ""
+                    if prev_ch not in (">", "<") and next_ch != ">":
+                        parts.append("".join(buf))
+                        buf = []
+                        i += 1
+                        continue
+            elif mode == "pipeline" and ch == "|" and (i == 0 or text[i - 1] != ">") and text[i:i + 2] != "||":
+                parts.append("".join(buf))
                 buf = []
-                i += 2
-            elif ch in (";", "\n"):
-                segments.append("".join(buf))
-                buf = []
                 i += 1
-            else:
-                buf.append(ch)
-                i += 1
+                continue
+        buf.append(ch)
+        i += 1
     if buf:
-        segments.append("".join(buf))
-    return segments
+        parts.append("".join(buf))
+    return parts
+
+
+def _split_shell_segments(command: str) -> list[str]:
+    return _split_shell(command, mode="segments")
 
 
 def _split_pipeline(segment: str) -> list[str]:
-    """Split a shell segment on unquoted single `|` (preserving `>|` clobber redirects)."""
-    stages: list[str] = []
-    buf: list[str] = []
+    return _split_shell(segment, mode="pipeline")
+
+
+def _extract_substitutions(text: str) -> list[str]:
+    """Extract `$(...)`, `` `...` ``, `<(...)`, `>(...)` bodies, skipping single-quoted literals."""
+    subs: list[str] = []
     quote: str | None = None
-    i = 0
-    n = len(segment)
+    i, n = 0, len(text)
     while i < n:
-        ch = segment[i]
+        ch = text[i]
         if quote == "'":
-            buf.append(ch)
             if ch == "'":
                 quote = None
             i += 1
-        elif quote == '"':
-            buf.append(ch)
-            if ch == "\\" and i + 1 < n:
-                buf.append(segment[i + 1])
-                i += 2
-            else:
-                if ch == '"':
-                    quote = None
-                i += 1
-        else:
-            if ch == "\\" and i + 1 < n:
-                buf.append(ch)
-                buf.append(segment[i + 1])
-                i += 2
-            elif ch in ("'", '"'):
-                quote = ch
-                buf.append(ch)
-                i += 1
-            elif ch == "|" and (i == 0 or segment[i - 1] != ">"):
-                stages.append("".join(buf))
-                buf = []
-                i += 1
-            else:
-                buf.append(ch)
-                i += 1
-    if buf:
-        stages.append("".join(buf))
-    return stages
+            continue
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if quote is None and ch == "#" and (i == 0 or text[i - 1] in (" ", "\t", ";", "\n")):
+            break
+        if ch in ("'", '"') and (quote is None or quote == ch):
+            quote = None if quote == ch else ch
+            i += 1
+            continue
+        if ch == "`":
+            j, body = i + 1, []
+            while j < n:
+                if text[j] == "\\" and j + 1 < n:
+                    body.append(text[j + 1])
+                    j += 2
+                elif text[j] == "`":
+                    j += 1
+                    break
+                else:
+                    body.append(text[j])
+                    j += 1
+            if content := "".join(body).strip():
+                subs.append(content)
+            i = j
+            continue
+        is_cmd_sub = ch == "$" and text[i:i + 2] == "$(" and text[i:i + 3] != "$(("
+        is_proc_sub = quote is None and ch in ("<", ">") and i + 1 < n and text[i + 1] == "("
+        if is_cmd_sub or is_proc_sub:
+            j, depth, sq = i + 2, 1, None
+            while j < n and depth > 0:
+                sch = text[j]
+                if sq == "'":
+                    if sch == "'":
+                        sq = None
+                elif sch == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                elif sch in ("'", '"') and (sq is None or sq == sch):
+                    sq = None if sq == sch else sch
+                elif sq is None:
+                    if sch == "(":
+                        depth += 1
+                    elif sch == ")":
+                        depth -= 1
+                        if depth == 0:
+                            break
+                j += 1
+            if content := text[i + 2:j].strip():
+                subs.append(content)
+            i = j + 1 if j < n else n
+            continue
+        i += 1
+    return subs
 
 
 def _extract_redirect_targets(segment: str) -> list[str]:
-    """Extract unquoted shell output-redirection targets while honoring quoted paths and strings."""
+    """Extract unquoted shell output-redirection targets while honoring quotes and substitutions."""
     targets: list[str] = []
     quote: str | None = None
-    i = 0
-    n = len(segment)
+    i, n = 0, len(segment)
     while i < n:
         ch = segment[i]
         if quote == "'":
@@ -310,33 +887,36 @@ def _extract_redirect_targets(segment: str) -> list[str]:
         if quote == '"':
             if ch == "\\" and i + 1 < n:
                 i += 2
-                continue
-            if ch == '"':
-                quote = None
-            i += 1
+            else:
+                if ch == '"':
+                    quote = None
+                i += 1
             continue
         if ch == "\\" and i + 1 < n:
             i += 2
             continue
+        if ch == "#" and (i == 0 or segment[i - 1] in (" ", "\t")):
+            break
         if ch in ("'", '"'):
             quote = ch
             i += 1
             continue
-        op = ""
-        if segment[i:i + 3] == "&>>":
-            op = "&>>"
-            i += 3
-        elif segment[i:i + 2] in (">>", ">|", "<>", "&>", ">&"):
-            op = segment[i:i + 2]
+        if segment[i:i + 2] == ">(":
             i += 2
+            continue
+        if segment[i:i + 3] == "&>>":
+            op, i = "&>>", i + 3
+        elif segment[i:i + 2] in (">>", ">|", "<>", "&>", ">&"):
+            op, i = segment[i:i + 2], i + 2
         elif ch == ">":
-            op = ">"
-            i += 1
+            op, i = ">", i + 1
         else:
             i += 1
             continue
         while i < n and segment[i] in (" ", "\t"):
             i += 1
+        if segment[i:i + 2] == ">(":
+            continue
         word_chars: list[str] = []
         wquote: str | None = None
         while i < n:
@@ -357,318 +937,246 @@ def _extract_redirect_targets(segment: str) -> list[str]:
                 else:
                     word_chars.append(wch)
                     i += 1
+            elif segment[i:i + 2] == "$(":
+                depth, j = 1, i + 2
+                while j < n and depth > 0:
+                    depth += (segment[j] == "(") - (segment[j] == ")")
+                    j += 1
+                word_chars.append(segment[i:j])
+                i = j
+            elif wch == "`":
+                j = i + 1
+                while j < n and segment[j] != "`":
+                    j += 1
+                word_chars.append(segment[i:j + 1])
+                i = min(n, j + 1)
+            elif wch in (" ", "\t", "\r", "\n", ";", "|", "&", "<", ">", "(", ")"):
+                break
+            elif wch == "\\" and i + 1 < n:
+                word_chars.append(segment[i + 1])
+                i += 2
+            elif wch in ("'", '"'):
+                wquote = wch
+                i += 1
             else:
-                if wch in (" ", "\t", "\r", "\n", ";", "|", "&", "<", ">", "(", ")"):
-                    break
-                if wch == "\\" and i + 1 < n:
-                    word_chars.append(segment[i + 1])
-                    i += 2
-                elif wch in ("'", '"'):
-                    wquote = wch
-                    i += 1
-                else:
-                    word_chars.append(wch)
-                    i += 1
+                word_chars.append(wch)
+                i += 1
         word = "".join(word_chars)
-        if not word:
-            continue
-        if op == ">&" and (word == "-" or word.isdigit()):
-            continue
-        targets.append(word)
+        if word and not (op == ">&" and (word == "-" or word.isdigit())):
+            targets.append(word)
     return targets
 
 
-def _resolve_dir(raw_dir: str, base_cwd: Path) -> Path:
-    try:
-        cand = Path(raw_dir).expanduser()
-        return (cand if cand.is_absolute() else base_cwd / cand).resolve()
-    except OSError:
-        return base_cwd
+def _extract_sub_emitted_paths(text: str) -> list[str]:
+    """Extract literal path-like strings emitted by simple `$(echo ...)` / `$(printf ...)`."""
+    emitted: list[str] = []
+    for sub_body in _extract_substitutions(text):
+        try:
+            sub_toks = shlex.split(sub_body)
+        except ValueError:
+            sub_toks = sub_body.split()
+        if sub_toks and Path(sub_toks[0]).name.lower() in ("echo", "printf"):
+            for st in sub_toks[1:]:
+                if st.startswith("-") or st.startswith("%"):
+                    continue
+                for piece in st.replace("\\n", "\n").replace("\\0", "\n").splitlines():
+                    if piece.strip():
+                        emitted.append(piece.strip())
+    return emitted
 
 
-def _unwrap_shell_wrappers(tokens: list[str], cwd: Path) -> tuple[list[str], Path]:
-    """Strip leading env assignments and wrapper commands (env/command/exec/nice/nohup/timeout/sudo)."""
+def _expand_token_candidates(
+    token: str,
+    shell_vars: dict[str, str],
+    loop_vars: dict[str, list[str]],
+    cur_cwd: Path,
+) -> list[str]:
+    """Expand tracked variables (`$HOME`, `$PWD`, assigned/loop vars) and `$(echo/printf ...)`."""
+    results = [token]
+    for var_name, values in loop_vars.items():
+        if f"${var_name}" in token or f"${{{var_name}}}" in token:
+            results = [
+                b.replace(f"${{{var_name}}}", v).replace(f"${var_name}", v)
+                for b in results for v in values[:MAX_BRACE_EXPANSIONS]
+            ][:MAX_BRACE_EXPANSIONS]
+
+    env_defaults = {"HOME": str(Path.home()), "PWD": str(cur_cwd)}
+    for env_k in ("TMPDIR", "LOOM_SCRATCH", "LOOM_ROOT"):
+        if env_v := os.environ.get(env_k):
+            env_defaults[env_k] = env_v
+    merged = {**env_defaults, **shell_vars}
+    final: list[str] = []
+    for item in results:
+        replaced = _VAR_REF_RE.sub(lambda m: merged.get(m.group(1) or m.group(2), m.group(0)), item)
+        final.append(replaced)
+        final.extend(_extract_sub_emitted_paths(replaced))
+    return final
+
+
+def _unwrap_shell_wrappers(tokens: list[str], cwd: Path) -> tuple[list[str], Path, dict[str, str]]:
+    """Strip shell keywords, env assignments, and wrapper commands, returning (tokens, cwd, env)."""
     toks = list(tokens)
     stage_cwd = cwd
+    inline_env: dict[str, str] = {}
     for _ in range(16):
-        while toks and _ENV_ASSIGN_RE.fullmatch(toks[0]):
-            toks = toks[1:]
+        while toks:
+            if toks[0] in _CONTROL_PREFIXES:
+                toks = toks[1:]
+                continue
+            m = _ENV_ASSIGN_RE.fullmatch(toks[0])
+            if m:
+                inline_env[m.group(1)] = m.group(2)
+                toks = toks[1:]
+                continue
+            break
         if not toks:
-            return [], stage_cwd
+            return [], stage_cwd, inline_env
         head = Path(toks[0]).name.lower()
+
         if head == "env":
-            idx = 1
-            while idx < len(toks):
-                a = toks[idx]
-                if a == "--":
-                    idx += 1
-                    break
-                if a in ("-u", "--unset"):
-                    idx += 2
-                    continue
-                if a in ("-S", "--split-string"):
-                    if idx + 1 < len(toks):
-                        try:
-                            split_toks = shlex.split(toks[idx + 1])
-                        except ValueError:
-                            split_toks = toks[idx + 1].split()
-                        toks = split_toks + toks[idx + 2:]
-                        idx = 0
-                        continue
-                    idx += 2
-                    continue
-                if a.startswith("--split-string="):
-                    raw_split = a.split("=", 1)[1]
+            # `env` supports `-S`/`--split-string`, `-C`/`--chdir`, `-u`, and inline `K=V`.
+            cur = toks[1:]
+            for _ in range(8):
+                flags, rest = _parse_cli_flags(
+                    cur, short_val="uSC", long_val=frozenset({"--unset", "--split-string", "--chdir"}),
+                    stop_at_positional=True, stop_on_flags=frozenset({"-S", "--split-string"}),
+                )
+                split_val: str | None = None
+                for k, v in flags:
+                    if k in ("-C", "--chdir") and v:
+                        stage_cwd = _resolve_dir(v, stage_cwd)
+                    elif k in ("-S", "--split-string"):
+                        split_val = v
+                tail = [x for x, _ in rest]
+                if split_val is not None:
                     try:
-                        split_toks = shlex.split(raw_split)
+                        split_toks = shlex.split(split_val)
                     except ValueError:
-                        split_toks = raw_split.split()
-                    toks = split_toks + toks[idx + 1:]
-                    idx = 0
+                        split_toks = split_val.split()
+                    cur = split_toks + tail
                     continue
-                if a in ("-C", "--chdir"):
-                    if idx + 1 < len(toks):
-                        stage_cwd = _resolve_dir(toks[idx + 1], stage_cwd)
-                    idx += 2
-                    continue
-                if a.startswith("--chdir="):
-                    stage_cwd = _resolve_dir(a.split("=", 1)[1], stage_cwd)
-                    idx += 1
-                    continue
-                if a.startswith("-") and not a.startswith("--") and len(a) >= 2:
-                    handled = False
-                    for pos, ch in enumerate(a[1:]):
-                        if ch == "C":
-                            rest = a[1 + pos + 1:]
-                            if rest:
-                                stage_cwd = _resolve_dir(rest, stage_cwd)
-                                idx += 1
-                            else:
-                                if idx + 1 < len(toks):
-                                    stage_cwd = _resolve_dir(toks[idx + 1], stage_cwd)
-                                idx += 2
-                            handled = True
-                            break
-                        if ch == "S":
-                            rest = a[1 + pos + 1:]
-                            if rest:
-                                raw_split = rest
-                                tail = toks[idx + 1:]
-                            else:
-                                raw_split = toks[idx + 1] if idx + 1 < len(toks) else ""
-                                tail = toks[idx + 2:]
-                            try:
-                                split_toks = shlex.split(raw_split)
-                            except ValueError:
-                                split_toks = raw_split.split()
-                            toks = split_toks + tail
-                            idx = 0
-                            handled = True
-                            break
-                        if ch == "u":
-                            rest = a[1 + pos + 1:]
-                            idx += 1 if rest else 2
-                            handled = True
-                            break
-                    if not handled:
-                        idx += 1
-                    continue
-                if a == "-" or a.startswith("-") or _ENV_ASSIGN_RE.fullmatch(a):
-                    idx += 1
-                    continue
-                break
-            toks = toks[idx:]
+                while tail and (m := _ENV_ASSIGN_RE.fullmatch(tail[0])):
+                    inline_env[m.group(1)] = m.group(2)
+                    tail = tail[1:]
+                    # Flags may follow VAR=val in GNU env, so re-scan if next starts with '-'.
+                    if tail and tail[0].startswith("-") and tail[0] != "-":
+                        cur = tail
+                        break
+                else:
+                    toks = tail
+                    break
             continue
+
         if head == "command":
-            idx = 1
-            while idx < len(toks):
-                a = toks[idx]
-                if a == "--":
-                    idx += 1
-                    break
-                if a in ("-v", "-V"):
-                    return [], stage_cwd
-                if a.startswith("-") and a != "-":
-                    if "v" in a[1:] or "V" in a[1:]:
-                        return [], stage_cwd
-                    idx += 1
-                    continue
-                break
-            toks = toks[idx:]
+            flags, rest = _parse_cli_flags(toks[1:], stop_at_positional=True)
+            if any(k in ("-v", "-V") for k, _ in flags):
+                return [], stage_cwd, inline_env
+            toks = [x for x, _ in rest]
             continue
-        if head == "exec":
-            idx = 1
-            while idx < len(toks):
-                a = toks[idx]
-                if a == "--":
-                    idx += 1
-                    break
-                if a == "-a":
-                    idx += 2
-                    continue
-                if a.startswith("-") and a != "-":
-                    idx += 1
-                    continue
-                break
-            toks = toks[idx:]
+
+        if head == "flock":
+            flags, rest = _parse_cli_flags(
+                toks[1:], short_val="cwE",
+                long_val=frozenset({"--command", "--timeout", "--conflict-exit-code"}),
+                stop_at_positional=True,
+            )
+            cmd_val = next((v for k, v in flags if k in ("-c", "--command") and v), "")
+            tail = [x for x, _ in rest]
+            if cmd_val:
+                toks = ["sh", "-c", cmd_val]
+            elif len(tail) >= 3 and tail[1] in ("-c", "--command"):
+                toks = ["sh", "-c", tail[2]]
+            else:
+                toks = tail[1:] if tail else []
             continue
-        if head == "nice":
-            idx = 1
-            while idx < len(toks):
-                a = toks[idx]
-                if a == "--":
-                    idx += 1
-                    break
-                if a in ("-n", "--adjustment"):
-                    idx += 2
-                    continue
-                if a.startswith("-") and a != "-":
-                    idx += 1
-                    continue
-                break
-            toks = toks[idx:]
+
+        spec = _WRAPPER_SPECS.get(head)
+        if spec is not None:
+            short_v, long_v, skip_pos, chdir_ch = spec
+            flags, rest = _parse_cli_flags(toks[1:], short_val=short_v, long_val=long_v, stop_at_positional=True)
+            for k, v in flags:
+                if chdir_ch and k in (f"-{chdir_ch}", "--chdir") and v:
+                    stage_cwd = _resolve_dir(v, stage_cwd)
+            tail = [x for x, _ in rest]
+            has_pid = any(k in ("-p", "--pid", "-c", "--cpu-list") for k, _ in flags)
+            if skip_pos and not (head in ("taskset", "chrt") and has_pid):
+                tail = tail[skip_pos:]
+            toks = tail
             continue
-        if head == "nohup":
-            idx = 1
-            if idx < len(toks) and toks[idx] == "--":
-                idx += 1
-            toks = toks[idx:]
-            continue
-        if head == "timeout":
-            idx = 1
-            while idx < len(toks):
-                a = toks[idx]
-                if a == "--":
-                    idx += 1
-                    break
-                if a in ("-k", "--kill-after", "-s", "--signal"):
-                    idx += 2
-                    continue
-                if a.startswith("-") and a != "-":
-                    idx += 1
-                    continue
-                break
-            if idx < len(toks):
-                idx += 1  # skip duration argument
-            toks = toks[idx:]
-            continue
-        if head == "sudo":
-            idx = 1
-            while idx < len(toks):
-                a = toks[idx]
-                if a == "--":
-                    idx += 1
-                    break
-                if a in _SUDO_VALUE_FLAGS:
-                    if a in ("-D", "--chdir") and idx + 1 < len(toks):
-                        stage_cwd = _resolve_dir(toks[idx + 1], stage_cwd)
-                    idx += 2
-                    continue
-                if a.startswith("--chdir="):
-                    stage_cwd = _resolve_dir(a.split("=", 1)[1], stage_cwd)
-                    idx += 1
-                    continue
-                if a.startswith("-") and not a.startswith("--") and len(a) >= 2:
-                    handled = False
-                    for pos, ch in enumerate(a[1:]):
-                        if ch in ("D", "u", "g", "C", "h", "p", "r", "t", "T", "U"):
-                            rest = a[1 + pos + 1:]
-                            if ch == "D":
-                                if rest:
-                                    stage_cwd = _resolve_dir(rest, stage_cwd)
-                                    idx += 1
-                                else:
-                                    if idx + 1 < len(toks):
-                                        stage_cwd = _resolve_dir(toks[idx + 1], stage_cwd)
-                                    idx += 2
-                            else:
-                                idx += 1 if rest else 2
-                            handled = True
-                            break
-                    if not handled:
-                        idx += 1
-                    continue
-                if a.startswith("-") and a != "-":
-                    idx += 1
-                    continue
-                break
-            toks = toks[idx:]
-            continue
+
         break
-    return toks, stage_cwd
+    return toks, stage_cwd, inline_env
 
 
-def _is_inplace_edit_cmd(cmd_name: str, args: list[str]) -> bool:
-    """Return True if sed/perl/awk is invoked with an in-place file modification flag."""
+# ---------------------------------------------------------------------------
+# Command-specific target extractors (mutating, in-place, git, find, xargs, inline)
+# ---------------------------------------------------------------------------
+
+def _extract_mutating_cmd_targets(cmd_name: str, args: list[str]) -> tuple[list[tuple[str, bool]], list[tuple[str, bool]]]:
+    """Return (full_check_targets, protected_only_targets) as [(arg, allow_dash_prefix), ...]."""
+    short_v, long_v = _CMD_VALUE_FLAGS.get(cmd_name, ("", frozenset()))
+    flags, pos = _parse_cli_flags(args, short_val=short_v, long_val=long_v)
+    target_dirs = [(v, True) for k, v in flags if k in ("-t", "--target-directory") and v]
+    is_sym = cmd_name == "ln" and any(k in ("-s", "--symbolic") for k, _ in flags)
+    has_ref = any(k == "--reference" for k, _ in flags)
+
+    if cmd_name in ("cp", "install"):
+        return (target_dirs if target_dirs else pos[-1:]), []
+    if cmd_name == "mv":
+        return pos + target_dirs, []
+    if cmd_name == "ln":
+        if is_sym:
+            return (target_dirs if target_dirs else (pos[-1:] if len(pos) >= 2 else pos)), pos
+        return pos + target_dirs, []
+    if cmd_name in ("chmod", "chown", "chflags"):
+        return (pos, []) if (has_ref or len(pos) <= 1) else (pos[1:], pos[:1])
+    return pos + target_dirs, []
+
+
+def _extract_inplace_targets(cmd_name: str, args: list[str]) -> list[str] | None:
+    """If sed/perl/awk/ruby is invoked with an in-place flag, return its target file args."""
     if cmd_name in ("sed", "gsed"):
-        idx = 0
-        while idx < len(args):
-            a = args[idx]
-            if a == "--":
-                break
-            if a in ("-e", "-f", "--expression", "--file"):
-                idx += 2
-                continue
-            if a == "--in-place" or a.startswith("--in-place="):
-                return True
-            if a.startswith("-") and not a.startswith("--") and len(a) >= 2:
-                for ch in a[1:]:
-                    if ch in ("e", "f"):
-                        break
-                    if ch == "i":
-                        return True
-            idx += 1
-        return False
-    if cmd_name == "perl":
-        idx = 0
-        while idx < len(args):
-            a = args[idx]
-            if a == "--":
-                break
-            if a in ("-e", "-E", "-I", "-F"):
-                idx += 2
-                continue
-            if a.startswith("-") and not a.startswith("--") and len(a) >= 2:
-                for ch in a[1:]:
-                    if ch in ("e", "E", "I", "M", "m", "F", "d", "D", "x", "0"):
-                        break
-                    if ch == "i":
-                        return True
-            idx += 1
-        return False
-    if cmd_name in ("awk", "gawk", "mawk"):
-        def _is_awk_inplace(val: str) -> bool:
-            low_v = val.strip().lower()
-            return low_v in ("inplace", "inplace.awk") or low_v.endswith(("/inplace", "/inplace.awk"))
+        flags, pos_pairs = _parse_cli_flags(
+            args, short_val="ef", opt_short_val="i", long_val=frozenset({"--expression", "--file"}),
+        )
+        if not any(k in ("-i", "--in-place") for k, _ in flags):
+            return None
+        bare_i = any(k == "-i" and v == "" for k, v in flags)
+        has_expr = any(k in ("-e", "-f", "--expression", "--file") for k, _ in flags)
+        pos = [p for p, _ in pos_pairs]
+        if has_expr or not pos:
+            return pos
+        if bare_i and len(pos) >= 3 and (pos[0] == "" or (pos[0].startswith(".") and not pos[0].startswith(("..", "./", ".loom")))):
+            return pos[2:]
+        return pos[1:] if len(pos) >= 2 else pos
 
-        idx = 0
-        while idx < len(args):
-            a = args[idx]
-            if a == "--":
-                break
-            low = a.lower()
-            if low.startswith("-i") and len(a) > 2:
-                if _is_awk_inplace(a[2:]):
-                    return True
-                idx += 1
-                continue
-            if low.startswith("--include="):
-                if _is_awk_inplace(a.split("=", 1)[1]):
-                    return True
-                idx += 1
-                continue
-            if low in ("-i", "--include") and idx + 1 < len(args):
-                if _is_awk_inplace(args[idx + 1]):
-                    return True
-                idx += 2
-                continue
-            idx += 1
-        return False
-    return False
+    if cmd_name in ("perl", "ruby"):
+        val_chars = "eEIMmFdDx0" if cmd_name == "perl" else "eIrCF"
+        flags, pos_pairs = _parse_cli_flags(args, short_val=val_chars, opt_short_val="i")
+        if not any(k == "-i" for k, _ in flags):
+            return None
+        has_expr = any(k in ("-e", "-E") for k, _ in flags)
+        pos = [p for p, _ in pos_pairs]
+        return pos if (has_expr or not pos) else (pos[1:] if len(pos) >= 2 else pos)
+
+    if cmd_name in ("awk", "gawk", "mawk"):
+        flags, pos_pairs = _parse_cli_flags(
+            args, short_val="ifvF",
+            long_val=frozenset({"--include", "--file", "--assign", "--field-separator"}),
+        )
+        def _is_awk_ip(val: str) -> bool:
+            low = val.strip().lower()
+            return low in ("inplace", "inplace.awk") or low.endswith(("/inplace", "/inplace.awk"))
+        if not any(k in ("-i", "--include") and _is_awk_ip(v) for k, v in flags):
+            return None
+        has_f = any(k in ("-f", "--file") for k, _ in flags)
+        pos = [p for p, _ in pos_pairs]
+        return pos if (has_f or not pos) else (pos[1:] if len(pos) >= 2 else pos)
+
+    return None
 
 
 def _strip_git_pathspec_magic(raw_path: str) -> tuple[str, bool]:
-    """Strip git pathspec magic prefixes (`:/`, `:(...)`) and return (clean_path, is_top)."""
     s = raw_path.strip().strip("'\"")
     is_top = False
     while s.startswith(":"):
@@ -676,106 +1184,34 @@ def _strip_git_pathspec_magic(raw_path: str) -> tuple[str, bool]:
             end = s.find(")")
             if end == -1:
                 break
-            magic_parts = [part.strip().lower() for part in s[2:end].split(",")]
-            if "top" in magic_parts:
+            if "top" in [part.strip().lower() for part in s[2:end].split(",")]:
                 is_top = True
             s = s[end + 1:]
         elif s.startswith(":/"):
-            is_top = True
-            s = s[2:]
+            is_top, s = True, s[2:]
         else:
             break
     return s, is_top
 
 
-def _glob_protected_reason(
-    pattern: str, bases: list[Path], root: Path | None, is_sealed: bool,
-) -> str | None:
-    """Block glob patterns (e.g. `CHARTER.*`, `loom.*`, `.loom*`, `*.toml`) matching protected targets."""
-    if not any(ch in pattern for ch in "*?["):
-        return None
-    norm_pat = pattern.replace("\\", "/")
-    while norm_pat.startswith("./"):
-        norm_pat = norm_pat[2:]
-    pat_lower = norm_pat.lower()
-    is_abs = norm_pat.startswith("/")
-    parent_str = Path(norm_pat).parent.as_posix()
-    parent_has_glob = any(ch in parent_str for ch in "*?[")
-
-    seen_pairs: set[tuple[Path, Path]] = set()
-    candidates: list[tuple[Path, bool, Path]] = []
-
-    def _add_candidate(c_root: Path, c_sealed: bool, c_base: Path) -> None:
-        key = (c_root, c_base)
-        if key not in seen_pairs:
-            seen_pairs.add(key)
-            candidates.append((c_root, c_sealed, c_base))
-
-    for base in bases:
-        b_root = _find_thread_root(base)
-        if b_root is not None:
-            _add_candidate(b_root, (b_root / ".loom" / "seal.json").is_file(), base)
-        if parent_str and parent_str != "." and not parent_has_glob:
-            p_dir = _resolve_dir(parent_str, base)
-            p_root = _find_thread_root(p_dir)
-            if p_root is not None:
-                _add_candidate(p_root, (p_root / ".loom" / "seal.json").is_file(), base)
-    if root is not None:
-        for base in (bases or [root]):
-            _add_candidate(root, is_sealed, base)
-
-    for cand_root, cand_sealed, base in candidates:
-        rel_targets = [".loom", ".loom/seal.json", ".loom/cycles.jsonl"]
-        if cand_sealed:
-            rel_targets.extend(["charter.md", "loom.toml"])
-        abs_root_prefix = cand_root.as_posix().lower().rstrip("/") + "/"
-        resolved_abs_pat = ""
-        if parent_str and parent_str != "." and not parent_has_glob:
-            resolved_abs_pat = (_resolve_dir(parent_str, base) / Path(norm_pat).name).as_posix().lower()
-        for rel_name in rel_targets:
-            matched = False
-            if is_abs:
-                abs_target = f"{abs_root_prefix}{rel_name}"
-                matched = fnmatch.fnmatchcase(abs_target, pat_lower) or (
-                    bool(resolved_abs_pat) and fnmatch.fnmatchcase(abs_target, resolved_abs_pat)
-                )
-            elif base == cand_root:
-                matched = fnmatch.fnmatchcase(rel_name, pat_lower) or (
-                    pat_lower.startswith("**/") and fnmatch.fnmatchcase(rel_name, pat_lower[3:])
-                )
-            elif base.is_relative_to(cand_root):
-                sub_prefix = base.relative_to(cand_root).as_posix().lower()
-                rel_pat = posixpath.normpath(f"{sub_prefix}/{pat_lower}")
-                matched = fnmatch.fnmatchcase(rel_name, rel_pat) or (
-                    rel_pat.startswith("**/") and fnmatch.fnmatchcase(rel_name, rel_pat[3:])
-                )
-            elif cand_root.is_relative_to(base):
-                child_prefix = cand_root.relative_to(base).as_posix().lower() + "/"
-                child_target = f"{child_prefix}{rel_name}"
-                matched = fnmatch.fnmatchcase(child_target, pat_lower) or (
-                    pat_lower.startswith("**/") and fnmatch.fnmatchcase(rel_name, pat_lower[3:])
-                )
-            if not matched and resolved_abs_pat:
-                matched = fnmatch.fnmatchcase(f"{abs_root_prefix}{rel_name}", resolved_abs_pat)
-            if matched:
-                if rel_name.startswith(".loom"):
-                    return f"Loom guard: pattern `{pattern}` matches Loom-managed {rel_name}."
-                return (
-                    f"Loom guard: pattern `{pattern}` matches sealed {rel_name}. "
-                    "Only the researcher edits CHARTER.md or loom.toml (and then runs `loom seal`)."
-                )
-    return None
-
-
 def _git_path_protected_reason(
-    raw_path: str, bases: list[Path], root: Path | None, is_sealed: bool, *, protect_root: bool = True,
+    raw_path: str,
+    bases: list[Path],
+    root: Path | None,
+    is_sealed: bool,
+    *,
+    protect_root: bool = True,
+    mutating_out: list[tuple[Path, bool, bool]] | None = None,
+    creating: bool = False,
+    deleting: bool = False,
 ) -> str | None:
+    if "\x00" in raw_path:
+        return "Loom guard: NUL byte is not allowed in path or command."
     clean_path, is_top = _strip_git_pathspec_magic(raw_path)
     if not clean_path:
-        if is_top:
-            clean_path = "."
-        else:
+        if not is_top:
             return None
+        clean_path = "."
     resolve_bases = list(bases)
     if is_top:
         for base in list(bases):
@@ -785,12 +1221,28 @@ def _git_path_protected_reason(
         if root is not None and root not in resolve_bases:
             resolve_bases.append(root)
     for base in resolve_bases:
-        b_root = _find_thread_root(base) or root
-        b_sealed = (b_root / ".loom" / "seal.json").is_file() if b_root is not None else is_sealed
-        reason = _protected_reason(clean_path, base, b_root, b_sealed, protect_root=protect_root)
+        b_root = _find_thread_root(base)
+        active_root = root if root is not None else b_root
+        if b_root is not None and b_root != active_root:
+            r_other = _protected_reason(
+                clean_path, base, b_root, (b_root / ".loom" / "seal.json").is_file(),
+                protect_root=protect_root, contain_in_root=False,
+            )
+            if r_other:
+                return r_other
+        active_sealed = (active_root / ".loom" / "seal.json").is_file() if active_root is not None else is_sealed
+        reason = _protected_reason(
+            clean_path, base, active_root, active_sealed, protect_root=protect_root, contain_in_root=True,
+        )
         if reason:
             return reason
-    return _glob_protected_reason(clean_path, resolve_bases, root, is_sealed)
+        if mutating_out is not None and not any(ch in clean_path for ch in "*?["):
+            resolved = _resolve_target(base, clean_path)
+            if resolved is not None:
+                mutating_out.append((resolved, creating, deleting))
+    return _glob_protected_reason(
+        clean_path, resolve_bases, root, is_sealed, protect_root=protect_root, contain_in_root=True,
+    )
 
 
 def _bases_in_sealed_scope(bases: list[Path], root: Path | None, is_sealed: bool) -> bool:
@@ -803,46 +1255,31 @@ def _bases_in_sealed_scope(bases: list[Path], root: Path | None, is_sealed: bool
     return False
 
 
-def _git_protected_reason(args: list[str], cwd: Path, root: Path | None, is_sealed: bool) -> str | None:
-    """Block destructive git commands that remove or overwrite sealed files or .loom/."""
+def _git_protected_reason(
+    args: list[str],
+    cwd: Path,
+    root: Path | None,
+    is_sealed: bool,
+    *,
+    extra_env: dict[str, str] | None = None,
+    mutating_out: list[tuple[Path, bool, bool]] | None = None,
+) -> str | None:
+    """Block destructive git commands that mutate sealed files, .loom/, or escape thread root."""
+    gflags, rest = _parse_cli_flags(args, short_val="Cc", long_val=_GIT_GLOBAL_LONG, stop_at_positional=True)
+    if not rest:
+        return None
     git_cwd = cwd
     raw_work_trees: list[tuple[str, Path]] = []
-    idx = 0
-    while idx < len(args):
-        a = args[idx]
-        if a == "--":
-            idx += 1
-            break
-        if a == "-C":
-            if idx + 1 < len(args):
-                git_cwd = _resolve_dir(args[idx + 1], git_cwd)
-            idx += 2
-            continue
-        if a.startswith("-C") and len(a) > 2:
-            git_cwd = _resolve_dir(a[2:], git_cwd)
-            idx += 1
-            continue
-        if a == "--work-tree":
-            if idx + 1 < len(args):
-                raw_work_trees.append((args[idx + 1], git_cwd))
-            idx += 2
-            continue
-        if a.startswith("--work-tree="):
-            raw_work_trees.append((a.split("=", 1)[1], git_cwd))
-            idx += 1
-            continue
-        if a in _GIT_GLOBAL_VALUE_FLAGS:
-            idx += 2
-            continue
-        if a.startswith("-"):
-            idx += 1
-            continue
-        break
-    if idx >= len(args):
-        return None
+    if extra_env and extra_env.get("GIT_WORK_TREE"):
+        raw_work_trees.append((extra_env["GIT_WORK_TREE"], cwd))
+    for k, v in gflags:
+        if k == "-C" and v:
+            git_cwd = _resolve_dir(v, git_cwd)
+        elif k == "--work-tree" and v:
+            raw_work_trees.append((v, git_cwd))
 
-    subcmd = args[idx].lower()
-    sub_args = args[idx + 1:]
+    subcmd = rest[0][0].lower()
+    sub_args = [x for x, _ in rest[1:]]
     check_bases = [git_cwd]
     for raw_wt, seen_cwd in raw_work_trees:
         for base in (seen_cwd, git_cwd):
@@ -850,9 +1287,11 @@ def _git_protected_reason(args: list[str], cwd: Path, root: Path | None, is_seal
             if wt_path not in check_bases:
                 check_bases.append(wt_path)
 
+    in_thread = root is not None or _bases_in_sealed_scope(check_bases, root, is_sealed)
+
     if subcmd == "reset":
-        flags = sub_args[:sub_args.index("--")] if "--" in sub_args else sub_args
-        if ("--hard" in flags or "--merge" in flags) and _bases_in_sealed_scope(check_bases, root, is_sealed):
+        pre_dash = sub_args[:sub_args.index("--")] if "--" in sub_args else sub_args
+        if ("--hard" in pre_dash or "--merge" in pre_dash) and _bases_in_sealed_scope(check_bases, root, is_sealed):
             return (
                 "Loom guard: `git reset --hard/--merge` is blocked inside a sealed thread because "
                 "it can overwrite sealed CHARTER.md or loom.toml."
@@ -860,133 +1299,70 @@ def _git_protected_reason(args: list[str], cwd: Path, root: Path | None, is_seal
         return None
 
     if subcmd in ("rm", "mv"):
-        paths: list[str] = []
-        i = 0
-        after_dash = False
-        while i < len(sub_args):
-            a = sub_args[i]
-            if not after_dash and a == "--":
-                after_dash = True
-                i += 1
-                continue
-            if not after_dash and a.startswith("-"):
-                if a == "--pathspec-from-file":
-                    i += 2
-                else:
-                    i += 1
-                continue
-            paths.append(a)
-            i += 1
-        for p in paths:
-            reason = _git_path_protected_reason(p, check_bases, root, is_sealed, protect_root=True)
+        sflags, spos = _parse_cli_flags(sub_args, long_val=frozenset({"--pathspec-from-file"}))
+        if in_thread and any(k == "--pathspec-from-file" for k, _ in sflags):
+            return f"Loom guard: `git {subcmd} --pathspec-from-file` is blocked inside a Loom thread."
+        for p, _ in spos:
+            reason = _git_path_protected_reason(
+                p, check_bases, root, is_sealed,
+                mutating_out=mutating_out, creating=(subcmd == "mv"), deleting=True,
+            )
             if reason:
                 return reason
         return None
 
     if subcmd in ("checkout", "switch"):
         dash_idx = sub_args.index("--") if "--" in sub_args else len(sub_args)
-        flag_args = sub_args[:dash_idx]
-        is_forced = False
-        i = 0
-        while i < len(flag_args):
-            a = flag_args[i]
-            if a in ("-b", "-B", "-c", "-C", "--orphan", "--conflict", "--recurse-submodules", "--pathspec-from-file"):
-                i += 2
-                continue
-            if a in ("--force", "--discard-changes"):
-                is_forced = True
-            elif a.startswith("-") and not a.startswith("--"):
-                for ch in a[1:]:
-                    if ch in ("b", "B", "c", "C"):
-                        break
-                    if ch == "f":
-                        is_forced = True
-            i += 1
-        if is_forced and _bases_in_sealed_scope(check_bases, root, is_sealed):
+        sflags, spos = _parse_cli_flags(
+            sub_args[:dash_idx], short_val="bBcC",
+            long_val=frozenset({"--orphan", "--conflict", "--recurse-submodules", "--pathspec-from-file"}),
+        )
+        if in_thread and any(k == "--pathspec-from-file" for k, _ in sflags):
+            return f"Loom guard: `git {subcmd} --pathspec-from-file` is blocked inside a Loom thread."
+        if any(k in ("-f", "--force", "--discard-changes") for k, _ in sflags) and _bases_in_sealed_scope(check_bases, root, is_sealed):
             return (
                 f"Loom guard: forced `git {subcmd} -f` is blocked inside a sealed thread because "
                 "it can overwrite sealed CHARTER.md or loom.toml."
             )
         if subcmd == "switch":
             return None
-        if dash_idx < len(sub_args):
-            path_tokens = sub_args[dash_idx + 1:]
-        else:
-            path_tokens = []
-            i = 0
-            while i < len(sub_args):
-                a = sub_args[i]
-                if a in ("-b", "-B", "--orphan", "--conflict", "--recurse-submodules", "--pathspec-from-file"):
-                    i += 2
-                    continue
-                if a.startswith("-"):
-                    i += 1
-                    continue
-                path_tokens.append(a)
-                i += 1
+        has_dash = dash_idx < len(sub_args)
+        path_tokens = sub_args[dash_idx + 1:] if has_dash else [p for p, _ in spos]
         for p in path_tokens:
-            reason = _git_path_protected_reason(p, check_bases, root, is_sealed, protect_root=True)
+            reason = _git_path_protected_reason(
+                p, check_bases, root, is_sealed,
+                mutating_out=mutating_out if has_dash else None, creating=has_dash,
+            )
             if reason:
                 return reason
         return None
 
     if subcmd == "restore":
-        paths = []
-        i = 0
-        after_dash = False
-        while i < len(sub_args):
-            a = sub_args[i]
-            if not after_dash and a == "--":
-                after_dash = True
-                i += 1
-                continue
-            if not after_dash and a in ("-s", "--source", "--conflict", "--pathspec-from-file"):
-                i += 2
-                continue
-            if not after_dash and a.startswith("-"):
-                i += 1
-                continue
-            paths.append(a)
-            i += 1
-        for p in paths:
-            reason = _git_path_protected_reason(p, check_bases, root, is_sealed, protect_root=True)
+        sflags, spos = _parse_cli_flags(
+            sub_args, short_val="s",
+            long_val=frozenset({"--source", "--conflict", "--pathspec-from-file"}),
+        )
+        if in_thread and any(k == "--pathspec-from-file" for k, _ in sflags):
+            return "Loom guard: `git restore --pathspec-from-file` is blocked inside a Loom thread."
+        fkeys = {k for k, _ in sflags}
+        staged_only = bool(fkeys & {"--staged", "-S"}) and not (fkeys & {"--worktree", "-W"})
+        for p, _ in spos:
+            reason = _git_path_protected_reason(
+                p, check_bases, root, is_sealed,
+                mutating_out=None if staged_only else mutating_out, creating=not staged_only,
+            )
             if reason:
                 return reason
         return None
 
     if subcmd == "clean":
-        paths = []
-        dry_run = False
-        i = 0
-        after_dash = False
-        while i < len(sub_args):
-            a = sub_args[i]
-            if not after_dash and a == "--":
-                after_dash = True
-                i += 1
-                continue
-            if not after_dash and a in ("-e", "--exclude"):
-                i += 2
-                continue
-            if not after_dash and a.startswith("-"):
-                if a == "--dry-run":
-                    dry_run = True
-                elif not a.startswith("--"):
-                    for ch in a[1:]:
-                        if ch == "e":
-                            break
-                        if ch == "n":
-                            dry_run = True
-                i += 1
-                continue
-            paths.append(a)
-            i += 1
-        if dry_run:
+        sflags, spos = _parse_cli_flags(sub_args, short_val="e", long_val=frozenset({"--exclude"}))
+        if any(k in ("-n", "--dry-run") for k, _ in sflags):
             return None
-        if not paths:
-            return _git_path_protected_reason(".", check_bases, root, is_sealed, protect_root=True)
-        for p in paths:
-            reason = _git_path_protected_reason(p, check_bases, root, is_sealed, protect_root=True)
+        for p in ([p for p, _ in spos] or ["."]):
+            reason = _git_path_protected_reason(
+                p, check_bases, root, is_sealed, mutating_out=mutating_out, deleting=True,
+            )
             if reason:
                 return reason
         return None
@@ -994,87 +1370,786 @@ def _git_protected_reason(args: list[str], cwd: Path, root: Path | None, is_seal
     return None
 
 
-def _bash_protected_reason(command: str, cwd: Path, root: Path | None, is_sealed: bool) -> str | None:
-    if not command.strip():
+def _parse_find_command(args: list[str]) -> tuple[list[str], list[str], bool, list[list[str]], list[str]]:
+    """Parse `find` args into (start_paths, name_patterns, has_delete, exec_cmds, output_files)."""
+    start_paths, name_patterns, exec_cmds, output_files = [], [], [], []
+    has_delete, negated_filter = False, False
+    i = 0
+    while i < len(args) and args[i].startswith("-"):
+        i += 2 if args[i] in ("-D", "-f") else 1
+    while i < len(args) and not args[i].startswith("-") and args[i] not in ("(", "!", ",", ")"):
+        start_paths.append(args[i])
+        i += 1
+    if not start_paths:
+        start_paths = ["."]
+    while i < len(args):
+        a = args[i]
+        if a == "-delete":
+            has_delete = True
+            i += 1
+        elif a in ("!", "-not") and i + 1 < len(args) and args[i + 1] in ("-name", "-iname", "-path", "-ipath"):
+            negated_filter = True
+            i += 3
+        elif a in ("-name", "-iname", "-path", "-ipath", "-wholename", "-iwholename") and i + 1 < len(args):
+            name_patterns.append(args[i + 1])
+            i += 2
+        elif a in ("-fprint", "-fprint0", "-fls") and i + 1 < len(args):
+            output_files.append(args[i + 1])
+            i += 2
+        elif a == "-fprintf" and i + 2 < len(args):
+            output_files.append(args[i + 1])
+            i += 3
+        elif a in ("-exec", "-execdir", "-ok", "-okdir"):
+            cmd_toks = []
+            i += 1
+            while i < len(args) and args[i] not in (";", "+"):
+                cmd_toks.append(args[i])
+                i += 1
+            if cmd_toks:
+                exec_cmds.append(cmd_toks)
+            i += 1
+        else:
+            i += 1
+    if negated_filter:
+        name_patterns = []
+    return start_paths, name_patterns, has_delete, exec_cmds, output_files
+
+
+def _find_protected_reason(
+    args: list[str], cwd: Path, root: Path | None, is_sealed: bool,
+    *, depth: int, shell_vars: dict[str, str], loop_vars: dict[str, list[str]],
+    mutating_out: list[tuple[Path, bool, bool]] | None,
+) -> str | None:
+    start_paths, name_patterns, has_delete, exec_cmds, output_files = _parse_find_command(args)
+    for out_f in output_files:
+        if r := _check_shell_target(out_f, cwd, root, is_sealed, allow_safe_device=True, mutating_out=mutating_out, creating=True):
+            return r
+
+    if has_delete:
+        for sp in start_paths:
+            if not name_patterns:
+                if r := _check_shell_target(sp, cwd, root, is_sealed, protect_root=True, mutating_out=mutating_out, deleting=True):
+                    return r
+            else:
+                if r := _check_shell_target(sp, cwd, root, is_sealed):
+                    return r
+                for pat in name_patterns:
+                    joined = f"{sp.rstrip('/')}/{pat}" if "/" not in pat else pat
+                    if r := _check_shell_target(joined, cwd, root, is_sealed, protect_root=True, mutating_out=mutating_out, deleting=True):
+                        return r
+                    if r := _glob_protected_reason(pat, [_resolve_dir(sp, cwd)], root, is_sealed, protect_root=True):
+                        return r
+
+    for cmd_toks in exec_cmds:
+        substs = [
+            (f"{sp.rstrip('/')}/{pat}" if "/" not in pat else pat)
+            for sp in start_paths for pat in name_patterns
+        ] if name_patterns else start_paths
+        expanded = [
+            tok.replace("{}", s) for tok in cmd_toks for s in (substs if "{}" in tok else [""])
+        ]
+        if r := _check_stage_tokens(
+            expanded, "", cwd, root, is_sealed,
+            depth=depth + 1, shell_vars=shell_vars, loop_vars=loop_vars, mutating_out=mutating_out,
+        ):
+            return r
+    return None
+
+
+def _xargs_protected_reason(
+    args: list[str], stage: str, prev_stage: str, cwd: Path, root: Path | None, is_sealed: bool,
+    *, depth: int, shell_vars: dict[str, str], loop_vars: dict[str, list[str]],
+    mutating_out: list[tuple[Path, bool, bool]] | None,
+) -> str | None:
+    flags, rest = _parse_cli_flags(
+        args, short_val="IJLnPsdEaR",
+        long_val=frozenset({
+            "--replace", "--max-lines", "--max-args", "--max-procs",
+            "--max-chars", "--delimiter", "--eof", "--arg-file",
+        }),
+        stop_at_positional=True,
+    )
+    inner_toks = [x for x, _ in rest]
+    if not inner_toks:
         return None
+    replace_str = next((v for k, v in flags if k in ("-I", "-J", "--replace") and v), "")
+    has_arg_file = any(k in ("-a", "--arg-file") for k, _ in flags)
+
+    piped_targets: list[str] = []
+    if prev_stage.strip():
+        try:
+            up_toks = shlex.split(prev_stage)
+        except ValueError:
+            up_toks = prev_stage.split()
+        up_toks, up_cwd, _ = _unwrap_shell_wrappers(up_toks, cwd)
+        if up_toks:
+            up_cmd, up_args = Path(up_toks[0]).name.lower(), up_toks[1:]
+            if up_cmd in ("echo", "printf"):
+                for u in up_args:
+                    if not u.startswith("-") and not (up_cmd == "printf" and "%" in u):
+                        piped_targets.extend(
+                            p.strip() for p in u.replace("\\n", "\n").replace("\\0", "\n").splitlines() if p.strip()
+                        )
+            elif up_cmd == "ls":
+                piped_targets.extend([u for u in up_args if not u.startswith("-")] or ["."])
+            elif up_cmd == "find":
+                sp, pats, _, _, _ = _parse_find_command(up_args)
+                piped_targets.extend(
+                    [(f"{s.rstrip('/')}/{pat}" if "/" not in pat else pat) for s in sp for pat in pats]
+                    if pats else sp
+                )
+            if up_cwd != cwd:
+                piped_targets = [
+                    str(_resolve_dir(p, up_cwd)) if not any(c in p for c in "*?[") else p
+                    for p in piped_targets
+                ]
+
+    # Block hidden-file `xargs -a paths.txt rm` / `xargs rm < paths.txt` inside a thread.
+    unwrapped_inner, _, _ = _unwrap_shell_wrappers(inner_toks, cwd)
+    inner_head = Path(unwrapped_inner[0]).name.lower() if unwrapped_inner else ""
+    if root is not None and inner_head in DESTRUCTIVE_DIR_CMDS and (has_arg_file or ("<" in stage and not piped_targets)):
+        return f"Loom guard: `xargs {inner_head}` reading dynamic target paths from a file is blocked inside a Loom thread."
+
+    if replace_str and piped_targets:
+        combined = [
+            tok.replace(replace_str, pt)
+            for tok in inner_toks for pt in (piped_targets if replace_str in tok else [""])
+        ]
+    else:
+        combined = inner_toks + piped_targets
+
+    return _check_stage_tokens(
+        combined, "", cwd, root, is_sealed,
+        depth=depth + 1, shell_vars=shell_vars, loop_vars=loop_vars, mutating_out=mutating_out,
+    )
+
+
+def _extra_cmd_protected_reason(
+    cmd_name: str, args: list[str], cwd: Path, root: Path | None, is_sealed: bool,
+    mutating_out: list[tuple[Path, bool, bool]] | None,
+) -> str | None:
+    """Guard `dd`, `rsync`, `tar`, `unzip`, `curl`, `wget`, `patch`, `ed`, `ex`."""
+    if cmd_name == "dd":
+        for arg in args:
+            if arg.startswith("of="):
+                if r := _check_shell_target(arg[3:], cwd, root, is_sealed, allow_safe_device=True, mutating_out=mutating_out, creating=True):
+                    return r
+        return None
+
+    if cmd_name == "rsync":
+        flags, pos = _parse_cli_flags(
+            args, short_val="e", long_val=frozenset({
+                "--rsh", "--exclude", "--include", "--exclude-from", "--include-from",
+                "--files-from", "--log-file", "--compare-dest", "--copy-dest", "--link-dest",
+                "--bwlimit", "--chmod", "--chown", "--backup-dir", "--suffix", "--temp-dir",
+            }),
+        )
+        has_del = any(k == "--delete" or k.startswith("--delete-") for k, _ in flags)
+        if len(pos) >= 2 and ":" not in pos[-1][0].split("/", 1)[0]:
+            return _check_shell_target(
+                pos[-1][0], cwd, root, is_sealed, protect_root=has_del,
+                mutating_out=mutating_out, creating=True, deleting=has_del,
+            )
+        return None
+
+    if cmd_name == "tar":
+        flags, pos = _parse_cli_flags(args, short_val="Cf", long_val=frozenset({"--directory", "--file"}))
+        fkeys = {k for k, _ in flags}
+        legacy = pos[0][0] if (pos and pos[0][0].isalnum()) else ""
+        is_extract = bool(fkeys & {"-x", "--extract", "--get"}) or "x" in legacy
+        is_create = bool(fkeys & {"-c", "-r", "-u", "--create", "--append", "--update"}) or any(c in legacy for c in "cru")
+        dest_dir = next((v for k, v in flags if k in ("-C", "--directory") and v), "")
+        archive = next((v for k, v in flags if k in ("-f", "--file") and v), "")
+        if not archive and legacy.endswith("f") and len(pos) >= 2:
+            archive = pos[1][0]
+        if is_extract:
+            if r := _check_shell_target(dest_dir or ".", cwd, root, is_sealed, mutating_out=mutating_out, creating=True):
+                return r
+        if is_create and archive and archive != "-":
+            return _check_shell_target(archive, cwd, root, is_sealed, mutating_out=mutating_out, creating=True)
+        return None
+
+    if cmd_name == "unzip":
+        flags, _ = _parse_cli_flags(args, short_val="d")
+        fkeys = {k for k, _ in flags}
+        if not (fkeys & {"-l", "-t", "-v", "-p", "-Z"}):
+            dest_dir = next((v for k, v in flags if k == "-d" and v), ".")
+            return _check_shell_target(dest_dir, cwd, root, is_sealed, mutating_out=mutating_out, creating=True)
+        return None
+
+    if cmd_name in ("curl", "wget"):
+        short_v, long_v = ("o", frozenset({"--output", "--output-dir"})) if cmd_name == "curl" else (
+            "OP", frozenset({"--output-document", "--directory-prefix"}),
+        )
+        flags, _ = _parse_cli_flags(args, short_val=short_v, long_val=long_v)
+        for k, v in flags:
+            if k in ("-o", "--output", "--output-dir", "-O", "--output-document", "-P", "--directory-prefix"):
+                if cmd_name == "curl" and k == "-O":
+                    if r := _check_shell_target(".", cwd, root, is_sealed):
+                        return r
+                elif v and v != "-":
+                    if r := _check_shell_target(v, cwd, root, is_sealed, allow_safe_device=True, mutating_out=mutating_out, creating=True):
+                        return r
+        return None
+
+    if cmd_name == "patch":
+        flags, pos = _parse_cli_flags(
+            args, short_val="doiprbBYz",
+            long_val=frozenset({"--directory", "--output", "--input", "--strip", "--reject-file"}),
+        )
+        patch_cwd = cwd
+        targets = [p for p, _ in pos]
+        for k, v in flags:
+            if k in ("-d", "--directory") and v:
+                if r := _check_shell_target(v, cwd, root, is_sealed):
+                    return r
+                patch_cwd = _resolve_dir(v, patch_cwd)
+            elif k in ("-o", "--output") and v:
+                targets.append(v)
+        for t in targets:
+            if r := _check_shell_target(t, patch_cwd, root, is_sealed, mutating_out=mutating_out, creating=True):
+                return r
+        return None
+
+    if cmd_name in ("ed", "ex"):
+        _, pos = _parse_cli_flags(args, short_val="pc")
+        for p, _ in pos:
+            if r := _check_shell_target(p, cwd, root, is_sealed, mutating_out=mutating_out, creating=True):
+                return r
+    return None
+
+
+def _find_unquoted(text: str, needle: str) -> int:
+    quote: str | None = None
+    i, n, m = 0, len(text), len(needle)
+    while i < n:
+        ch = text[i]
+        if quote == "'":
+            if ch == "'":
+                quote = None
+            i += 1
+        elif quote == '"':
+            if ch == "\\" and i + 1 < n:
+                i += 2
+            else:
+                if ch == '"':
+                    quote = None
+                i += 1
+        elif ch == "\\" and i + 1 < n:
+            i += 2
+        elif ch in ("'", '"'):
+            quote = ch
+            i += 1
+        elif text[i:i + m] == needle:
+            return i
+        else:
+            i += 1
+    return -1
+
+
+def _extract_stdin_payload(stage: str, prev_stage: str, rest_segments: list[str], cwd: Path) -> str:
+    """Extract code/commands forwarded via `<<<` here-string, `<<` heredoc, or piped `echo`/`printf`."""
+    parts: list[str] = []
+    if stage:
+        hs_idx = _find_unquoted(stage, "<<<")
+        if hs_idx != -1:
+            rhs = stage[hs_idx + 3:].strip()
+            try:
+                toks = shlex.split(rhs)
+            except ValueError:
+                toks = rhs.split()
+            if toks:
+                parts.append(toks[0])
+        elif _find_unquoted(stage, "<<") != -1 and rest_segments:
+            parts.append("\n".join(rest_segments))
+    if prev_stage.strip():
+        if _find_unquoted(prev_stage, "<<<") == -1 and _find_unquoted(prev_stage, "<<") != -1 and rest_segments:
+            parts.append("\n".join(rest_segments))
+        try:
+            up_toks = shlex.split(prev_stage)
+        except ValueError:
+            up_toks = prev_stage.split()
+        up_toks, _, _ = _unwrap_shell_wrappers(up_toks, cwd)
+        if up_toks:
+            up_cmd, up_args = Path(up_toks[0]).name.lower(), up_toks[1:]
+            if up_cmd == "echo":
+                idx = 0
+                while idx < len(up_args) and up_args[idx].startswith("-") and len(up_args[idx]) >= 2 and set(up_args[idx][1:]) <= {"n", "e", "E"}:
+                    idx += 1
+                text = " ".join(up_args[idx:]).replace("\\n", "\n")
+                if text.strip():
+                    parts.append(text)
+            elif up_cmd == "printf":
+                pargs = up_args[1:] if up_args and up_args[0] == "--" else up_args
+                if pargs:
+                    fmt, rest_p = pargs[0], pargs[1:]
+                    if "%" in fmt and rest_p:
+                        rendered = fmt
+                        for val in rest_p:
+                            rendered = re.sub(r"%[+-]?\d*(?:\.\d+)?[sdfibxXo]", lambda _m, v=val: v, rendered, count=1)
+                        text = rendered.replace("\\n", "\n")
+                    else:
+                        text = " ".join(pargs).replace("\\n", "\n")
+                    if text.strip():
+                        parts.append(text)
+    return "\n".join(parts)
+
+
+def _extract_inline_code(cmd_name: str, args: list[str], stage: str, rest_segments: list[str], prev_stage: str, cwd: Path) -> str:
+    """Extract inline code from python/perl/ruby/node `-c`/`-e`/`--eval`, here-strings, heredocs, or pipes."""
+    opt_v = ""
+    if cmd_name.startswith(("python", "pypy")):
+        short_v, long_v, code_keys, stop_keys = "cWXm", frozenset(), frozenset({"-c"}), frozenset({"-c", "-m"})
+    elif cmd_name == "perl":
+        short_v, opt_v, long_v, code_keys, stop_keys = "eEIFMmdDx", "i", frozenset(), frozenset({"-e", "-E"}), frozenset()
+    elif cmd_name == "ruby":
+        short_v, opt_v, long_v, code_keys, stop_keys = "eIrCF", "i", frozenset(), frozenset({"-e"}), frozenset()
+    elif cmd_name in ("node", "nodejs", "bun"):
+        short_v, long_v, code_keys, stop_keys = "eprC", frozenset({"--eval", "--print"}), frozenset({"-e", "-p", "--eval", "--print"}), frozenset()
+    else:
+        return ""
+    flags, rest = _parse_cli_flags(
+        args, short_val=short_v, opt_short_val=opt_v, long_val=long_v,
+        stop_at_positional=True, stop_on_flags=stop_keys,
+    )
+    parts = [v for k, v in flags if k in code_keys and v]
+    if not parts and not any(k == "-m" for k, _ in flags):
+        if stdin_code := _extract_stdin_payload(stage, prev_stage, rest_segments, cwd):
+            parts.append(stdin_code)
+    return "\n".join(parts)
+
+
+def _extract_code_literals(code_str: str) -> list[str]:
+    lits = [next((g for g in groups if g), "") for groups in _QUOTED_LITERAL_RE.findall(code_str)]
+    lits = [x for x in lits if x]
+    for qw in re.findall(r"\bqw\s*\(([^)]+)\)", code_str):
+        lits.extend(qw.split())
+    return lits
+
+
+def _inline_script_protected_reason(
+    code_str: str, cwd: Path, root: Path | None, is_sealed: bool,
+    *, depth: int, mutating_out: list[tuple[Path, bool, bool]] | None,
+    force_code_out: set[Path] | None = None,
+) -> str | None:
+    if not code_str.strip():
+        return None
+    if INLINE_SHELL_EXEC_RE.search(code_str):
+        for list_body in _SUBPROCESS_LIST_RE.findall(code_str):
+            if toks := _extract_code_literals(list_body):
+                if r := _check_stage_tokens(
+                    toks, "", cwd, root, is_sealed,
+                    depth=depth + 1, shell_vars={}, loop_vars={}, mutating_out=mutating_out,
+                    force_code_out=force_code_out,
+                ):
+                    return r
+        for lit in _extract_code_literals(code_str):
+            if any(ch in lit for ch in (" ", "/", ">", ";", "|", "&")):
+                if r := _bash_protected_reason(
+                    lit, cwd, root, is_sealed, _depth=depth + 1,
+                    _mutating_out=mutating_out, _force_code_out=force_code_out,
+                ):
+                    return r
+
+    if not INLINE_WRITE_RE.search(code_str):
+        return None
+    is_del = bool(INLINE_DELETE_RE.search(code_str))
+    has_shebang = "#!" in code_str
+
+    for lit in _extract_code_literals(code_str):
+        if r := _protected_reason(lit, cwd, root, is_sealed, protect_root=is_del, contain_in_root=False, allow_safe_device=True):
+            return r
+
+    mut_code = _INLINE_READONLY_OPEN_RE.sub("", code_str)
+    if root is not None and _INLINE_HOME_RE.search(mut_code):
+        if r := _protected_reason(str(Path.home()), cwd, root, is_sealed, protect_root=is_del, contain_in_root=True):
+            return r
+    for lit in _extract_code_literals(mut_code):
+        if r := _protected_reason(lit, cwd, root, is_sealed, protect_root=is_del, contain_in_root=True, allow_safe_device=True):
+            return r
+        if mutating_out is not None and not lit.startswith("-") and not _is_safe_device(lit) and any(c in lit for c in "/.\\"):
+            if (resolved := _resolve_target(cwd, lit)) is not None:
+                mutating_out.append((resolved, not is_del or "write" in code_str.lower() or "open" in code_str.lower(), is_del))
+                if has_shebang and force_code_out is not None:
+                    force_code_out.add(resolved)
+    return None
+
+
+def _check_stage_tokens(
+    raw_tokens: list[str], stage: str, cur_cwd: Path, root: Path | None, is_sealed: bool,
+    *, depth: int, shell_vars: dict[str, str], loop_vars: dict[str, list[str]],
+    mutating_out: list[tuple[Path, bool, bool]] | None,
+    force_code_out: set[Path] | None = None,
+    rest_segments: list[str] | None = None, prev_stage: str = "",
+) -> str | None:
+    tokens, stage_cwd, inline_env = _unwrap_shell_wrappers(raw_tokens, cur_cwd)
+    if not tokens or _is_loom_cli_segment(tokens, stage_cwd) or depth > MAX_SHELL_DEPTH:
+        return None
+
+    local_vars = {**shell_vars, **inline_env} if inline_env else shell_vars
+    cmd_name, raw_args = Path(tokens[0]).name.lower(), tokens[1:]
+
+    def _expand_args(arg_list: list[str]) -> list[str]:
+        return [c for a in arg_list for c in _expand_token_candidates(a, local_vars, loop_vars, stage_cwd)]
+
+    if cmd_name in SUBSHELL_INTERPRETERS:
+        # In POSIX shells, `-c` is a boolean option: after all flags and `--`,
+        # rest[0] is the command string, rest[1] is $0, and rest[2:] are $1, $2, ...
+        cleaned: list[str] = []
+        j = 0
+        while j < len(raw_args):
+            if raw_args[j] == "+o":
+                j += 2
+            elif raw_args[j].startswith("+") and len(raw_args[j]) >= 2:
+                j += 1
+            else:
+                cleaned.append(raw_args[j])
+                j += 1
+        flags, rest = _parse_cli_flags(cleaned, short_val="o", stop_at_positional=True)
+        if any(k == "-c" for k, _ in flags) and rest:
+            script = rest[0][0]
+            pos_args = [x for x, _ in rest[2:]]
+            pos_vars = {str(i): v for i, v in enumerate(pos_args, 1)}
+            if pos_args:
+                pos_vars["@"] = pos_vars["*"] = " ".join(pos_args)
+            for exp_script in _expand_token_candidates(script, local_vars, loop_vars, stage_cwd):
+                if r := _bash_protected_reason(
+                    exp_script, stage_cwd, root, is_sealed,
+                    _depth=depth + 1, _vars={**local_vars, **pos_vars},
+                    _loop_vars=loop_vars, _mutating_out=mutating_out, _force_code_out=force_code_out,
+                ):
+                    return r
+        else:
+            if stdin_script := _extract_stdin_payload(stage, prev_stage, rest_segments or [], stage_cwd):
+                pos_args = [x for x, _ in rest if not x.startswith("<")] if any(k == "-s" for k, _ in flags) else []
+                pos_vars = {str(i): v for i, v in enumerate(pos_args, 1)}
+                if pos_args:
+                    pos_vars["@"] = pos_vars["*"] = " ".join(pos_args)
+                if r := _bash_protected_reason(
+                    stdin_script, stage_cwd, root, is_sealed,
+                    _depth=depth + 1, _vars={**local_vars, **pos_vars},
+                    _loop_vars=loop_vars, _mutating_out=mutating_out, _force_code_out=force_code_out,
+                ):
+                    return r
+        return None
+
+    if cmd_name == "eval":
+        eval_cmd = " ".join(raw_args[1:] if raw_args and raw_args[0] == "--" else raw_args)
+        if eval_cmd.strip():
+            for exp_cmd in _expand_token_candidates(eval_cmd, local_vars, loop_vars, stage_cwd):
+                if r := _bash_protected_reason(
+                    exp_cmd, stage_cwd, root, is_sealed,
+                    _depth=depth + 1, _vars=local_vars, _loop_vars=loop_vars,
+                    _mutating_out=mutating_out, _force_code_out=force_code_out,
+                ):
+                    return r
+        return None
+
+    if cmd_name in MUTATING_CMDS:
+        full_targets, prot_targets = _extract_mutating_cmd_targets(cmd_name, raw_args)
+        for em in (_extract_sub_emitted_paths(stage) if stage else []):
+            full_targets.append((em, False))
+        is_del = cmd_name in DESTRUCTIVE_DIR_CMDS
+        is_create = cmd_name not in ("rm", "rmdir", "unlink", "shred", "srm")
+        for arg, allow_dash in full_targets:
+            for cand in _expand_token_candidates(arg, local_vars, loop_vars, stage_cwd):
+                if r := _check_shell_target(
+                    cand, stage_cwd, root, is_sealed, protect_root=is_del,
+                    allow_safe_device=(cmd_name in ("tee", "cp", "dd")), allow_dash_prefix=allow_dash,
+                    unlink_only=(cmd_name in ("rm", "unlink")),
+                    mutating_out=mutating_out, creating=is_create, deleting=is_del,
+                ):
+                    return r
+        for arg, allow_dash in prot_targets:
+            for cand in _expand_token_candidates(arg, local_vars, loop_vars, stage_cwd):
+                if r := _check_shell_target(cand, stage_cwd, root, is_sealed, contain_in_root=False, allow_dash_prefix=allow_dash):
+                    return r
+        return None
+
+    inplace_targets = _extract_inplace_targets(cmd_name, raw_args)
+    if inplace_targets is not None:
+        for arg in inplace_targets + (_extract_sub_emitted_paths(stage) if stage else []):
+            for cand in _expand_token_candidates(arg, local_vars, loop_vars, stage_cwd):
+                if r := _check_shell_target(cand, stage_cwd, root, is_sealed, mutating_out=mutating_out, creating=True):
+                    return r
+        if cmd_name in ("perl", "ruby"):
+            code_str = _extract_inline_code(cmd_name, raw_args, stage, rest_segments or [], prev_stage, stage_cwd)
+            if code_str:
+                return _inline_script_protected_reason(
+                    code_str, stage_cwd, root, is_sealed, depth=depth,
+                    mutating_out=mutating_out, force_code_out=force_code_out,
+                )
+        return None
+
+    if cmd_name == "git":
+        return _git_protected_reason(_expand_args(raw_args), stage_cwd, root, is_sealed, extra_env=local_vars, mutating_out=mutating_out)
+    if cmd_name == "find":
+        return _find_protected_reason(
+            _expand_args(raw_args), stage_cwd, root, is_sealed,
+            depth=depth, shell_vars=local_vars, loop_vars=loop_vars, mutating_out=mutating_out,
+        )
+    if cmd_name == "xargs":
+        return _xargs_protected_reason(
+            raw_args, stage, prev_stage, stage_cwd, root, is_sealed,
+            depth=depth, shell_vars=local_vars, loop_vars=loop_vars, mutating_out=mutating_out,
+        )
+    if cmd_name in ("dd", "rsync", "tar", "unzip", "curl", "wget", "patch", "ed", "ex"):
+        return _extra_cmd_protected_reason(cmd_name, _expand_args(raw_args), stage_cwd, root, is_sealed, mutating_out)
+
+    if code_str := _extract_inline_code(cmd_name, raw_args, stage, rest_segments or [], prev_stage, stage_cwd):
+        return _inline_script_protected_reason(
+            code_str, stage_cwd, root, is_sealed, depth=depth,
+            mutating_out=mutating_out, force_code_out=force_code_out,
+        )
+    return None
+
+
+def _strip_outer_group(seg: str) -> str | None:
+    """If `seg` starts with a subshell `(...)` or group `{ ... }` (even with trailing redirects), return inner."""
+    s = seg.strip()
+    if len(s) < 2:
+        return None
+    if s[0] == "(":
+        open_c, close_c = "(", ")"
+    elif s[0] == "{" and s[1] in (" ", "\t", "\n"):
+        open_c, close_c = "{", "}"
+    else:
+        return None
+    depth, quote = 0, None
+    for idx, ch in enumerate(s):
+        if quote == "'":
+            if ch == "'":
+                quote = None
+            continue
+        if quote == '"':
+            if ch == '"':
+                quote = None
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+        elif ch == open_c:
+            depth += 1
+        elif ch == close_c:
+            depth -= 1
+            if depth == 0:
+                tail = s[idx + 1:].strip()
+                # Allow empty tail or trailing redirections (`> /dev/null`, `2>&1`).
+                if not tail or tail[0] in (">", "<", "&") or tail[0].isdigit():
+                    return s[1:idx].strip()
+                return None
+    return None
+
+
+def _bash_protected_reason(
+    command: str,
+    cwd: Path,
+    root: Path | None,
+    is_sealed: bool,
+    *,
+    _depth: int = 0,
+    _vars: dict[str, str] | None = None,
+    _loop_vars: dict[str, list[str]] | None = None,
+    _mutating_out: list[tuple[Path, bool, bool]] | None = None,
+    _force_code_out: set[Path] | None = None,
+) -> str | None:
+    if "\x00" in command:
+        return "Loom guard: NUL byte is not allowed in path or command."
+    if not command.strip() or _depth > MAX_SHELL_DEPTH:
+        return None
+
+    decoded = _decode_ansi_c_quotes(command)
+    if "\x00" in decoded:
+        return "Loom guard: NUL byte is not allowed in path or command."
+
     cur_cwd = cwd
-    segments = _split_shell_segments(command)
+    dir_stack: list[Path] = []
+    shell_vars = dict(_vars or {})
+    loop_vars = {k: list(v) for k, v in (_loop_vars or {}).items()}
+    segments = _split_shell_segments(decoded)
+
     for seg_idx, segment in enumerate(segments):
         seg = segment.strip()
-        if not seg:
+        if not seg or seg.startswith("#"):
             continue
-        # 1. Check unquoted shell redirections (including quoted targets and spaceless redirects).
+
+        for sub_body in _extract_substitutions(seg):
+            if r := _bash_protected_reason(
+                sub_body, cur_cwd, root, is_sealed,
+                _depth=_depth + 1, _vars=shell_vars, _loop_vars=loop_vars,
+                _mutating_out=_mutating_out, _force_code_out=_force_code_out,
+            ):
+                return r
+
         for target in _extract_redirect_targets(seg):
-            reason = _protected_reason(target, cur_cwd, root, is_sealed)
-            if reason:
-                return reason
-        # 2. Split pipeline stages and check mutating commands.
+            for cand in _expand_token_candidates(target, shell_vars, loop_vars, cur_cwd):
+                if r := _check_shell_target(
+                    cand, cur_cwd, root, is_sealed, allow_safe_device=True,
+                    mutating_out=_mutating_out, creating=True,
+                ):
+                    return r
+
+        if (inner := _strip_outer_group(seg)) is not None:
+            if r := _bash_protected_reason(
+                inner, cur_cwd, root, is_sealed,
+                _depth=_depth + 1, _vars=shell_vars, _loop_vars=loop_vars,
+                _mutating_out=_mutating_out, _force_code_out=_force_code_out,
+            ):
+                return r
+            continue
+
         stages = _split_pipeline(seg)
-        for stage in stages:
+        prev_stage = ""
+        for stage_idx, stage in enumerate(stages):
             stage = stage.strip()
             if not stage:
                 continue
+            if (stage_inner := _strip_outer_group(stage)) is not None:
+                if r := _bash_protected_reason(
+                    stage_inner, cur_cwd, root, is_sealed,
+                    _depth=_depth + 1, _vars=shell_vars, _loop_vars=loop_vars,
+                    _mutating_out=_mutating_out, _force_code_out=_force_code_out,
+                ):
+                    return r
+                prev_stage = stage
+                continue
+
             try:
                 tokens = shlex.split(stage)
             except ValueError:
                 tokens = stage.split()
-            tokens, stage_cwd = _unwrap_shell_wrappers(tokens, cur_cwd)
-            if not tokens or _is_loom_cli_segment(tokens):
+            if not tokens:
+                prev_stage = stage
                 continue
-            cmd_name = Path(tokens[0]).name.lower()
-            args = tokens[1:]
-            if cmd_name == "cd" and len(stages) == 1:
-                dest_arg = next((a for a in args if not a.startswith("-")), "")
-                if not dest_arg:
-                    cur_cwd = Path.home().resolve()
-                elif dest_arg != "-":
-                    cur_cwd = _resolve_dir(dest_arg, cur_cwd)
-                continue
-            if cmd_name in MUTATING_CMDS:
-                check_args = args
-                if cmd_name == "cp":
-                    if any(a == "-t" or a.startswith("--target-directory") for a in args):
-                        check_args = [
-                            a.split("=", 1)[1] if a.startswith("--target-directory=") else a
-                            for a in args
-                        ]
-                    else:
-                        non_flags = [a for a in args if not a.startswith("-")]
-                        check_args = non_flags[-1:] if non_flags else []
-                protect_root = cmd_name in DESTRUCTIVE_DIR_CMDS
-                for arg in check_args:
-                    reason = _protected_reason(arg, stage_cwd, root, is_sealed, protect_root=protect_root)
-                    if reason:
-                        return reason
-            elif _is_inplace_edit_cmd(cmd_name, args):
-                for arg in args:
-                    reason = _protected_reason(arg, stage_cwd, root, is_sealed)
-                    if reason:
-                        return reason
-            elif cmd_name == "git":
-                reason = _git_protected_reason(args, stage_cwd, root, is_sealed)
-                if reason:
-                    return reason
-            elif cmd_name == "dd":
-                for arg in args:
-                    if arg.startswith("of="):
-                        reason = _protected_reason(arg[3:], stage_cwd, root, is_sealed)
-                        if reason:
-                            return reason
-            elif cmd_name.startswith("python"):
-                code_str = ""
-                if "-c" in args:
-                    idx = args.index("-c")
-                    code_str = args[idx + 1] if idx + 1 < len(args) else ""
-                elif "<<" in stage:
-                    code_str = "\n".join(segments[seg_idx + 1:])
-                if code_str and INLINE_WRITE_RE.search(code_str):
-                    for literal in re.findall(r"['\"]([^'\"]+)['\"]", code_str):
-                        reason = _protected_reason(literal, stage_cwd, root, is_sealed)
-                        if reason:
-                            return reason
+
+            if len(stages) == 1:
+                head_low = tokens[0].lower()
+                if head_low in ("export", "local", "declare", "typeset", "readonly"):
+                    for tok in tokens[1:]:
+                        if not tok.startswith("-") and (m := _ENV_ASSIGN_RE.fullmatch(tok)):
+                            shell_vars[m.group(1)] = m.group(2)
+                    prev_stage = stage
+                    continue
+                if all(_ENV_ASSIGN_RE.fullmatch(t) for t in tokens):
+                    for tok in tokens:
+                        m = _ENV_ASSIGN_RE.fullmatch(tok)
+                        if m:
+                            shell_vars[m.group(1)] = m.group(2)
+                    prev_stage = stage
+                    continue
+                if head_low == "for" and len(tokens) >= 4 and tokens[2] == "in":
+                    loop_vars[tokens[1]] = list(tokens[3:])
+                    prev_stage = stage
+                    continue
+
+            unwrapped, _, _ = _unwrap_shell_wrappers(tokens, cur_cwd)
+            if unwrapped and len(stages) == 1:
+                cmd0 = Path(unwrapped[0]).name.lower()
+                if cmd0 in ("cd", "pushd"):
+                    dest_arg = next((a for a in unwrapped[1:] if not a.startswith("-")), "")
+                    if cmd0 == "pushd":
+                        dir_stack.append(cur_cwd)
+                    if not dest_arg:
+                        cur_cwd = Path.home().resolve()
+                    elif dest_arg != "-":
+                        cur_cwd = _resolve_dir(
+                            _expand_token_candidates(dest_arg, shell_vars, loop_vars, cur_cwd)[0], cur_cwd,
+                        )
+                    prev_stage = stage
+                    continue
+                if cmd0 == "popd":
+                    if dir_stack:
+                        cur_cwd = dir_stack.pop()
+                    prev_stage = stage
+                    continue
+
+            if r := _check_stage_tokens(
+                tokens, stage, cur_cwd, root, is_sealed,
+                depth=_depth, shell_vars=shell_vars, loop_vars=loop_vars,
+                mutating_out=_mutating_out, force_code_out=_force_code_out,
+                rest_segments=segments[seg_idx + 1:], prev_stage=prev_stage if stage_idx > 0 else "",
+            ):
+                return r
+            prev_stage = stage
     return None
 
+
+def check_shell_command(
+    command: str,
+    root: Path,
+    *,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+    stepback: bool = False,
+    scratch_dir: Path | None = None,
+    ignored_dirs: set[str] | frozenset[str] | None = None,
+) -> str | None:
+    """Canonical single-source-of-truth shell command containment & stepback guard.
+
+    Shared by interactive lifecycle hooks (`handle_pre_tool_use`) and headless direct-API
+    `run_shell` (`agents.py`). Returns a human-readable deny reason string, or `None` if allowed.
+    """
+    if not isinstance(command, str) or not command.strip():
+        return None
+    root_resolved = Path(root).expanduser().resolve()
+    eff_cwd = Path(cwd).expanduser().resolve() if cwd is not None else root_resolved
+    is_sealed = (root_resolved / ".loom" / "seal.json").is_file()
+    init_vars = {k: v for k, v in (env or {}).items() if isinstance(k, str) and isinstance(v, str)}
+    mutating_targets: list[tuple[Path, bool, bool]] = []
+    force_code: set[Path] = set()
+    if reason := _bash_protected_reason(
+        command, eff_cwd, root_resolved, is_sealed,
+        _vars=init_vars, _mutating_out=mutating_targets, _force_code_out=force_code,
+    ):
+        return reason
+
+    if stepback and mutating_targets:
+        scratch_rel = "scratch"
+        if scratch_dir is not None:
+            try:
+                scratch_rel = Path(scratch_dir).expanduser().resolve().relative_to(root_resolved).as_posix()
+            except (OSError, ValueError):
+                scratch_rel = "scratch"
+        ign = set(ignored_dirs) if ignored_dirs is not None else set()
+        loom_mod = None
+        try:
+            loom_mod = _load_loom_module()
+            if ignored_dirs is None and (root_resolved / "loom.toml").is_file():
+                cfg = loom_mod.Thread(str(root_resolved)).config()
+                ign = set(loom_mod._normalized_ignores(cfg))
+                if scratch_dir is None:
+                    scratch_rel = cfg["resources"]["scratch"]
+        except Exception:
+            pass
+        for target, creating, _deleting in mutating_targets:
+            if not target.is_relative_to(root_resolved):
+                continue
+            rel = target.relative_to(root_resolved)
+            rel_posix = rel.as_posix()
+            if rel_posix.lower() == "state.md":
+                continue
+            if rel_posix == scratch_rel or rel_posix.startswith(scratch_rel.rstrip("/") + "/"):
+                continue
+            if rel.parts and any(Path(*rel.parts[:i]).as_posix() in ign for i in range(1, len(rel.parts) + 1)):
+                continue
+            try:
+                exists = target.exists()
+            except OSError:
+                exists = False
+            is_code = bool(loom_mod.is_code_file(root_resolved, rel)) if loom_mod is not None else (
+                rel.suffix.lower() not in (".md", ".txt", ".rst", "")
+            )
+            is_new_extless = creating and Path(rel_posix).suffix == "" and not exists
+            if is_code or target in force_code or is_new_extless:
+                return (
+                    f"Loom guard: this cycle is a step back. No code edits allowed ({rel_posix}); "
+                    "update STATE.md and run `loom done stepback`."
+                )
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Payload parsing, session baseline, and Layer 1-2 lifecycle handlers
+# ---------------------------------------------------------------------------
 
 def _normalize_config_client(client: str) -> str:
     norm = str(client or "claude").strip().lower()
@@ -1100,40 +2175,34 @@ def _workspace_paths(payload: dict) -> list[Path]:
         return []
     paths: list[Path] = []
     for item in raw:
-        if isinstance(item, str) and item.strip():
-            try:
-                paths.append(Path(item.strip()).expanduser().resolve())
-            except OSError:
-                continue
+        if isinstance(item, str) and item.strip() and "\x00" not in item:
+            if (resolved := _resolve_path(item.strip(), Path.cwd())[0]) is not None:
+                paths.append(resolved)
     return paths
 
 
 def _resolve_cwd_and_root(payload: dict) -> tuple[Path, Path | None]:
     raw_cwd = payload.get("cwd")
-    has_cwd = isinstance(raw_cwd, str) and bool(raw_cwd.strip())
     ws_paths = _workspace_paths(payload)
-
-    if has_cwd:
-        cwd = Path(raw_cwd.strip()).expanduser().resolve()
-        root = _find_thread_root(cwd)
-        if root is not None:
-            return cwd, root
-        for ws in ws_paths:
-            if ws.exists():
-                ws_root = _find_thread_root(ws)
-                if ws_root is not None:
-                    return cwd, ws_root
-        return cwd, None
-
+    if isinstance(raw_cwd, str) and raw_cwd.strip() and "\x00" not in raw_cwd:
+        if (cwd := _resolve_path(raw_cwd.strip(), Path.cwd())[0]) is not None:
+            if (root := _find_thread_root(cwd)) is not None:
+                return cwd, root
+            for ws in ws_paths:
+                try:
+                    if ws.exists() and (ws_root := _find_thread_root(ws)) is not None:
+                        return cwd, ws_root
+                except OSError:
+                    continue
+            return cwd, None
     if ws_paths:
         for ws in ws_paths:
-            if ws.exists():
-                ws_root = _find_thread_root(ws)
-                if ws_root is not None:
+            try:
+                if ws.exists() and (ws_root := _find_thread_root(ws)) is not None:
                     return ws, ws_root
-        first_existing = next((ws for ws in ws_paths if ws.exists()), ws_paths[0])
-        return first_existing, None
-
+            except OSError:
+                continue
+        return next((ws for ws in ws_paths if ws.exists()), ws_paths[0]), None
     cwd = Path(os.getcwd()).expanduser().resolve()
     return cwd, _find_thread_root(cwd)
 
@@ -1149,33 +2218,38 @@ def _extract_session_id(payload: dict) -> str:
 def _extract_tool_call(payload: dict) -> tuple[str, dict | str | None]:
     tool_call = payload.get("toolCall")
     if isinstance(tool_call, dict):
-        name = str(tool_call.get("name") or "").strip().lower()
+        raw_name = tool_call.get("name")
+        name = raw_name.strip().lower() if isinstance(raw_name, str) else ""
         args = tool_call.get("args")
         if isinstance(args, str):
             try:
                 parsed = json.loads(args)
                 if isinstance(parsed, dict):
                     return name, parsed
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, ValueError, RecursionError):
                 pass
             return name, args
         return name, args if isinstance(args, dict) else None
-    name = str(payload.get("tool_name") or "").strip().lower()
+    raw_name = payload.get("tool_name")
+    name = raw_name.strip().lower() if isinstance(raw_name, str) else ""
     tool_input = payload.get("tool_input")
-    if isinstance(tool_input, (dict, str)):
-        return name, tool_input
-    return name, None
+    return name, tool_input if isinstance(tool_input, (dict, str)) else None
 
 
-def _extract_apply_patch_info(tool_input: dict | str) -> tuple[list[str], set[str], set[str]]:
-    """Extract (targets, added_targets, shebang_targets) from a Codex `apply_patch` payload."""
+def _extract_apply_patch_info(
+    tool_input: dict | str,
+) -> tuple[list[str], set[str], set[str], set[str], bool]:
+    """Extract (targets, added_targets, deleted_targets, shebang_targets, has_nul) from `apply_patch`."""
     blobs: list[str] = []
     targets: list[str] = []
     seen: set[str] = set()
-    added_targets: set[str] = set()
-    shebang_targets: set[str] = set()
+    added, deleted, shebang = set(), set(), set()
+    has_nul = False
 
     def _add(raw_path: str) -> str:
+        nonlocal has_nul
+        if "\x00" in raw_path:
+            has_nul = True
         cleaned = raw_path.strip().strip("'\"")
         if cleaned and cleaned not in seen:
             seen.add(cleaned)
@@ -1183,58 +2257,73 @@ def _extract_apply_patch_info(tool_input: dict | str) -> tuple[list[str], set[st
         return cleaned
 
     if isinstance(tool_input, str):
+        has_nul = "\x00" in tool_input
         blobs.append(tool_input)
     elif isinstance(tool_input, dict):
         for key, val in tool_input.items():
             if not isinstance(key, str) or not isinstance(val, str):
                 continue
+            if "\x00" in val:
+                has_nul = True
             low = key.lower()
-            if low in APPLY_PATCH_TEXT_KEYS_LOWER:
+            if low in APPLY_PATCH_TEXT_KEYS_LOWER or "*** " in val:
                 blobs.append(val)
             elif low in FILE_TARGET_KEYS_LOWER:
                 _add(val)
 
     for blob in blobs:
-        current: str = ""
+        current = ""
         for line in blob.splitlines():
-            match = _APPLY_PATCH_HEADER_RE.match(line)
-            if match:
-                verb = match.group(1).strip().lower()
-                cleaned = _add(match.group(2))
-                current = cleaned
-                if verb == "add file" and cleaned:
-                    added_targets.add(cleaned)
-            elif current and line.startswith("+#!"):
-                shebang_targets.add(current)
-    return targets, added_targets, shebang_targets
+            if match := _APPLY_PATCH_HEADER_RE.match(line):
+                verb = " ".join(match.group(1).lower().split())
+                current = _add(match.group(2))
+                if verb == "add file" and current:
+                    added.add(current)
+                elif verb == "delete file" and current:
+                    deleted.add(current)
+            elif current and line.startswith("+") and line[1:].lstrip("\ufeff").startswith("#!"):
+                shebang.add(current)
+    return targets, added, deleted, shebang, has_nul
 
 
 def _extract_apply_patch_targets(tool_input: dict | str) -> list[str]:
-    """Extract all file paths targeted by an OpenAI Codex `apply_patch` payload."""
     return _extract_apply_patch_info(tool_input)[0]
 
 
 def _extract_file_targets(tool_input: dict) -> list[str]:
-    targets: list[str] = []
-    seen: set[str] = set()
+    targets, seen = [], set()
 
     def _collect(mapping: dict) -> None:
         for key, val in mapping.items():
-            if not isinstance(key, str):
-                continue
-            if key.lower() in FILE_TARGET_KEYS_LOWER and isinstance(val, str):
-                cleaned = val.strip()
-                if cleaned and cleaned not in seen:
+            if isinstance(key, str) and key.lower() in FILE_TARGET_KEYS_LOWER and isinstance(val, str):
+                if (cleaned := val.strip()) and cleaned not in seen:
                     seen.add(cleaned)
                     targets.append(cleaned)
 
     _collect(tool_input)
     for key, val in tool_input.items():
-        if isinstance(key, str) and key.lower() == "edits" and isinstance(val, list):
+        if isinstance(key, str) and key.lower() in ("edits", "replacementchunks") and isinstance(val, list):
             for item in val:
                 if isinstance(item, dict):
                     _collect(item)
     return targets
+
+
+def _has_shebang_payload(tool_input: dict) -> bool:
+    def _has(m: dict) -> bool:
+        return any(
+            isinstance(k, str) and k.lower() in _SHEBANG_KEYS_LOWER and isinstance(v, str)
+            and v.lstrip("\ufeff").startswith("#!")
+            for k, v in m.items()
+        )
+    if _has(tool_input):
+        return True
+    return any(
+        isinstance(item, dict) and _has(item)
+        for k, v in tool_input.items()
+        if isinstance(k, str) and k.lower() in ("edits", "replacementchunks") and isinstance(v, list)
+        for item in v
+    )
 
 
 def _extract_shell_command(tool_input: dict) -> str:
@@ -1243,27 +2332,22 @@ def _extract_shell_command(tool_input: dict) -> str:
         if isinstance(val, str) and val.strip():
             return val
     for key, val in tool_input.items():
-        if isinstance(key, str) and key.lower() in ("command", "commandline") and isinstance(val, str):
-            if val.strip():
-                return val
+        if isinstance(key, str) and key.lower() in ("command", "commandline", "cmd") and isinstance(val, str) and val.strip():
+            return val
     return ""
 
 
-def _extract_shell_cwd(tool_input: dict, default_cwd: Path) -> Path:
+def _extract_shell_cwd(tool_input: dict, default_cwd: Path) -> tuple[Path, str | None]:
     for key, val in tool_input.items():
         if isinstance(key, str) and key.lower() == "cwd" and isinstance(val, str) and val.strip():
-            try:
-                cand = Path(val.strip()).expanduser()
-                return (cand if cand.is_absolute() else default_cwd / cand).resolve()
-            except OSError:
-                return default_cwd
-    return default_cwd
+            resolved, err = _resolve_path(val.strip(), default_cwd)
+            return (default_cwd, err) if err else ((resolved or default_cwd), None)
+    return default_cwd, None
 
 
 def _load_loom_module():
     path = Path(__file__).resolve().parent / "loom.py"
-    existing = sys.modules.get("_loom_core_for_hooks")
-    if existing is not None:
+    if (existing := sys.modules.get("_loom_core_for_hooks")) is not None:
         return existing
     spec = importlib.util.spec_from_file_location("_loom_core_for_hooks", path)
     if spec is None or spec.loader is None:
@@ -1277,8 +2361,7 @@ def _load_loom_module():
 def _open_hook_lock(store: Path):
     lock_path = store / "hook_session.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0)
-    fd = os.open(str(lock_path), flags, 0o666)
+    fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0), 0o666)
     try:
         os.set_inheritable(fd, False)
         return os.fdopen(fd, "r+", encoding="utf-8")
@@ -1292,17 +2375,14 @@ def _load_hook_sessions(store: Path) -> dict:
     if not path.is_file():
         return {}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, json.JSONDecodeError):
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        return {k: v for k, v in data.items() if isinstance(k, str) and isinstance(v, dict)} if isinstance(data, dict) else {}
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
         return {}
 
 
 def _trim_hook_sessions(sessions: dict, max_entries: int = MAX_HOOK_SESSIONS) -> dict:
-    if len(sessions) <= max_entries:
-        return sessions
-    keys = list(sessions.keys())[-max_entries:]
-    return {k: sessions[k] for k in keys}
+    return sessions if len(sessions) <= max_entries else {k: sessions[k] for k in list(sessions.keys())[-max_entries:]}
 
 
 def _save_hook_sessions(store: Path, sessions: dict) -> None:
@@ -1315,7 +2395,12 @@ def _code_hashes(loom, thread) -> dict[str, str]:
         if loom.is_code_file(thread.root, rel):
             full = thread.root / rel
             try:
-                hashes[rel.as_posix()] = hashlib.sha256(full.read_bytes()).hexdigest()
+                st = full.stat()
+                hashes[rel.as_posix()] = (
+                    hashlib.sha256(full.read_bytes()).hexdigest()
+                    if stat.S_ISREG(st.st_mode)
+                    else f"special:{stat.S_IFMT(st.st_mode)}"
+                )
             except OSError:
                 hashes[rel.as_posix()] = "unreadable"
     return hashes
@@ -1329,20 +2414,13 @@ def _ensure_session_baseline(loom, thread, session_id: str, overwrite: bool = Fa
             changed = False
             if overwrite or session_id not in sessions:
                 sessions.pop(session_id, None)
-                sessions[session_id] = {
-                    "cycles": len(thread.cycles()),
-                    "code_hashes": _code_hashes(loom, thread),
-                }
+                sessions[session_id] = {"cycles": len(thread.cycles()), "code_hashes": _code_hashes(loom, thread)}
                 changed = True
-            else:
-                last_key = next(reversed(sessions))
-                if last_key != session_id:
-                    entry = sessions.pop(session_id)
-                    sessions[session_id] = entry
-                    changed = True
+            elif next(reversed(sessions)) != session_id:
+                sessions[session_id] = sessions.pop(session_id)
+                changed = True
             if len(sessions) > MAX_HOOK_SESSIONS:
-                sessions = _trim_hook_sessions(sessions)
-                changed = True
+                sessions, changed = _trim_hook_sessions(sessions), True
             if changed:
                 _save_hook_sessions(thread.store, sessions)
             return sessions[session_id]
@@ -1351,9 +2429,7 @@ def _ensure_session_baseline(loom, thread, session_id: str, overwrite: bool = Fa
 
 
 def _pre_tool_allow_json(client: str = "claude") -> str:
-    if client == "antigravity":
-        return json.dumps({"decision": "allow"}, ensure_ascii=False)
-    return ""
+    return json.dumps({"decision": "allow"}, ensure_ascii=False) if client == "antigravity" else ""
 
 
 def _deny_json(reason: str, client: str = "claude") -> str:
@@ -1369,24 +2445,18 @@ def _deny_json(reason: str, client: str = "claude") -> str:
 
 
 def _stop_allow_json(client: str = "claude") -> str:
-    if client == "antigravity":
-        return "{}"
-    return ""
+    return "{}" if client == "antigravity" else ""
 
 
 def _block_json(reason: str, client: str = "claude") -> str:
-    if client == "antigravity":
-        return json.dumps({"decision": "continue", "reason": reason}, ensure_ascii=False)
-    return json.dumps({"decision": "block", "reason": reason}, ensure_ascii=False)
+    decision = "continue" if client == "antigravity" else "block"
+    return json.dumps({"decision": decision, "reason": reason}, ensure_ascii=False)
 
 
 def _session_start_json(brief: str, client: str = "claude") -> str:
     if client == "antigravity":
-        if not brief:
-            return "{}"
-        return json.dumps(
-            {"injectSteps": [{"systemMessage": {"systemMessage": brief}}]},
-            ensure_ascii=False,
+        return "{}" if not brief else json.dumps(
+            {"injectSteps": [{"systemMessage": {"systemMessage": brief}}]}, ensure_ascii=False,
         )
     return brief
 
@@ -1394,22 +2464,11 @@ def _session_start_json(brief: str, client: str = "claude") -> str:
 def _fail_open_output(event: str, client: str) -> str:
     if client != "antigravity":
         return ""
-    if event in ("pre-tool", "pre-tool-use"):
-        return _pre_tool_allow_json("antigravity")
-    return "{}"
+    return _pre_tool_allow_json("antigravity") if event in ("pre-tool", "pre-tool-use") else "{}"
 
 
-def _resolve_target(cwd: Path, raw_target: str) -> Path | None:
-    try:
-        cand = Path(raw_target).expanduser()
-        return (cand if cand.is_absolute() else cwd / cand).resolve()
-    except OSError:
-        return None
-
-
-def _check_file_write(
-    targets: list[str],
-    cwd: Path,
+def _check_cycle_guards(
+    target_entries: list[tuple[Path, bool, bool]],
     root: Path | None,
     is_sealed: bool,
     payload: dict,
@@ -1418,34 +2477,24 @@ def _check_file_write(
     *,
     force_code_paths: set[Path] | None = None,
     added_paths: set[Path] | None = None,
+    include_session_root: bool = True,
 ) -> tuple[int, str]:
-    for raw_target in targets:
-        reason = _protected_reason(raw_target, cwd, root, is_sealed)
-        if reason:
-            return 0, _deny_json(reason, resolved_client)
-
-    roots_to_targets: dict[Path, list[Path]] = {}
-    if root is not None and is_sealed:
+    """Enforce Layer 1-2 cycle-mode guards (seal integrity, disk stop, stepback, cleanup)."""
+    roots_to_targets: dict[Path, list[tuple[Path, bool, bool]]] = {}
+    if include_session_root and root is not None and is_sealed:
         roots_to_targets[root] = []
-    for raw_target in targets:
-        target = _resolve_target(cwd, raw_target)
-        if target is None:
-            continue
+    for target, creating, deleting in target_entries:
         t_root = _find_thread_root_for_target(target) or (
             root if root is not None and target.is_relative_to(root) else None
         )
-        if t_root is None or not target.is_relative_to(t_root):
-            continue
-        if not (t_root / ".loom" / "seal.json").is_file():
-            continue
-        roots_to_targets.setdefault(t_root, []).append(target)
+        if t_root is not None and target.is_relative_to(t_root) and (t_root / ".loom" / "seal.json").is_file():
+            roots_to_targets.setdefault(t_root, []).append((target, creating, deleting))
 
     if not roots_to_targets:
         return 0, allow_out
 
-    # Enforce Layer 1-2 cycle-mode guards (seal integrity, disk stop, stepback, cleanup).
     session_id = _extract_session_id(payload) or "default"
-    for t_root, t_targets in roots_to_targets.items():
+    for t_root, t_entries in roots_to_targets.items():
         try:
             loom = _load_loom_module()
             thread = loom.Thread(str(t_root))
@@ -1459,7 +2508,8 @@ def _check_file_write(
 
         if report["sealed"] == "changed":
             return 0, _deny_json(report["blocking"][0], resolved_client)
-        if report["disk"] >= report["stop_at"]:
+        any_writing = any(creating for _, creating, _ in t_entries) or not t_entries
+        if report["disk"] >= report["stop_at"] and any_writing:
             return 0, _deny_json(
                 f"Loom guard: disk is {report['disk']}% full (stop mark {report['stop_at']}%). "
                 "Free disk space before writing files.",
@@ -1467,7 +2517,7 @@ def _check_file_write(
             )
 
         ignored_dirs = loom._normalized_ignores(config)
-        for target in t_targets:
+        for target, creating, _deleting in t_entries:
             rel = target.relative_to(t_root)
             rel_posix = rel.as_posix()
             if rel_posix.lower() == "state.md":
@@ -1477,25 +2527,51 @@ def _check_file_write(
                 or any(Path(*rel.parts[:i]).as_posix() in ignored_dirs for i in range(1, len(rel.parts) + 1))
             ):
                 continue
-            is_forced_code = bool(force_code_paths and target in force_code_paths)
-            is_new_extensionless = bool(
-                added_paths and target in added_paths and Path(rel_posix).suffix == "" and not target.exists()
+            try:
+                target_exists = target.exists()
+            except OSError:
+                target_exists = False
+            is_forced = bool(force_code_paths and target in force_code_paths)
+            is_new_extless = bool(
+                ((added_paths and target in added_paths) or creating)
+                and Path(rel_posix).suffix == ""
+                and not target_exists
             )
-            if mode == "stepback" and (
-                loom.is_code_file(t_root, rel) or is_forced_code or is_new_extensionless
-            ):
+            if mode == "stepback" and (loom.is_code_file(t_root, rel) or is_forced or is_new_extless):
                 return 0, _deny_json(
                     f"Loom guard: this cycle is a step back ({loom.step_back_due(thread)}). "
                     f"No code edits allowed ({rel_posix}); update STATE.md and run `loom done stepback`.",
                     resolved_client,
                 )
-            if mode == "cleanup" and report["budget_problems"] and not target.exists():
+            if mode == "cleanup" and report["budget_problems"] and creating and not target_exists:
                 return 0, _deny_json(
                     f"Loom guard: project is over budget ({report['budget_problems'][0]}). "
                     f"Delete or merge files instead of creating {rel_posix}.",
                     resolved_client,
                 )
     return 0, allow_out
+
+
+def _check_file_write(
+    targets: list[str], cwd: Path, root: Path | None, is_sealed: bool,
+    payload: dict, resolved_client: str, allow_out: str,
+    *, force_code_paths: set[Path] | None = None, added_paths: set[Path] | None = None,
+    deleted_paths: set[Path] | None = None, protect_root: bool = False,
+) -> tuple[int, str]:
+    entries: list[tuple[Path, bool, bool]] = []
+    for raw_target in targets:
+        if reason := _protected_reason(raw_target, cwd, root, is_sealed, protect_root=protect_root, contain_in_root=True):
+            return 0, _deny_json(reason, resolved_client)
+        target, err = _resolve_path(raw_target, cwd)
+        if err:
+            return 0, _deny_json(err, resolved_client)
+        if target is not None:
+            is_del = bool(deleted_paths and target in deleted_paths)
+            entries.append((target, not is_del, is_del))
+    return _check_cycle_guards(
+        entries, root, is_sealed, payload, resolved_client, allow_out,
+        force_code_paths=force_code_paths, added_paths=added_paths,
+    )
 
 
 def handle_pre_tool_use(payload: dict, *, client: str = "auto") -> tuple[int, str]:
@@ -1509,12 +2585,15 @@ def handle_pre_tool_use(payload: dict, *, client: str = "auto") -> tuple[int, st
         return 0, allow_out
 
     if tool_name in APPLY_PATCH_TOOLS:
-        targets, raw_added, raw_shebang = _extract_apply_patch_info(tool_input)
-        resolved_added = {p for r in raw_added if (p := _resolve_target(cwd, r)) is not None}
-        resolved_shebang = {p for r in raw_shebang if (p := _resolve_target(cwd, r)) is not None}
+        targets, raw_added, raw_deleted, raw_shebang, has_nul = _extract_apply_patch_info(tool_input)
+        if has_nul:
+            return 0, _deny_json("Loom guard: NUL byte is not allowed in path or command.", resolved_client)
         return _check_file_write(
             targets, cwd, root, is_sealed, payload, resolved_client, allow_out,
-            force_code_paths=resolved_shebang, added_paths=resolved_added,
+            force_code_paths={p for r in raw_shebang if (p := _resolve_target(cwd, r)) is not None},
+            added_paths={p for r in raw_added if (p := _resolve_target(cwd, r)) is not None},
+            deleted_paths={p for r in raw_deleted if (p := _resolve_target(cwd, r)) is not None},
+            protect_root=bool(raw_deleted),
         )
 
     if not isinstance(tool_input, dict):
@@ -1522,31 +2601,55 @@ def handle_pre_tool_use(payload: dict, *, client: str = "auto") -> tuple[int, st
 
     if tool_name in FILE_WRITE_TOOLS:
         targets = _extract_file_targets(tool_input)
-        force_code: set[Path] = set()
-        for key in ("content", "new_string", "CodeContent", "ReplacementContent"):
-            val = tool_input.get(key)
-            if isinstance(val, str) and val.startswith("#!"):
-                force_code.update(p for r in targets if (p := _resolve_target(cwd, r)) is not None)
-                break
+        resolved = [p for r in targets if (p := _resolve_target(cwd, r)) is not None]
+        added = set()
+        if tool_name in FILE_CREATE_TOOLS:
+            for p in resolved:
+                try:
+                    if not p.exists():
+                        added.add(p)
+                except OSError:
+                    pass
         return _check_file_write(
             targets, cwd, root, is_sealed, payload, resolved_client, allow_out,
-            force_code_paths=force_code,
+            force_code_paths=set(resolved) if _has_shebang_payload(tool_input) else set(),
+            added_paths=added,
+            deleted_paths=set(resolved) if tool_name in FILE_DELETE_TOOLS else None,
+            protect_root=(tool_name in FILE_DELETE_TOOLS or tool_name in ("move_file", "rename_file")),
         )
 
     if tool_name in SHELL_TOOLS:
         command = _extract_shell_command(tool_input)
-        shell_cwd = _extract_shell_cwd(tool_input, cwd)
-        shell_root = _find_thread_root(shell_cwd) or root
-        shell_sealed = (shell_root / ".loom" / "seal.json").is_file() if shell_root is not None else False
-        reason = _bash_protected_reason(command, shell_cwd, shell_root, shell_sealed)
-        if reason:
+        shell_cwd, cwd_err = _extract_shell_cwd(tool_input, cwd)
+        if cwd_err:
+            return 0, _deny_json(cwd_err, resolved_client)
+        cwd_root = _find_thread_root(shell_cwd)
+        if root is not None:
+            boundary_root = root
+            baseline_root = cwd_root if (cwd_root is not None and cwd_root.is_relative_to(root)) else root
+            effective_sealed = is_sealed or (baseline_root != root and (baseline_root / ".loom" / "seal.json").is_file())
+        else:
+            boundary_root = baseline_root = cwd_root
+            effective_sealed = (cwd_root / ".loom" / "seal.json").is_file() if cwd_root is not None else False
+
+        mutating_targets: list[tuple[Path, bool, bool]] = []
+        force_code: set[Path] = set()
+        if reason := _bash_protected_reason(
+            command, shell_cwd, boundary_root, effective_sealed,
+            _mutating_out=mutating_targets, _force_code_out=force_code,
+        ):
             return 0, _deny_json(reason, resolved_client)
-        if shell_root is not None and shell_sealed:
+        if mutating_targets:
+            code, out = _check_cycle_guards(
+                mutating_targets, baseline_root, effective_sealed, payload, resolved_client, allow_out,
+                force_code_paths=force_code, include_session_root=False,
+            )
+            if out and out != allow_out:
+                return code, out
+        if baseline_root is not None and (baseline_root / ".loom" / "seal.json").is_file():
             try:
                 loom = _load_loom_module()
-                thread = loom.Thread(str(shell_root))
-                session_id = _extract_session_id(payload) or "default"
-                _ensure_session_baseline(loom, thread, session_id, overwrite=False)
+                _ensure_session_baseline(loom, loom.Thread(str(baseline_root)), _extract_session_id(payload) or "default")
             except Exception:
                 pass
         return 0, allow_out
@@ -1559,22 +2662,14 @@ def handle_stop(payload: dict, *, client: str = "auto") -> tuple[int, str]:
     resolved_client = _resolve_client(payload, client)
     allow_out = _stop_allow_json(resolved_client)
 
-    if payload.get("stop_hook_active") or payload.get("continuationActive"):
+    if payload.get("stop_hook_active") is True or payload.get("continuationActive") is True:
         return 0, allow_out
-
     term_reason = payload.get("terminationReason")
-    if term_reason is not None:
-        if not isinstance(term_reason, str):
-            return 0, allow_out
-        term_str = term_reason.strip()
-        if term_str and term_str != "NO_TOOL_CALL":
-            return 0, allow_out
+    if term_reason is not None and (not isinstance(term_reason, str) or (term_reason.strip() not in ("", "NO_TOOL_CALL"))):
+        return 0, allow_out
 
     _cwd, root = _resolve_cwd_and_root(payload)
-    if root is None:
-        return 0, allow_out
-
-    if (root / ".loom" / "STOP").exists():
+    if root is None or (root / ".loom" / "STOP").exists():
         return 0, allow_out
 
     try:
@@ -1583,7 +2678,6 @@ def handle_stop(payload: dict, *, client: str = "auto") -> tuple[int, str]:
         sealed_state = thread.seal()
     except Exception:
         return 0, allow_out
-
     if sealed_state == "unsealed":
         return 0, allow_out
 
@@ -1592,8 +2686,8 @@ def handle_stop(payload: dict, *, client: str = "auto") -> tuple[int, str]:
     except Exception as exc:
         if sealed_state == "changed":
             return 0, _block_json(
-                "Loom reminder: CHARTER.md or loom.toml changed after it was sealed "
-                f"({exc}). Put the change back, or the researcher runs `loom seal`.",
+                f"Loom reminder: CHARTER.md or loom.toml changed after it was sealed ({exc}). "
+                "Put the change back, or the researcher runs `loom seal`.",
                 resolved_client,
             )
         return 0, allow_out
@@ -1606,40 +2700,27 @@ def handle_stop(payload: dict, *, client: str = "auto") -> tuple[int, str]:
     if report["next_problem"] and not report["finished"]:
         reasons.append(report["next_problem"])
 
-    raw_session_id = _extract_session_id(payload)
-    has_session_id = bool(raw_session_id)
-    session_id = raw_session_id or "default"
+    raw_sid = _extract_session_id(payload)
+    session_id = raw_sid or "default"
     sessions = _load_hook_sessions(thread.store)
-    cur_cycles = len(thread.cycles())
-    if has_session_id and session_id not in sessions:
-        # Pure read-only Q&A session (neither SessionStart nor any mutating PreToolUse fired):
-        # avoid false-blocking on pre-existing unclosed edits.
+    if raw_sid and session_id not in sessions:
         pass
-    elif session_id in sessions and cur_cycles == sessions[session_id].get("cycles"):
-        entry = sessions[session_id]
-        prev_hashes = entry.get("code_hashes") or {}
-        cur_hashes = _code_hashes(loom, thread)
-        changed = sorted(
-            p for p in set(prev_hashes) | set(cur_hashes)
-            if prev_hashes.get(p) != cur_hashes.get(p)
-        )
-        if changed:
-            sample = ", ".join(changed[:4]) + ("..." if len(changed) > 4 else "")
-            reasons.append(f"unclosed code changes in this session ({sample})")
-    else:
-        prev = loom.load_snapshot(thread)
-        if prev is not None:
-            cur = loom.take_snapshot(thread, report=report)
-            diff = loom.diff_snapshots(prev, cur, thread=thread)
-            if diff["code_changed_paths"]:
-                sample = ", ".join(diff["code_changed_paths"][:4]) + (
-                    "..." if len(diff["code_changed_paths"]) > 4 else ""
-                )
-                reasons.append(f"unclosed code changes since last cycle ({sample})")
+    elif session_id in sessions and len(thread.cycles()) == sessions[session_id].get("cycles"):
+        prev_hashes = sessions[session_id].get("code_hashes") or {}
+        if isinstance(prev_hashes, dict):
+            cur_hashes = _code_hashes(loom, thread)
+            changed = sorted(p for p in set(prev_hashes) | set(cur_hashes) if prev_hashes.get(p) != cur_hashes.get(p))
+            if changed:
+                sample = ", ".join(changed[:4]) + ("..." if len(changed) > 4 else "")
+                reasons.append(f"unclosed code changes in this session ({sample})")
+    elif (prev := loom.load_snapshot(thread)) is not None:
+        diff = loom.diff_snapshots(prev, loom.take_snapshot(thread, report=report), thread=thread)
+        if diff["code_changed_paths"]:
+            sample = ", ".join(diff["code_changed_paths"][:4]) + ("..." if len(diff["code_changed_paths"]) > 4 else "")
+            reasons.append(f"unclosed code changes since last cycle ({sample})")
 
     if not reasons:
         return 0, allow_out
-
     msg = (
         "Loom reminder: " + " | ".join(reasons) + ". "
         "Update STATE.md and close the cycle with `loom done KIND \"one sentence\"` "
@@ -1660,10 +2741,8 @@ def handle_session_start(payload: dict, *, client: str = "auto") -> tuple[int, s
         thread = loom.Thread(str(root))
         if resolved_client == "antigravity" and thread.seal() == "unsealed":
             return 0, empty_out
-        session_id = _extract_session_id(payload) or "default"
-        _ensure_session_baseline(loom, thread, session_id, overwrite=True)
-        brief = loom.render_brief(thread)
-        return 0, _session_start_json(brief, resolved_client)
+        _ensure_session_baseline(loom, thread, _extract_session_id(payload) or "default", overwrite=True)
+        return 0, _session_start_json(loom.render_brief(thread), resolved_client)
     except Exception:
         return 0, empty_out
 
@@ -1676,128 +2755,72 @@ def hooks_script_path() -> Path:
     return Path(__file__).resolve()
 
 
-def build_claude_hooks(script_path: Path | None = None) -> dict:
+def _hook_cmd(script_path: Path | None, args_suffix: str, *, timeout: int | None = None) -> dict:
     script = (script_path or hooks_script_path()).resolve()
-    py = shlex.quote(sys.executable)
-    target = shlex.quote(str(script))
+    entry: dict = {"type": "command", "command": f"{shlex.quote(sys.executable)} {shlex.quote(str(script))} {args_suffix}"}
+    if timeout is not None:
+        entry["timeout"] = timeout
+    return entry
+
+
+def build_claude_hooks(script_path: Path | None = None) -> dict:
     return {
-        "PreToolUse": [
-            {
-                "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash",
-                "hooks": [
-                    {
-                        "type": "command",
-                        "command": f"{py} {target} pre-tool-use",
-                    }
-                ],
-            }
-        ],
-        "Stop": [
-            {
-                "hooks": [
-                    {
-                        "type": "command",
-                        "command": f"{py} {target} stop",
-                    }
-                ],
-            }
-        ],
+        "PreToolUse": [{"matcher": CLAUDE_PRE_TOOL_MATCHER, "hooks": [_hook_cmd(script_path, "pre-tool-use")]}],
+        "Stop": [{"hooks": [_hook_cmd(script_path, "stop")]}],
     }
 
 
 def build_codex_hooks(script_path: Path | None = None) -> dict:
-    script = (script_path or hooks_script_path()).resolve()
-    py = shlex.quote(sys.executable)
-    target = shlex.quote(str(script))
     return {
-        "PreToolUse": [
-            {
-                "matcher": CODEX_PRE_TOOL_MATCHER,
-                "hooks": [
-                    {
-                        "type": "command",
-                        "command": f"{py} {target} --client codex pre-tool-use",
-                    }
-                ],
-            }
-        ],
-        "Stop": [
-            {
-                "hooks": [
-                    {
-                        "type": "command",
-                        "command": f"{py} {target} --client codex stop",
-                    }
-                ],
-            }
-        ],
-        "SessionStart": [
-            {
-                "hooks": [
-                    {
-                        "type": "command",
-                        "command": f"{py} {target} --client codex session-start",
-                    }
-                ],
-            }
-        ],
+        "PreToolUse": [{"matcher": CODEX_PRE_TOOL_MATCHER, "hooks": [_hook_cmd(script_path, "--client codex pre-tool-use")]}],
+        "Stop": [{"hooks": [_hook_cmd(script_path, "--client codex stop")]}],
+        "SessionStart": [{"hooks": [_hook_cmd(script_path, "--client codex session-start")]}],
     }
 
 
 def build_antigravity_hooks(script_path: Path | None = None) -> dict:
-    script = (script_path or hooks_script_path()).resolve()
-    py = shlex.quote(sys.executable)
-    target = shlex.quote(str(script))
     return {
         ANTIGRAVITY_HOOK_KEY: {
-            "PreToolUse": [
-                {
-                    "matcher": ANTIGRAVITY_PRE_TOOL_MATCHER,
-                    "hooks": [
-                        {
-                            "type": "command",
-                            "command": f"{py} {target} --client antigravity pre-tool-use",
-                            "timeout": 15,
-                        }
-                    ],
-                }
-            ],
-            "Stop": [
-                {
-                    "type": "command",
-                    "command": f"{py} {target} --client antigravity stop",
-                    "timeout": 15,
-                }
-            ],
+            "PreToolUse": [{
+                "matcher": ANTIGRAVITY_PRE_TOOL_MATCHER,
+                "hooks": [_hook_cmd(script_path, "--client antigravity pre-tool-use", timeout=15)],
+            }],
+            "Stop": [_hook_cmd(script_path, "--client antigravity stop", timeout=15)],
         }
     }
 
 
 def _is_loom_hook_command(cmd: str) -> bool:
     return (
-        HOOK_MARKER in cmd
-        or "hooks.py pre-tool" in cmd
-        or "hooks.py stop" in cmd
-        or "hooks.py session-start" in cmd
-        or bool(_LOOM_HOOK_CMD_RE.search(cmd))
+        HOOK_MARKER in cmd or "hooks.py pre-tool" in cmd or "hooks.py stop" in cmd
+        or "hooks.py session-start" in cmd or bool(_LOOM_HOOK_CMD_RE.search(cmd))
         or bool(_LOOM_CLI_HOOK_CMD_RE.search(cmd))
     )
 
 
 def _is_loom_handler(item: dict) -> bool:
-    if not isinstance(item, dict):
-        return False
-    cmd = str(item.get("command", ""))
-    return _is_loom_hook_command(cmd)
+    return isinstance(item, dict) and _is_loom_hook_command(str(item.get("command", "")))
 
 
 def _is_loom_hook_entry(entry: dict) -> bool:
-    if not isinstance(entry, dict):
-        return False
-    hooks = entry.get("hooks")
-    if not isinstance(hooks, list):
-        return False
-    return any(_is_loom_handler(item) for item in hooks)
+    return isinstance(entry, dict) and isinstance(entry.get("hooks"), list) and any(_is_loom_handler(h) for h in entry["hooks"])
+
+
+def _strip_loom_entries(entries: list) -> tuple[list, bool]:
+    """Remove Loom handlers while preserving user handlers even inside mixed matcher groups."""
+    kept, removed = [], False
+    for entry in entries:
+        if not isinstance(entry, dict) or not isinstance(entry.get("hooks"), list):
+            kept.append(entry)
+            continue
+        user_handlers = [h for h in entry["hooks"] if not _is_loom_handler(h)]
+        if len(user_handlers) == len(entry["hooks"]):
+            kept.append(entry)
+        else:
+            removed = True
+            if user_handlers:
+                kept.append({**entry, "hooks": user_handlers})
+    return kept, removed
 
 
 def resolve_settings_path(
@@ -1806,34 +2829,27 @@ def resolve_settings_path(
     norm_client = _normalize_config_client(client)
     if explicit:
         return Path(explicit).expanduser().resolve()
-    if norm_client == "antigravity":
-        if scope == "user":
-            return Path.home() / ".gemini" / "config" / "hooks.json"
-        base = Path(home).expanduser().resolve() if home else Path.cwd().resolve()
-        root = _find_thread_root(base) or base
-        return root / ".agents" / "hooks.json"
-    if norm_client == "codex":
-        if scope == "user":
-            codex_home = os.environ.get("CODEX_HOME", "").strip()
-            if codex_home:
-                return Path(codex_home).expanduser() / "hooks.json"
-            return Path.home() / ".codex" / "hooks.json"
-        base = Path(home).expanduser().resolve() if home else Path.cwd().resolve()
-        root = _find_thread_root(base) or base
-        return root / ".codex" / "hooks.json"
     if scope == "user":
+        if norm_client == "antigravity":
+            return Path.home() / ".gemini" / "config" / "hooks.json"
+        if norm_client == "codex":
+            codex_home = os.environ.get("CODEX_HOME", "").strip()
+            return (Path(codex_home).expanduser() if codex_home else Path.home() / ".codex") / "hooks.json"
         return Path.home() / ".claude" / "settings.json"
     base = Path(home).expanduser().resolve() if home else Path.cwd().resolve()
     root = _find_thread_root(base) or base
-    return root / ".claude" / "settings.json"
+    rel = {"antigravity": (".agents", "hooks.json"), "codex": (".codex", "hooks.json"), "claude": (".claude", "settings.json")}[norm_client]
+    return root.joinpath(*rel)
 
 
 def _read_settings(path: Path) -> dict:
+    if path.is_dir():
+        raise HookError(f"{path} is a directory, not a settings file")
     if not path.is_file():
         return {}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
         raise HookError(f"{path} is not valid JSON: {exc}")
     if not isinstance(data, dict):
         raise HookError(f"{path} must contain a JSON object")
@@ -1857,23 +2873,17 @@ def _atomic_write_json(path: Path, data: dict) -> None:
 
 def _install_hooks_envelope(settings_path: Path, new_hooks: dict) -> Path:
     data = _read_settings(settings_path)
-    existing_hooks = data.get("hooks")
-    if existing_hooks is None:
-        existing_hooks = {}
-    if not isinstance(existing_hooks, dict):
+    existing = data.get("hooks") if data.get("hooks") is not None else {}
+    if not isinstance(existing, dict):
         raise HookError(f"{settings_path}: `hooks` must be a JSON object")
-
-    merged_hooks = dict(existing_hooks)
+    merged = dict(existing)
     for event, entries in new_hooks.items():
-        current = merged_hooks.get(event)
-        if current is None:
-            current = []
+        current = merged.get(event) if merged.get(event) is not None else []
         if not isinstance(current, list):
             raise HookError(f"{settings_path}: `hooks.{event}` must be a JSON array")
-        preserved = [e for e in current if not _is_loom_hook_entry(e)]
-        merged_hooks[event] = preserved + entries
-
-    data["hooks"] = merged_hooks
+        preserved, _ = _strip_loom_entries(current)
+        merged[event] = preserved + entries
+    data["hooks"] = merged
     _atomic_write_json(settings_path, data)
     return settings_path
 
@@ -1886,24 +2896,22 @@ def uninstall_claude_hooks(settings_path: Path) -> bool:
     if not settings_path.is_file():
         return False
     data = _read_settings(settings_path)
-    existing_hooks = data.get("hooks")
-    if not isinstance(existing_hooks, dict):
+    existing = data.get("hooks")
+    if not isinstance(existing, dict):
         return False
-    removed = False
-    updated_hooks = {}
-    for event, current in existing_hooks.items():
+    removed, updated = False, {}
+    for event, current in existing.items():
         if not isinstance(current, list):
-            updated_hooks[event] = current
+            updated[event] = current
             continue
-        kept = [e for e in current if not _is_loom_hook_entry(e)]
-        if len(kept) != len(current):
-            removed = True
+        kept, ev_removed = _strip_loom_entries(current)
+        removed = removed or ev_removed
         if kept:
-            updated_hooks[event] = kept
+            updated[event] = kept
     if not removed:
         return False
-    if updated_hooks:
-        data["hooks"] = updated_hooks
+    if updated:
+        data["hooks"] = updated
     else:
         data.pop("hooks", None)
     _atomic_write_json(settings_path, data)
@@ -1920,13 +2928,10 @@ def uninstall_codex_hooks(settings_path: Path) -> bool:
 
 def install_antigravity_hooks(settings_path: Path, script_path: Path | None = None) -> Path:
     data = _read_settings(settings_path)
-    existing_loom = data.get(ANTIGRAVITY_HOOK_KEY)
-    if existing_loom is not None and not isinstance(existing_loom, dict):
+    existing = data.get(ANTIGRAVITY_HOOK_KEY)
+    if existing is not None and not isinstance(existing, dict):
         raise HookError(f"{settings_path}: `{ANTIGRAVITY_HOOK_KEY}` must be a JSON object")
-    built = build_antigravity_hooks(script_path)
-    merged = dict(data)
-    merged[ANTIGRAVITY_HOOK_KEY] = built[ANTIGRAVITY_HOOK_KEY]
-    _atomic_write_json(settings_path, merged)
+    _atomic_write_json(settings_path, {**data, ANTIGRAVITY_HOOK_KEY: build_antigravity_hooks(script_path)[ANTIGRAVITY_HOOK_KEY]})
     return settings_path
 
 
@@ -1943,18 +2948,11 @@ def uninstall_antigravity_hooks(settings_path: Path) -> bool:
 
 
 def _extract_hook_script_tokens(cmd: str) -> tuple[list[str], bool]:
-    """Parse a hook command via shlex.split and return (script_tokens, malformed)."""
     try:
         tokens = shlex.split(cmd)
     except ValueError:
         return [], True
-    found: list[str] = []
-    for tok in tokens:
-        if not tok or tok.startswith("-"):
-            continue
-        if Path(tok).name in ("hooks.py", "loom.py"):
-            found.append(tok)
-    return found, False
+    return [t for t in tokens if t and not t.startswith("-") and Path(t).name in ("hooks.py", "loom.py")], False
 
 
 def _script_token_exists(tok: str, settings_path: Path, client: str) -> bool:
@@ -1963,12 +2961,10 @@ def _script_token_exists(tok: str, settings_path: Path, client: str) -> bool:
         if p.is_absolute():
             return p.is_file()
         candidates = [settings_path.parent / p]
-        if (client == "claude" and settings_path.parent.name == ".claude") or (
-            client == "codex" and settings_path.parent.name == ".codex"
-        ):
+        if settings_path.parent.name == {"claude": ".claude", "codex": ".codex", "antigravity": ".agents"}.get(client):
             candidates.append(settings_path.parent.parent / p)
         candidates.append(p)
-        return any(cand.is_file() for cand in candidates)
+        return any(c.is_file() for c in candidates)
     except (OSError, ValueError):
         return False
 
@@ -1979,18 +2975,25 @@ def _collect_missing_scripts(commands: list[str], settings_path: Path, client: s
         tokens, malformed = _extract_hook_script_tokens(cmd)
         if malformed:
             missing.add(cmd.strip()[:120] or "<malformed-hook-command>")
-            continue
-        for tok in tokens:
-            if not _script_token_exists(tok, settings_path, client):
-                missing.add(tok)
+        else:
+            missing.update(tok for tok in tokens if not _script_token_exists(tok, settings_path, client))
     return sorted(missing)
 
 
-def hooks_health(settings_path: Path, client: str = "claude") -> dict:
-    """Inspect installed Loom hooks read-only and detect missing script targets.
+def _extract_event_commands(entries, *, grouped: bool) -> list[str]:
+    if not isinstance(entries, list):
+        return []
+    if grouped:
+        return [
+            str(item.get("command", ""))
+            for group in entries if isinstance(group, dict) and isinstance(group.get("hooks"), list)
+            for item in group["hooks"] if _is_loom_handler(item)
+        ]
+    return [str(item.get("command", "")) for item in entries if _is_loom_handler(item)]
 
-    Returns {"events": list[str], "missing_scripts": list[str]}. Never executes commands.
-    """
+
+def hooks_health(settings_path: Path, client: str = "claude") -> dict:
+    """Inspect installed Loom hooks read-only and detect missing script targets."""
     norm_client = _normalize_config_client(client)
     path = Path(settings_path)
     if not path.is_file():
@@ -2002,75 +3005,37 @@ def hooks_health(settings_path: Path, client: str = "claude") -> dict:
 
     events: list[str] = []
     commands: list[str] = []
-
     if norm_client == "antigravity":
         entry = data.get(ANTIGRAVITY_HOOK_KEY)
         if not isinstance(entry, dict) or entry.get("enabled") is False:
             return {"events": [], "missing_scripts": []}
-        pre_entries = entry.get("PreToolUse")
-        if isinstance(pre_entries, list):
-            pre_cmds = [
-                str(item.get("command", ""))
-                for group in pre_entries
-                if isinstance(group, dict) and isinstance(group.get("hooks"), list)
-                for item in group["hooks"]
-                if _is_loom_handler(item)
-            ]
-            if pre_cmds:
-                events.append("PreToolUse")
-                commands.extend(pre_cmds)
-        stop_entries = entry.get("Stop")
-        if isinstance(stop_entries, list):
-            stop_cmds = [
-                str(item.get("command", ""))
-                for item in stop_entries
-                if _is_loom_handler(item)
-            ]
-            if stop_cmds:
-                events.append("Stop")
-                commands.extend(stop_cmds)
-        sess_entries = entry.get("SessionStart")
-        if isinstance(sess_entries, list):
-            commands.extend(
-                str(item.get("command", ""))
-                for item in sess_entries
-                if _is_loom_handler(item)
-            )
-        return {"events": events, "missing_scripts": _collect_missing_scripts(commands, path, "antigravity")}
-
-    existing_hooks = data.get("hooks")
-    if not isinstance(existing_hooks, dict):
-        return {"events": [], "missing_scripts": []}
-    tracked_events = ("PreToolUse", "Stop", "SessionStart") if norm_client == "codex" else ("PreToolUse", "Stop")
-    for event in tracked_events:
-        entries = existing_hooks.get(event)
-        if isinstance(entries, list):
-            ev_cmds = [
-                str(item.get("command", ""))
-                for group in entries
-                if isinstance(group, dict) and isinstance(group.get("hooks"), list)
-                for item in group["hooks"]
-                if _is_loom_handler(item)
-            ]
-            if ev_cmds:
+        for event, grouped in (("PreToolUse", True), ("Stop", False)):
+            if ev_cmds := _extract_event_commands(entry.get(event), grouped=grouped):
                 events.append(event)
                 commands.extend(ev_cmds)
-    if "SessionStart" not in tracked_events:
-        sess_entries = existing_hooks.get("SessionStart")
-        if isinstance(sess_entries, list):
-            commands.extend(
-                str(item.get("command", ""))
-                for group in sess_entries
-                if isinstance(group, dict) and isinstance(group.get("hooks"), list)
-                for item in group["hooks"]
-                if _is_loom_handler(item)
-            )
+        commands.extend(_extract_event_commands(entry.get("SessionStart"), grouped=False))
+        return {"events": events, "missing_scripts": _collect_missing_scripts(commands, path, "antigravity")}
+
+    existing = data.get("hooks")
+    if not isinstance(existing, dict):
+        return {"events": [], "missing_scripts": []}
+    tracked = ("PreToolUse", "Stop", "SessionStart") if norm_client == "codex" else ("PreToolUse", "Stop")
+    for event in tracked:
+        if ev_cmds := _extract_event_commands(existing.get(event), grouped=True):
+            events.append(event)
+            commands.extend(ev_cmds)
+    if "SessionStart" not in tracked:
+        commands.extend(_extract_event_commands(existing.get("SessionStart"), grouped=True))
     return {"events": events, "missing_scripts": _collect_missing_scripts(commands, path, norm_client)}
 
 
 def hooks_installed(settings_path: Path, *, client: str = "claude") -> list[str]:
     return hooks_health(settings_path, client)["events"]
 
+
+# ---------------------------------------------------------------------------
+# CLI and stdin entrypoints
+# ---------------------------------------------------------------------------
 
 def cmd_hooks(args) -> int:
     action = args.action
@@ -2085,77 +3050,88 @@ def cmd_hooks(args) -> int:
         client = raw_client or "auto"
 
     if action == "show":
-        if client == "antigravity":
-            snippet = build_antigravity_hooks()
-        elif client == "codex":
-            snippet = {"hooks": build_codex_hooks()}
-        else:
-            snippet = {"hooks": build_claude_hooks()}
-        print(json.dumps(snippet, indent=2, ensure_ascii=False))
+        builders = {
+            "antigravity": build_antigravity_hooks,
+            "codex": lambda: {"hooks": build_codex_hooks()},
+            "claude": lambda: {"hooks": build_claude_hooks()},
+        }
+        print(json.dumps(builders[client](), indent=2, ensure_ascii=False))
         return 0
     if action == "install":
         path = resolve_settings_path(args.scope, args.settings, getattr(args, "home", None), client=client)
-        if client == "antigravity":
-            install_antigravity_hooks(path)
-            print(f"Installed Loom Antigravity hooks (PreToolUse, Stop) in {path}")
-        elif client == "codex":
-            install_codex_hooks(path)
-            print(f"Installed Loom Codex hooks (PreToolUse, Stop, SessionStart) in {path}")
-        else:
-            install_claude_hooks(path)
-            print(f"Installed Loom Claude Code hooks (PreToolUse, Stop) in {path}")
+        fn, label = {
+            "antigravity": (install_antigravity_hooks, "Antigravity hooks (PreToolUse, Stop)"),
+            "codex": (install_codex_hooks, "Codex hooks (PreToolUse, Stop, SessionStart)"),
+            "claude": (install_claude_hooks, "Claude Code hooks (PreToolUse, Stop)"),
+        }[client]
+        fn(path)
+        print(f"Installed Loom {label} in {path}")
         return 0
     if action == "uninstall":
         path = resolve_settings_path(args.scope, args.settings, getattr(args, "home", None), client=client)
-        if client == "antigravity":
-            removed = uninstall_antigravity_hooks(path)
-        elif client == "codex":
-            removed = uninstall_codex_hooks(path)
-        else:
-            removed = uninstall_claude_hooks(path)
-        if removed:
-            print(f"Removed Loom hooks from {path}")
-        else:
-            print(f"No Loom hooks found in {path}")
+        fn = {"antigravity": uninstall_antigravity_hooks, "codex": uninstall_codex_hooks, "claude": uninstall_claude_hooks}[client]
+        print(f"Removed Loom hooks from {path}" if fn(path) else f"No Loom hooks found in {path}")
         return 0
     if action == "status":
-        if args.settings:
-            paths = [("custom", Path(args.settings).expanduser().resolve())]
-        else:
-            paths = [
-                ("project", resolve_settings_path("project", None, getattr(args, "home", None), client=client)),
-                ("user", resolve_settings_path("user", None, getattr(args, "home", None), client=client)),
-            ]
+        paths = [("custom", Path(args.settings).expanduser().resolve())] if args.settings else [
+            ("project", resolve_settings_path("project", None, getattr(args, "home", None), client=client)),
+            ("user", resolve_settings_path("user", None, getattr(args, "home", None), client=client)),
+        ]
         for label, path in paths:
             found = hooks_installed(path, client=client)
-            state = ", ".join(found) if found else "not installed"
-            print(f"{label:<8} {path}: {state}")
+            print(f"{label:<8} {path}: {', '.join(found) if found else 'not installed'}")
         return 0
     if action in ("pre-tool", "pre-tool-use", "stop", "session-start"):
         return _run_hook_from_stdin(action, getattr(args, "home", None), client=client)
     raise HookError(f"unknown hooks action: {action}")
 
 
+def _read_bounded_stdin(max_bytes: int | None = None) -> tuple[str | None, bool, str | None]:
+    limit = MAX_HOOK_STDIN_BYTES if max_bytes is None else max_bytes
+    buf = getattr(sys.stdin, "buffer", None)
+    if buf is not None:
+        raw_bytes = buf.read(limit + 1)
+        if len(raw_bytes) > limit:
+            return None, True, None
+        try:
+            return raw_bytes.decode("utf-8"), False, None
+        except UnicodeDecodeError as exc:
+            return None, False, str(exc)
+    raw_text = sys.stdin.read(limit + 1)
+    return (None, True, None) if len(raw_text) > limit else (raw_text, False, None)
+
+
 def _run_hook_from_stdin(event: str, home: str | None = None, *, client: str = "auto") -> int:
     resolved_client = client if client in VALID_CONFIG_CLIENTS else "claude"
+
+    def _emit_fallback() -> int:
+        if fallback := _fail_open_output(event, resolved_client):
+            print(fallback)
+        return 0
+
     try:
-        raw = sys.stdin.read().strip()
+        raw_text, oversized, decode_err = _read_bounded_stdin()
+        if oversized:
+            print(f"loom hook: stdin payload exceeds {MAX_HOOK_STDIN_BYTES} bytes", file=sys.stderr)
+            if event in ("pre-tool", "pre-tool-use"):
+                print(_deny_json("Loom guard: hook payload exceeds maximum size limit.", resolved_client))
+                return 0
+            return _emit_fallback()
+        if decode_err is not None:
+            print(f"loom hook: invalid UTF-8 on stdin ({decode_err}); failing open", file=sys.stderr)
+            return _emit_fallback()
+
+        raw = (raw_text or "").lstrip("\ufeff").strip()
         if raw:
             try:
                 payload = json.loads(raw)
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, ValueError, RecursionError):
                 print("loom hook: malformed JSON on stdin (failing open)", file=sys.stderr)
-                fallback = _fail_open_output(event, resolved_client)
-                if fallback:
-                    print(fallback)
-                return 0
+                return _emit_fallback()
         else:
             payload = {}
         if not isinstance(payload, dict):
-            fallback = _fail_open_output(event, resolved_client)
-            if fallback:
-                print(fallback)
-            return 0
+            return _emit_fallback()
         resolved_client = _resolve_client(payload, client)
         if home and "cwd" not in payload:
             payload["cwd"] = home
@@ -2170,18 +3146,14 @@ def _run_hook_from_stdin(event: str, home: str | None = None, *, client: str = "
         return code
     except Exception as exc:
         print(f"loom hook: unexpected error in {event} ({exc}); failing open", file=sys.stderr)
-        fallback = _fail_open_output(event, resolved_client)
-        if fallback:
-            print(fallback)
-        return 0
+        return _emit_fallback()
 
 
 def register(sub, parents=None) -> None:
-    shared = list(parents or [])
     command = sub.add_parser(
         "hooks",
         aliases=["hook"],
-        parents=shared,
+        parents=list(parents or []),
         help="show, install, or run interactive lifecycle hooks (Claude Code, Codex & Antigravity)",
     )
     command.add_argument(

@@ -148,9 +148,11 @@ loom stop ~/research             # stop running or GPU-waiting threads cleanly
 Every cycle is diff-checked without requiring git: `loom.toml` is strictly validated
 against typos on `loom seal`, `stepback` rejects code edits, `cleanup` verifies
 measurable reduction, `loom.toml` accepts optional `verify_cmd` (finish gate) and
-`auto_commit = true` (per-cycle git checkpointing), and interactive Claude Code,
-Codex, or Antigravity sessions enforce the same sealed-file, shell/git, and cycle
-guards via `loom hooks install` (or `--client codex` / `--client antigravity`).
+`auto_commit = true` (per-cycle git checkpointing), strict thread-root containment
+blocks symlink/`..` escapes across `loom`, `install.sh`, and direct-API tools, and
+interactive Claude Code, Codex, or Antigravity sessions share the same canonical
+`hooks.check_shell_command` sealed-file, shell/git, and cycle guards via
+`loom hooks install` (or `--client codex` / `--client antigravity`).
 
 Every run stops by itself after 20 cycles (`--max-cycles`, `--hours`, `--timeout`),
 when the thread is finished or waiting on you, when the disk reaches its stop mark,

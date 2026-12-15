@@ -48,7 +48,7 @@ def clip(value: str, limit: int = 240) -> str:
 
 def load_toml(path: Path) -> dict:
     try:
-        return tomllib.loads(path.read_text(encoding="utf-8"))
+        return tomllib.loads(path.read_text(encoding="utf-8-sig"))
     except FileNotFoundError:
         raise ClaimError(f"file not found: {path}")
     except (UnicodeDecodeError, OSError) as exc:
@@ -59,21 +59,33 @@ def load_toml(path: Path) -> dict:
 
 def atomic_write(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0)
+    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}.{os.urandom(4).hex()}"
+    fd = os.open(str(tmp), flags, 0o666)
     try:
-        with tmp.open("w", encoding="utf-8") as handle:
+        os.set_inheritable(fd, False)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            fd = -1
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp, path)
     except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         tmp.unlink(missing_ok=True)
         raise
 
 
 def append_jsonl(path: Path, record: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    flags = os.O_RDWR | os.O_CREAT | os.O_APPEND | getattr(os, "O_CLOEXEC", 0)
+    flags = (
+        os.O_RDWR | os.O_CREAT | os.O_APPEND
+        | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    )
     fd = os.open(str(path), flags, 0o666)
     try:
         os.set_inheritable(fd, False)
@@ -191,9 +203,24 @@ class ClaimStore:
             here = Path.cwd().resolve()
             candidates = [here, *here.parents]
         for folder in candidates:
-            if (folder / STORE).is_dir():
-                self.dir = folder / STORE
-                return
+            store_dir = folder / STORE
+            if store_dir.is_symlink():
+                if start:
+                    raise ClaimError(f"{store_dir} must be a regular directory, not a symlink")
+                continue
+            try:
+                if not store_dir.is_dir():
+                    continue
+                if not start and not (
+                    (folder / "CHARTER.md").is_file()
+                    or (store_dir / "claims").is_dir()
+                    or (store_dir / "log.jsonl").is_file()
+                ):
+                    continue
+            except OSError:
+                continue
+            self.dir = store_dir
+            return
         raise ClaimError("no .loom/ store found; run `loom init`, or set LOOM_HOME")
 
     def _records(self, folder: str) -> dict[str, dict]:
@@ -203,7 +230,7 @@ class ClaimStore:
             return found
         for path in sorted(target.glob("C-*.json")):
             try:
-                raw = path.read_text(encoding="utf-8")
+                raw = path.read_text(encoding="utf-8-sig")
             except (UnicodeDecodeError, OSError) as exc:
                 raise ClaimError(f"{path} is corrupted: {exc}")
             if not raw.strip():
@@ -240,7 +267,7 @@ class ClaimStore:
         if not path.is_file():
             return []
         try:
-            lines = path.read_text(encoding="utf-8").splitlines()
+            lines = path.read_text(encoding="utf-8-sig").splitlines()
             records: list[dict] = []
             for i, line in enumerate(lines, start=1):
                 if not line.strip():
@@ -258,7 +285,7 @@ class ClaimStore:
         if not marker.is_file():
             return 0
         try:
-            data = json.loads(marker.read_text(encoding="utf-8"))
+            data = json.loads(marker.read_text(encoding="utf-8-sig"))
             if not isinstance(data, dict) or isinstance(data.get("seq"), bool):
                 raise ValueError("expected JSON object with integer `seq`")
             return int(data["seq"])
@@ -272,9 +299,18 @@ class ClaimStore:
 
 
 def ensure_store(root: Path) -> None:
+    store = root / STORE
+    if store.is_symlink():
+        raise ClaimError(f"{store} must be a regular directory, not a symlink")
     for folder in ("claims", "verdicts", "evidence"):
-        (root / STORE / folder).mkdir(parents=True, exist_ok=True)
-    (root / STORE / "log.jsonl").touch()
+        sub = store / folder
+        if sub.is_symlink():
+            raise ClaimError(f"{sub} must be a regular directory, not a symlink")
+        sub.mkdir(parents=True, exist_ok=True)
+    log_path = store / "log.jsonl"
+    if log_path.is_symlink():
+        raise ClaimError(f"{log_path} must be a regular file, not a symlink")
+    log_path.touch()
 
 
 # ---------------------------------------------------------------------------
@@ -284,7 +320,12 @@ def ensure_store(root: Path) -> None:
 def read_slice(item: dict, tag: str, problems: list[str]) -> dict | None:
     raw = flat(item.get("path"))
     path = Path(raw).expanduser()
-    if not raw or not path.is_file():
+    try:
+        is_reg = bool(raw) and path.is_file()
+    except OSError as exc:
+        problems.append(f"{tag}: cannot read evidence file {raw}: {exc}")
+        return None
+    if not is_reg:
         problems.append(f"{tag}: evidence file not found: {raw or '(no path)'}")
         return None
     try:
@@ -451,7 +492,10 @@ def cmd_assert(args) -> int:
         except OSError:
             pass
         claim_path.unlink(missing_ok=True)
-        shutil.rmtree(folder, ignore_errors=True)
+        store_resolved = store.dir.resolve()
+        if not folder.is_symlink() and folder.resolve().is_relative_to(store_resolved) \
+                and folder.resolve() != store_resolved:
+            shutil.rmtree(folder, ignore_errors=True)
         if isinstance(exc, OSError):
             raise ClaimError(f"failed to store claim {ident}: {exc}") from exc
         raise
@@ -591,6 +635,8 @@ def cmd_verdict(args) -> int:
                         f"this verdict has {len(seen_tried)}")
     if problems:
         return rejected(args.draft, problems)
+    if not re.fullmatch(r"C-\d+", ident):
+        return rejected(args.draft, [f"invalid claim identifier: {ident!r}"])
     verdict_path = store.dir / "verdicts" / f"{ident}.json"
     try:
         handle = open(verdict_path, "x", encoding="utf-8")
@@ -751,8 +797,8 @@ code{font:15px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
 def render_html(view: dict) -> str:
     esc = html.escape
     try:
-        when = _dt.datetime.strptime(view["generated"], "%Y-%m-%dT%H:%M:%SZ") \
-            .strftime("%-d %B %Y, %H:%M UTC")
+        dt = _dt.datetime.strptime(view["generated"], "%Y-%m-%dT%H:%M:%SZ")
+        when = f"{dt.day} {dt.strftime('%B %Y, %H:%M UTC')}"
     except ValueError:
         when = view["generated"]
     out = ["<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">",

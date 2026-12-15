@@ -38,6 +38,7 @@ import json
 import math
 import os
 import random
+import re
 import shlex
 import shutil
 import signal
@@ -49,7 +50,7 @@ import time
 import tomllib
 from pathlib import Path
 
-__version__ = "1.0.2"
+__version__ = "1.1.0"
 
 STORE = ".loom"
 
@@ -102,23 +103,20 @@ def _self_module():
         return mod
     return _SelfModule()
 
-# Re-exported helpers for callers and tests that import loom.py directly.
+# Re-exported and shared primitives for callers, hooks, ops, and tests.
 grounded = _claims.grounded
 safe_eval = _claims.safe_eval
 parse_gpu_spec = _pool.parse_gpu_spec
+now = _claims.now
+flat = _claims.flat
+clip = _claims.clip
+atomic_write = _claims.atomic_write
+append_jsonl = _claims.append_jsonl
+_open_lockfile = _pool._open_lockfile
+_read_lock_json = _pool._read_json
 
-
-def now() -> str:
-    return os.environ.get("LOOM_NOW") or \
-        _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def flat(value) -> str:
-    return " ".join(value.split()) if isinstance(value, str) else ""
-
-
-def clip(value: str, limit: int = 240) -> str:
-    return value if len(value) <= limit else value[: limit - 1] + "…"
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_RESERVED_SCRATCH_ROOTS = frozenset({".loom", ".git", "charter.md", "state.md", "loom.toml"})
 
 
 def _safe_is_file(path: Path) -> bool:
@@ -126,6 +124,72 @@ def _safe_is_file(path: Path) -> bool:
         return path.is_file()
     except OSError:
         return False
+
+
+def _safe_is_symlink(path: Path) -> bool:
+    try:
+        return path.is_symlink()
+    except OSError:
+        return False
+
+
+def _validate_rel_subpath(raw: str, *, allow_trailing_slash: bool = True) -> Path | None:
+    """Validate a clean relative path strictly inside a root (no `..`, `.`, `~`, `\\`, NUL, or abs)."""
+    if not isinstance(raw, str):
+        return None
+    tok = raw.strip()
+    if not tok or "\x00" in tok or "\\" in tok or tok.startswith("~"):
+        return None
+    if allow_trailing_slash:
+        tok = tok.rstrip("/")
+        if not tok:
+            return None
+    if tok.startswith("/"):
+        return None
+    segs = tok.split("/")
+    if any(seg in ("", ".", "..") for seg in segs):
+        return None
+    rel = Path(*segs)
+    if rel.is_absolute() or not rel.parts:
+        return None
+    return rel
+
+
+def _safe_thread_path(
+    root: Path,
+    raw_rel: str,
+    *,
+    reject_symlinks: bool = True,
+    reject_parent_symlinks: bool = True,
+    allow_file_parent: bool = False,
+) -> Path:
+    """Resolve a relative path strictly inside `root` without escaping or traversing symlinks."""
+    rel = _validate_rel_subpath(raw_rel)
+    if rel is None:
+        raise LoomError(f"unsafe path outside thread root: {raw_rel!r}")
+    root_resolved = root.resolve()
+    cur = root_resolved
+    for idx, part in enumerate(rel.parts):
+        cur = cur / part
+        is_last = idx == len(rel.parts) - 1
+        if cur.is_symlink():
+            if (is_last and reject_symlinks) or (not is_last and reject_parent_symlinks):
+                bad = cur.relative_to(root_resolved).as_posix()
+                kind = "symlink" if is_last else "symlink directory"
+                raise LoomError(f"refusing to traverse {kind} inside thread: {bad}")
+        if not is_last and allow_file_parent and cur.exists() and not cur.is_dir():
+            break
+    dest = root_resolved / rel
+    if dest == root_resolved or not dest.is_relative_to(root_resolved):
+        raise LoomError(f"path escapes thread root: {raw_rel!r}")
+    if reject_symlinks:
+        try:
+            resolved = dest.resolve()
+        except OSError as exc:
+            raise LoomError(f"cannot resolve thread path {raw_rel!r}: {exc}") from exc
+        if resolved == root_resolved or not resolved.is_relative_to(root_resolved):
+            raise LoomError(f"path escapes thread root: {raw_rel!r}")
+    return dest
 
 
 def load_toml(path: Path) -> dict:
@@ -137,46 +201,6 @@ def load_toml(path: Path) -> dict:
         raise LoomError(f"{path} could not be read: {exc}")
     except tomllib.TOMLDecodeError as exc:
         raise LoomError(f"{path} is not valid TOML: {exc}")
-
-
-def atomic_write(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
-    try:
-        with tmp.open("w", encoding="utf-8") as handle:
-            handle.write(text)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp, path)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
-
-
-def _open_lockfile(path: Path):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0)
-    fd = os.open(str(path), flags, 0o666)
-    try:
-        os.set_inheritable(fd, False)
-        return os.fdopen(fd, "r+", encoding="utf-8")
-    except BaseException:
-        os.close(fd)
-        raise
-
-
-def append_jsonl(path: Path, record: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a+", encoding="utf-8") as handle:
-        os.set_inheritable(handle.fileno(), False)
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-        try:
-            handle.seek(0, os.SEEK_END)
-            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        finally:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 # ---------------------------------------------------------------------------
@@ -389,6 +413,8 @@ def human(size: float) -> str:
 
 
 def ago(stamp: str) -> str:
+    if not isinstance(stamp, str) or not stamp:
+        return str(stamp or "")
     try:
         then = _dt.datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ")
         minutes = int((_dt.datetime.strptime(now(), "%Y-%m-%dT%H:%M:%SZ") - then).total_seconds() // 60)
@@ -406,6 +432,8 @@ def ago(stamp: str) -> str:
 def disk(path: Path) -> tuple[int, int]:
     """Percent of the disk in use, and bytes free."""
     usage = shutil.disk_usage(path)
+    if usage.total <= 0:
+        return 0, max(0, usage.free)
     return round(100 * (usage.total - usage.free) / usage.total), usage.free
 
 
@@ -498,7 +526,10 @@ class Thread:
         here = Path(start).expanduser().resolve() if start else Path.cwd().resolve()
         for folder in ([here] if start else [here, *here.parents]):
             if _safe_is_file(folder / CHARTER):
-                self.root, self.store = folder, folder / STORE
+                store = folder / STORE
+                if store.is_symlink():
+                    raise LoomError(f"{STORE} must be a regular directory, not a symlink")
+                self.root, self.store = folder, store
                 return
         raise LoomError(f"no {CHARTER} here; run `loom init` to start a thread")
 
@@ -528,7 +559,7 @@ class Thread:
         if not path.is_file():
             return []
         try:
-            raw_lines = path.read_text(encoding="utf-8").splitlines()
+            raw_lines = path.read_text(encoding="utf-8-sig").splitlines()
         except (UnicodeDecodeError, OSError) as exc:
             raise LoomError(f"{path} is corrupted: {exc}")
         records: list[dict] = []
@@ -555,7 +586,7 @@ class Thread:
         if not path.is_file():
             return "unsealed"
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
             if not isinstance(data, dict) or not isinstance(data.get("sha"), str):
                 raise TypeError("seal.json must contain a string 'sha'")
             sha = data["sha"]
@@ -727,15 +758,16 @@ def _validate_config(config: dict) -> None:
     except _pool.PoolError as exc:
         raise LoomError(f"{CONFIG}: resources.gpu_pool: {exc}")
     scratch_raw = resources.get("scratch", "")
-    if not isinstance(scratch_raw, str):
-        raise LoomError(f"{CONFIG}: resources.scratch must be a subfolder name inside the thread")
-    scratch = scratch_raw.strip()
-    scratch_path = Path(scratch)
-    if not scratch or scratch_path.is_absolute() or ".." in scratch_path.parts or scratch in (".", ".loom"):
+    scratch_rel = _validate_rel_subpath(scratch_raw) if isinstance(scratch_raw, str) else None
+    if scratch_rel is None or scratch_rel.parts[0].lower() in _RESERVED_SCRATCH_ROOTS:
         raise LoomError(f"{CONFIG}: resources.scratch must be a subfolder name inside the thread")
     ignore = config.get("ignore")
     if not isinstance(ignore, list) or any(not isinstance(item, str) for item in ignore):
         raise LoomError(f"{CONFIG}: ignore must be a list of folder names")
+    for item in ignore:
+        tok = item.strip()
+        if tok and _validate_rel_subpath(tok) is None:
+            raise LoomError(f"{CONFIG}: ignore entry {item!r} must be a relative subfolder inside the thread")
     for key, val in config["agents"].items():
         if not isinstance(val, (str, list, dict)):
             raise LoomError(f"{CONFIG}: agents.{key} must be a string, list, or table")
@@ -799,21 +831,6 @@ class ThreadLock:
 
     def __exit__(self, *_exc):
         self.release()
-
-
-def _read_lock_json(path: Path) -> dict:
-    try:
-        text = path.read_text(encoding="utf-8").strip()
-        if not text:
-            return {}
-        try:
-            data = json.loads(text)
-        except json.JSONDecodeError:
-            first_line = text.splitlines()[0].strip()
-            data = json.loads(first_line) if first_line else {}
-        return data if isinstance(data, dict) else {}
-    except (OSError, json.JSONDecodeError):
-        return {}
 
 
 def _parse_utc(stamp: str | None) -> _dt.datetime | None:
@@ -885,11 +902,17 @@ def _format_runner_info(info: dict) -> str:
 def running_info(thread: Thread) -> dict | None:
     """Return live runner metadata if a process currently holds this thread's lock."""
     path = thread.store / "run.lock"
-    if not path.is_file():
+    if path.is_symlink() or not _safe_is_file(path):
         return None
+    read_flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
-        handle = path.open("r", encoding="utf-8")
-        os.set_inheritable(handle.fileno(), False)
+        fd = os.open(str(path), read_flags)
+        try:
+            os.set_inheritable(fd, False)
+            handle = os.fdopen(fd, "r", encoding="utf-8")
+        except BaseException:
+            os.close(fd)
+            raise
     except OSError:
         return None
     try:
@@ -909,7 +932,7 @@ def load_last_run(thread: Thread) -> dict | None:
     if not _safe_is_file(path):
         return None
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
         return data if isinstance(data, dict) else None
     except (UnicodeDecodeError, OSError, json.JSONDecodeError):
         return None
@@ -977,25 +1000,41 @@ def is_thread_waiting(
     )
 
 
+def _safe_scratch_dir(thread: Thread, config: dict | None = None) -> Path | None:
+    """Return resolved scratch directory strictly inside `thread.root` with zero symlink traversal."""
+    cfg = thread.config() if config is None else config
+    scratch_raw = cfg["resources"]["scratch"]
+    rel = _validate_rel_subpath(scratch_raw) if isinstance(scratch_raw, str) else None
+    if rel is None or rel.parts[0].lower() in _RESERVED_SCRATCH_ROOTS:
+        return None
+    try:
+        dest = _safe_thread_path(thread.root, rel.as_posix(), reject_symlinks=True)
+        resolved = dest.resolve()
+        store_resolved = thread.store.resolve()
+        if resolved == store_resolved or resolved.is_relative_to(store_resolved):
+            return None
+        return resolved if resolved.is_dir() else None
+    except (LoomError, OSError):
+        return None
+
+
 def clean_scratch(thread: Thread) -> int:
     """Safely empty this thread's scratch/ directory. Returns bytes freed."""
-    scratch_name = thread.config()["resources"]["scratch"]
-    raw_scratch = thread.root / scratch_name
-    if raw_scratch.is_symlink():
-        return 0
-    scratch = raw_scratch.resolve()
-    if not scratch.is_dir() or not scratch.is_relative_to(thread.root.resolve()) \
-            or scratch == thread.root.resolve():
+    scratch = _safe_scratch_dir(thread)
+    if scratch is None:
         return 0
     freed = 0
     for child in list(scratch.iterdir()):
         try:
-            if child.is_symlink() or child.is_file():
+            if child.is_symlink():
                 freed += child.lstat().st_size
                 child.unlink()
             elif child.is_dir():
                 freed += folder_size(child)
                 shutil.rmtree(child)
+            else:
+                freed += child.lstat().st_size
+                child.unlink()
         except OSError:
             pass
     return freed
@@ -1026,6 +1065,11 @@ CODE_FILENAMES = {"makefile", "dockerfile", "justfile", "rakefile", "procfile", 
 PROSE_EXTENSIONS = {".txt", ".md", ".rst"}
 
 
+def _read_head_bytes(path: Path, size: int = 64) -> bytes:
+    with path.open("rb") as fh:
+        return fh.read(size)
+
+
 def is_code_file(thread_root: Path, rel_path: Path) -> bool:
     """Distinguish code/config/script files from plain prose notes (.txt/.md/.rst)."""
     if rel_path.name.lower() in CODE_FILENAMES:
@@ -1033,25 +1077,25 @@ def is_code_file(thread_root: Path, rel_path: Path) -> bool:
     ext = rel_path.suffix.lower()
     full = thread_root / rel_path
     if ext in PROSE_EXTENSIONS:
-        if _safe_is_file(full) and not full.is_symlink():
+        if _safe_is_file(full) and not _safe_is_symlink(full):
             try:
-                if full.read_bytes()[:64].startswith(b"#!"):
+                if _read_head_bytes(full, 64).startswith(b"#!"):
                     return True
             except OSError:
                 pass
         return False
     if ext in CODE_EXTENSIONS:
         return True
-    if full.is_symlink():
+    if _safe_is_symlink(full):
         try:
             link_target = Path(os.readlink(full))
             if link_target.name.lower() in CODE_FILENAMES or link_target.suffix.lower() in CODE_EXTENSIONS:
                 return True
         except OSError:
             pass
-    if full.is_file() and not full.is_symlink():
+    if _safe_is_file(full) and not _safe_is_symlink(full):
         try:
-            head = full.read_bytes()[:64]
+            head = _read_head_bytes(full, 64)
             if head.startswith(b"#!") or os.access(full, os.X_OK):
                 return True
         except OSError:
@@ -1140,14 +1184,12 @@ def _ignored_folder_stats(
 
     folders: dict[str, int | None] = {}
     for rel in selected:
-        cand = thread.root / rel
-        if cand.is_symlink() or not cand.is_dir():
-            continue
         try:
+            cand = _safe_thread_path(thread.root, rel.as_posix(), reject_symlinks=True)
             resolved = cand.resolve()
-        except OSError:
+        except (LoomError, OSError):
             continue
-        if resolved == root_resolved or not resolved.is_relative_to(root_resolved):
+        if resolved == root_resolved or not resolved.is_relative_to(root_resolved) or not cand.is_dir():
             continue
         folder_total = 0
         seen_inodes: set[tuple[int, int]] = set()
@@ -1264,12 +1306,8 @@ def take_snapshot(thread: Thread, report: dict | None = None, *, cache_text: boo
         if depth > max_depth:
             max_depth = depth
     state_lines = len(thread.text(STATE).splitlines())
-    scratch_dir = thread.root / config["resources"]["scratch"]
-    scratch_bytes = (
-        folder_size(scratch_dir)
-        if scratch_dir.is_dir() and not scratch_dir.is_symlink()
-        else 0
-    )
+    scratch_dir = _safe_scratch_dir(thread, config)
+    scratch_bytes = folder_size(scratch_dir) if scratch_dir is not None else 0
     ignored_folders, ignored_bytes, ignored_capped = _ignored_folder_stats(thread, config)
     if report is not None and "disk_free" in report:
         used, free = report["disk"], report["disk_free"]
@@ -1306,7 +1344,7 @@ def _load_snap_file(path: Path) -> dict | None:
     if not path.is_file():
         return None
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
         if not isinstance(data, dict) or not isinstance(data.get("files"), dict):
             raise ValueError("missing files map")
         return data
@@ -1318,14 +1356,30 @@ def load_snapshot(thread: Thread) -> dict | None:
     return _load_snap_file(thread.store / "snapshot.json")
 
 
-def _prune_snapshot_cache(thread: Thread, snap: dict) -> None:
+def _safe_cache_dir(thread: Thread) -> Path | None:
+    if thread.store.is_symlink():
+        return None
     cache_dir = thread.store / "snapshot_cache"
-    if not cache_dir.is_dir():
+    if cache_dir.is_symlink():
+        return None
+    try:
+        resolved = cache_dir.resolve()
+        if not resolved.is_relative_to(thread.root.resolve()):
+            return None
+        return resolved if resolved.is_dir() else None
+    except OSError:
+        return None
+
+
+def _prune_snapshot_cache(thread: Thread, snap: dict) -> None:
+    cache_dir = _safe_cache_dir(thread)
+    if cache_dir is None:
         return
     active_shas = {
         meta.get("sha256")
         for meta in snap.get("files", {}).values()
-        if isinstance(meta, dict) and meta.get("sha256")
+        if isinstance(meta, dict) and isinstance(meta.get("sha256"), str)
+        and _SHA256_RE.fullmatch(meta["sha256"])
     }
     try:
         base = load_cleanup_baseline(thread)
@@ -1335,45 +1389,56 @@ def _prune_snapshot_cache(thread: Thread, snap: dict) -> None:
         active_shas.update(
             meta.get("sha256")
             for meta in base.get("files", {}).values()
-            if isinstance(meta, dict) and meta.get("sha256")
+            if isinstance(meta, dict) and isinstance(meta.get("sha256"), str)
+            and _SHA256_RE.fullmatch(meta["sha256"])
         )
     for cached in cache_dir.glob("*.txt"):
-        if cached.stem not in active_shas:
+        if cached.stem not in active_shas and (cached.is_symlink() or not cached.is_dir()):
             cached.unlink(missing_ok=True)
 
 
+def _read_small_verified_text(thread: Thread, rel_str: str, expected_sha: str | None) -> str | None:
+    if not isinstance(expected_sha, str) or not _SHA256_RE.fullmatch(expected_sha):
+        return None
+    try:
+        full = _safe_thread_path(thread.root, rel_str, reject_symlinks=True)
+    except LoomError:
+        return None
+    if full.is_symlink() or not _safe_is_file(full):
+        return None
+    try:
+        if full.lstat().st_size > MAX_CACHE_BYTES:
+            return None
+        raw = full.read_bytes()
+    except OSError:
+        return None
+    if b"\x00" in raw[:4096] or hashlib.sha256(raw).hexdigest() != expected_sha:
+        return None
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
 def _cache_snapshot_texts(thread: Thread, snap: dict) -> None:
+    if thread.store.is_symlink() or (thread.store / "snapshot_cache").is_symlink():
+        return
     cache_dir = thread.store / "snapshot_cache"
     for rel_str, meta in snap.get("files", {}).items():
         if not isinstance(meta, dict):
             continue
         sha = meta.get("sha256")
         size = meta.get("bytes")
-        if not sha or sha == "unreadable" or meta.get("lines") is None:
+        if not isinstance(sha, str) or not _SHA256_RE.fullmatch(sha) or meta.get("lines") is None:
             continue
         if not isinstance(size, int) or size > MAX_CACHE_BYTES:
             continue
         cache_path = cache_dir / f"{sha}.txt"
         if cache_path.is_file():
             continue
-        full = thread.root / rel_str
-        if full.is_symlink() or not full.is_file():
-            continue
-        try:
-            if full.lstat().st_size > MAX_CACHE_BYTES:
-                continue
-            raw = full.read_bytes()
-        except OSError:
-            continue
-        if b"\x00" in raw[:4096]:
-            continue
-        if hashlib.sha256(raw).hexdigest() != sha:
-            continue
-        try:
-            text = raw.decode("utf-8")
-        except UnicodeDecodeError:
-            continue
-        atomic_write(cache_path, text)
+        text = _read_small_verified_text(thread, rel_str, sha)
+        if text is not None:
+            atomic_write(cache_path, text)
 
 
 def save_snapshot(thread: Thread, snap: dict) -> None:
@@ -1425,39 +1490,24 @@ def diff_snapshots(prev: dict, cur: dict, thread: Thread | None = None) -> dict:
         *child_charter_paths,
     })
 
-    cache_dir = (thread.store / "snapshot_cache") if thread is not None else None
+    cache_dir = _safe_cache_dir(thread) if thread is not None else None
 
     def _cached_lines(sha: str | None) -> list[str] | None:
-        if not sha or cache_dir is None:
+        if cache_dir is None or not isinstance(sha, str) or not _SHA256_RE.fullmatch(sha):
             return None
         cp = cache_dir / f"{sha}.txt"
-        if cp.is_file():
+        if not cp.is_symlink() and _safe_is_file(cp):
             try:
                 return cp.read_text(encoding="utf-8").splitlines()
-            except OSError:
+            except (UnicodeDecodeError, OSError):
                 return None
         return None
 
     def _live_lines(rel_path: str, expected_sha: str | None) -> list[str] | None:
-        if thread is None or not expected_sha or expected_sha == "unreadable":
+        if thread is None:
             return None
-        full = thread.root / rel_path
-        if full.is_symlink() or not full.is_file():
-            return None
-        try:
-            if full.lstat().st_size > MAX_CACHE_BYTES:
-                return None
-            raw = full.read_bytes()
-        except OSError:
-            return None
-        if b"\x00" in raw[:4096]:
-            return None
-        if hashlib.sha256(raw).hexdigest() != expected_sha:
-            return None
-        try:
-            return raw.decode("utf-8").splitlines()
-        except UnicodeDecodeError:
-            return None
+        text = _read_small_verified_text(thread, rel_path, expected_sha)
+        return text.splitlines() if text is not None else None
 
     lines_added = 0
     lines_deleted = 0
@@ -1597,7 +1647,7 @@ def _path_is_excluded_for_commit(rel_path: str, thread: Thread, config: dict) ->
         cur = cur / part
         if cur.as_posix() in skipped or part == STORE:
             return True
-        if idx < len(parts) - 1 and (thread.root / cur / CHARTER).is_file():
+        if idx < len(parts) - 1 and _safe_is_file(thread.root / cur / CHARTER):
             return True
     return False
 
@@ -1718,6 +1768,7 @@ def auto_commit_cycle(
 
             add_res = _git(toplevel, ["add", "--", *_lit(stage_repo_paths)])
             if add_res.returncode != 0:
+                _unstage(stage_repo_paths)
                 return None, f"auto_commit skipped: git add failed ({clip(add_res.stderr.strip(), 120)})"
             staged = True
 
@@ -1953,7 +2004,10 @@ def render_brief(thread: Thread, gpu_override: str | None = None) -> str:
         via = f" [{cycle['agent']}]" if cycle.get("agent") else ""
         diff_str = format_diff(cycle.get("diff"))
         delta = f" ({diff_str})" if diff_str else ""
-        out.append(f"- cycle {cycle['n']}, {cycle['kind']}{via}{delta}: {cycle['note']}")
+        out.append(
+            f"- cycle {cycle.get('n', '?')}, {cycle.get('kind', '?')}{via}{delta}: "
+            f"{cycle.get('note', '')}"
+        )
     return "\n".join(out) + "\n"
 
 
@@ -2202,9 +2256,9 @@ def cmd_done(args) -> int:
             seal_has_snap = False
             if seal_path.is_file():
                 try:
-                    seal_data = json.loads(seal_path.read_text(encoding="utf-8"))
+                    seal_data = json.loads(seal_path.read_text(encoding="utf-8-sig"))
                     seal_has_snap = bool(isinstance(seal_data, dict) and seal_data.get("snapshot"))
-                except (OSError, json.JSONDecodeError):
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError):
                     pass
             if seal_path.is_file() and (len(cycles) > 0 or seal_has_snap):
                 refusal.append(
@@ -2340,6 +2394,29 @@ def cmd_done(args) -> int:
     return 0
 
 
+def _pool_leases_for(root: Path, configured_pool: str = "") -> dict[str, dict | None]:
+    pool_dir = _pool.default_pool_dir(root)
+    raw = os.environ.get("LOOM_GPU_POOL", "").strip() or configured_pool
+    try:
+        pool_ids = _pool.parse_gpu_pool_list(raw) if raw else None
+    except _pool.PoolError:
+        pool_ids = None
+    return _pool.pool_status(pool_dir, pool_ids)
+
+
+def _record_live_gpu_owners(live: dict | None, thread_name: str, gpu_owners: dict[str, list[str]]) -> None:
+    if not live or not live.get("gpu"):
+        return
+    raw_gpu = str(live["gpu"]).strip()
+    low_gpu = raw_gpu.lower()
+    if low_gpu in ("none", "pending", "auto", "pool") or low_gpu.startswith(("auto:", "pool:")):
+        return
+    for gid in raw_gpu.split(","):
+        gid = gid.strip()
+        if gid:
+            gpu_owners.setdefault(gid, []).append(thread_name)
+
+
 def cmd_status(args) -> int:
     try:
         root = Thread(args.home).root
@@ -2347,7 +2424,7 @@ def cmd_status(args) -> int:
         root = Path(args.home or ".").expanduser().resolve()
     if not root.exists():
         raise LoomError(f"folder not found: {root}")
-    has_thread = (root / CHARTER).is_file()
+    has_thread = _safe_is_file(root / CHARTER)
     config = Thread(str(root)).config() if has_thread else DEFAULTS
     limits = config["resources"]
     used, free = disk(root)
@@ -2363,13 +2440,7 @@ def cmd_status(args) -> int:
             "status": qnote,
         }
     found = gpus()
-    pool_dir = _pool.default_pool_dir(root)
-    configured_pool = os.environ.get("LOOM_GPU_POOL", "").strip() or limits.get("gpu_pool", "")
-    try:
-        pool_ids = _pool.parse_gpu_pool_list(configured_pool) if configured_pool else None
-    except _pool.PoolError:
-        pool_ids = None
-    leases = _pool.pool_status(pool_dir, pool_ids)
+    leases = _pool_leases_for(root, limits.get("gpu_pool", ""))
     load1_raw: float | None = None
     try:
         load1_raw = os.getloadavg()[0]
@@ -2378,11 +2449,18 @@ def cmd_status(args) -> int:
     cpu_cores = os.cpu_count()
     agents_list = _agents.available_summary()
     cooldowns = _agents.active_cooldowns()
-    sizes = sorted(
-        ((folder_size(child), child.name) for child in root.iterdir()
-         if child.is_dir() and not child.is_symlink()),
-        reverse=True,
-    )[:6] if root.is_dir() else []
+    sizes: list[tuple[int, str]] = []
+    try:
+        if root.is_dir():
+            for child in root.iterdir():
+                try:
+                    if not child.is_symlink() and child.is_dir():
+                        sizes.append((folder_size(child), child.name))
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    sizes = sorted(sizes, reverse=True)[:6]
 
     if getattr(args, "json", False):
         payload = {
@@ -2451,6 +2529,7 @@ def discover_threads(folders: list[str] | None, home: str | None = None) -> list
         return [Thread(home).root]
     targets = [Path(folder).expanduser().resolve() for folder in (folders or ["."])]
     roots: list[Path] = []
+    seen_resolved: set[Path] = set()
     for folder in targets:
         candidates: list[Path] = []
         try:
@@ -2462,13 +2541,22 @@ def discover_threads(folders: list[str] | None, home: str | None = None) -> list
                     entries = []
                 for p in entries:
                     try:
-                        if p.is_dir():
+                        if not p.is_symlink() and p.is_dir():
                             candidates.append(p)
                     except OSError:
                         continue
         except OSError:
             pass
-        roots += [c for c in candidates if _safe_is_file(c / CHARTER) and c not in roots]
+        for c in candidates:
+            if not _safe_is_file(c / CHARTER):
+                continue
+            try:
+                resolved = c.resolve()
+            except OSError:
+                continue
+            if resolved not in seen_resolved:
+                seen_resolved.add(resolved)
+                roots.append(c)
     if not roots and not folders:
         try:
             roots.append(Thread(home).root)
@@ -2483,7 +2571,10 @@ def describe(thread: Thread, live: dict | None = None) -> list[str]:
     last = cycles[-1] if cycles else None
     last_run = load_last_run(thread)
     run_failed = live is None and is_last_run_failed(last_run, cycles, finished=report["finished"])
-    progress = f"cycle {last['n']}, {ago(last['ts'])}, {last['kind']}" if last else "not started"
+    progress = (
+        f"cycle {last.get('n', '?')}, {ago(last.get('ts', ''))}, {last.get('kind', '?')}"
+        if last else "not started"
+    )
     if live:
         live_tag = (
             "COOLDOWN" if live.get("state") == "cooldown"
@@ -2499,7 +2590,7 @@ def describe(thread: Thread, live: dict | None = None) -> list[str]:
     out = [head, f"  goal  {first_line(charter.get('goal'))}"]
     if last:
         via = f" [{last['agent']}]" if last.get("agent") else ""
-        out.append(f"  last  {clip(last['note'], 110)}{via}")
+        out.append(f"  last  {clip(str(last.get('note', '')), 110)}{via}")
     next_line = first_line(state.get("next"))
     if next_line or not report["finished"]:
         out.append(f"  next  {next_line}")
@@ -2525,15 +2616,7 @@ def cmd_threads(args) -> int:
         try:
             thread = Thread(str(root))
             live = running_info(thread)
-            if live and live.get("gpu"):
-                raw_live_gpu = str(live["gpu"]).strip()
-                low_live = raw_live_gpu.lower()
-                if low_live not in ("none", "pending", "auto", "pool") \
-                        and not low_live.startswith(("auto:", "pool:")):
-                    for idx in raw_live_gpu.split(","):
-                        idx = idx.strip()
-                        if idx:
-                            gpu_owners.setdefault(idx, []).append(thread.root.name)
+            _record_live_gpu_owners(live, thread.root.name, gpu_owners)
             print("\n".join(describe(thread, live)) + "\n")
         except LoomError as exc:
             had_error = True
@@ -2553,28 +2636,33 @@ def cmd_stop(args) -> int:
     if not roots:
         print("No threads here to stop.")
         return 1
+    had_error = False
     for root in roots:
-        thread = Thread(str(root))
-        atomic_write(thread.store / "STOP", f"stopped at {now()}\n")
-        live = running_info(thread)
-        if live and args.force:
-            pid = live.get("pid")
-            if isinstance(pid, int) and not isinstance(pid, bool) and pid > 1 and pid != os.getpid():
-                try:
-                    os.kill(pid, signal.SIGTERM)
-                    print(f"{thread.root.name}: wrote .loom/STOP and sent SIGTERM to pid {pid}.")
-                except OSError as exc:
-                    print(f"{thread.root.name}: wrote .loom/STOP (could not signal pid {pid}: {exc}).")
-            elif isinstance(pid, int) and not isinstance(pid, bool) and pid == os.getpid():
-                print(f"{thread.root.name}: wrote .loom/STOP (pid {pid} is current process; not signaling self).")
+        try:
+            thread = Thread(str(root))
+            atomic_write(thread.store / "STOP", f"stopped at {now()}\n")
+            live = running_info(thread)
+            if live and args.force:
+                pid = live.get("pid")
+                if isinstance(pid, int) and not isinstance(pid, bool) and pid > 1 and pid != os.getpid():
+                    try:
+                        os.kill(pid, signal.SIGTERM)
+                        print(f"{thread.root.name}: wrote .loom/STOP and sent SIGTERM to pid {pid}.")
+                    except OSError as exc:
+                        print(f"{thread.root.name}: wrote .loom/STOP (could not signal pid {pid}: {exc}).")
+                elif isinstance(pid, int) and not isinstance(pid, bool) and pid == os.getpid():
+                    print(f"{thread.root.name}: wrote .loom/STOP (pid {pid} is current process; not signaling self).")
+                else:
+                    print(f"{thread.root.name}: wrote .loom/STOP (ignored invalid runner pid {pid!r}).")
+            elif live:
+                print(f"{thread.root.name}: wrote .loom/STOP (pid {live.get('pid', '?')} will stop after "
+                      "the current cycle).")
             else:
-                print(f"{thread.root.name}: wrote .loom/STOP (ignored invalid runner pid {pid!r}).")
-        elif live:
-            print(f"{thread.root.name}: wrote .loom/STOP (pid {live.get('pid', '?')} will stop after "
-                  "the current cycle).")
-        else:
-            print(f"{thread.root.name}: wrote .loom/STOP (not currently running).")
-    return 0
+                print(f"{thread.root.name}: wrote .loom/STOP (not currently running).")
+        except (LoomError, OSError) as exc:
+            had_error = True
+            print(f"{root.name}: ERROR ({exc})")
+    return 1 if had_error else 0
 
 
 def _strip_leading_dash(raw: list[str] | None) -> list[str]:
@@ -2621,16 +2709,18 @@ def _rotate_run_log(thread: Thread, max_bytes: int, *, in_process: bool = False)
     a fresh `O_APPEND` descriptor onto stdout (and stderr when matching) so child
     processes and subsequent writes target the new inode with zero leaked FDs.
     """
-    if max_bytes <= 0:
+    if max_bytes <= 0 or thread.store.is_symlink():
         return False
     log_path = thread.store / "run.log"
     backup_path = thread.store / "run.log.1"
+    if log_path.is_symlink() or backup_path.is_symlink() or backup_path.is_dir():
+        return False
     if not in_process:
         try:
-            log_st = os.stat(log_path)
+            log_st = os.lstat(log_path)
         except OSError:
             return False
-        if log_st.st_size < max_bytes:
+        if not stat.S_ISREG(log_st.st_mode) or log_st.st_size < max_bytes:
             return False
         try:
             os.replace(log_path, backup_path)
@@ -2643,11 +2733,11 @@ def _rotate_run_log(thread: Thread, max_bytes: int, *, in_process: bool = False)
     except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
         return False
     try:
-        log_st = os.stat(log_path)
+        log_st = os.lstat(log_path)
         out_st = os.fstat(stdout_fd)
     except OSError:
         return False
-    if (out_st.st_dev, out_st.st_ino) != (log_st.st_dev, log_st.st_ino):
+    if not stat.S_ISREG(log_st.st_mode) or (out_st.st_dev, out_st.st_ino) != (log_st.st_dev, log_st.st_ino):
         return False
 
     stderr_fd = None
@@ -2951,7 +3041,7 @@ def _cmd_run_dry_run(
     return 0
 
 
-def cmd_run(args) -> int:
+def _validate_run_args(args) -> None:
     if args.max_cycles < 1:
         raise LoomError("--max-cycles must be >= 1")
     if not math.isfinite(args.pause) or args.pause < 0:
@@ -2962,6 +3052,10 @@ def cmd_run(args) -> int:
         raise LoomError("--timeout must be >= 0")
     if getattr(args, "gpu_wait", None) is not None and (not math.isfinite(args.gpu_wait) or args.gpu_wait < 0):
         raise LoomError("--gpu-wait must be >= 0")
+
+
+def cmd_run(args) -> int:
+    _validate_run_args(args)
 
     thread = Thread(args.home)
     config = thread.config()
@@ -3096,22 +3190,21 @@ def cmd_run(args) -> int:
                     'or set a new "## Next" in STATE.md, to continue.',
                 )
             if report["disk"] >= report["stop_at"]:
-                scratch_dir = thread.root / config["resources"]["scratch"]
-                if config["resources"].get("auto_clean_scratch") and scratch_dir.is_dir():
+                scratch_dir = _safe_scratch_dir(thread, config)
+                if config["resources"].get("auto_clean_scratch") and scratch_dir is not None:
                     freed = clean_scratch(thread)
                     if freed:
                         say(f"auto-cleaned {config['resources']['scratch']}/ ({human(freed)} freed).")
                         report = inspect(thread)
                 if report["disk"] >= report["stop_at"]:
                     extra = ""
-                    if scratch_dir.is_dir():
+                    if scratch_dir is not None:
                         sz = folder_size(scratch_dir)
                         if sz:
                             extra = f" ({config['resources']['scratch']}/ holds {human(sz)}.)"
                     return finish(1, f"stopped: the disk is {report['disk']}% full. Free space, then run again.{extra}")
             if report["thread_quota_problem"] and config["resources"].get("auto_clean_scratch"):
-                scratch_dir = thread.root / config["resources"]["scratch"]
-                if scratch_dir.is_dir():
+                if _safe_scratch_dir(thread, config) is not None:
                     freed = clean_scratch(thread)
                     if freed:
                         say(f"auto-cleaned {config['resources']['scratch']}/ ({human(freed)} freed).")
@@ -3128,14 +3221,8 @@ def cmd_run(args) -> int:
             specs = _resolve_cycle_agents(args, config, mode)
             last_agent_label = specs[0].label
 
-            # Wait for provider cooldowns BEFORE acquiring a pooled GPU lease so GPUs stay busy.
-            while True:
-                cooldown_checks = [
-                    (spec, *_agents.cooldown_remaining(spec.provider)) for spec in specs
-                ]
-                if not (cooldown_checks and all(rem > 0 for _, rem, _ in cooldown_checks)):
-                    break
-                soonest_spec, min_rem, _ = min(cooldown_checks, key=lambda item: item[1])
+            def _wait_cooldown(soonest_spec, min_rem: float, label_prefix: str) -> str | None:
+                nonlocal last_agent_label
                 last_agent_label = soonest_spec.label
                 lock.update({
                     "pid": os.getpid(),
@@ -3148,10 +3235,20 @@ def cmd_run(args) -> int:
                     "gpu": "" if pool_count > 0 else gpu_spec,
                     "gpu_mode": "pool" if pool_count > 0 else ("static" if is_static_gpu else ""),
                 })
-                say(f"cycle {before + 1}: all providers are in cooldown; waiting "
+                say(f"cycle {before + 1}: {label_prefix}; waiting "
                     f"{int(math.ceil(min_rem))}s for {soonest_spec.label}...")
                 jitter = random.uniform(0.05, min(2.0, max(0.1, min_rem * 0.1)))
-                why_stop = _sleep_interruptible(min_rem + jitter, stop_file, hours_deadline)
+                return _sleep_interruptible(min_rem + jitter, stop_file, hours_deadline)
+
+            # Wait for provider cooldowns BEFORE acquiring a pooled GPU lease so GPUs stay busy.
+            while True:
+                cooldown_checks = [
+                    (spec, *_agents.cooldown_remaining(spec.provider)) for spec in specs
+                ]
+                if not (cooldown_checks and all(rem > 0 for _, rem, _ in cooldown_checks)):
+                    break
+                soonest_spec, min_rem, _ = min(cooldown_checks, key=lambda item: item[1])
+                why_stop = _wait_cooldown(soonest_spec, min_rem, "all providers are in cooldown")
                 if why_stop == "stop":
                     return finish(0, "stopped: .loom/STOP is present.")
                 if why_stop == "hours":
@@ -3292,11 +3389,12 @@ def cmd_run(args) -> int:
                         last = cycles[-1]
                         diff_str = format_diff(last.get("diff"))
                         diff_part = f", {diff_str}" if diff_str else ""
-                        say(f"cycle {last['n']} closed ({last['kind']}) [{spec.label}, {elapsed}s{diff_part}]: "
-                            f"{last['note']}")
-                        if last["kind"] == "finished":
+                        last_kind = last.get("kind", "")
+                        say(f"cycle {last.get('n', '?')} closed ({last_kind}) [{spec.label}, {elapsed}s{diff_part}]: "
+                            f"{last.get('note', '')}")
+                        if last_kind == "finished":
                             return finish(0, 'stopped: the thread reports the charter\'s "Done when" is met.')
-                        if last["kind"] == "waiting":
+                        if last_kind == "waiting":
                             return finish(0, f"stopped: the thread is waiting on you. See {STATE}.")
                         break
 
@@ -3330,22 +3428,7 @@ def cmd_run(args) -> int:
                 active_rem = [(s, r) for s, r in active_rem if r > 0]
                 if active_rem:
                     soonest_spec, min_rem = min(active_rem, key=lambda item: item[1])
-                    last_agent_label = soonest_spec.label
-                    lock.update({
-                        "pid": os.getpid(),
-                        "agent": soonest_spec.label,
-                        "started": run_started,
-                        "state": "cooldown",
-                        "cooldown_provider": soonest_spec.label,
-                        "cooldown_until": round(time.time() + min_rem, 3),
-                        "cycle": before + 1,
-                        "gpu": "" if pool_count > 0 else gpu_spec,
-                        "gpu_mode": "pool" if pool_count > 0 else ("static" if is_static_gpu else ""),
-                    })
-                    say(f"cycle {before + 1}: all available providers are in cooldown; waiting "
-                        f"{int(math.ceil(min_rem))}s for {soonest_spec.label}...")
-                    jitter = random.uniform(0.05, min(2.0, max(0.1, min_rem * 0.1)))
-                    why_stop = _sleep_interruptible(min_rem + jitter, stop_file, hours_deadline)
+                    why_stop = _wait_cooldown(soonest_spec, min_rem, "all available providers are in cooldown")
                     if why_stop == "stop":
                         return finish(0, "stopped: .loom/STOP is present.")
                     if why_stop == "hours":
@@ -3429,16 +3512,7 @@ def cmd_run(args) -> int:
 # ---------------------------------------------------------------------------
 
 def cmd_up(args) -> int:
-    if args.max_cycles < 1:
-        raise LoomError("--max-cycles must be >= 1")
-    if not math.isfinite(args.pause) or args.pause < 0:
-        raise LoomError("--pause must be >= 0")
-    if args.hours is not None and (not math.isfinite(args.hours) or args.hours <= 0):
-        raise LoomError("--hours must be > 0")
-    if args.timeout is not None and (not math.isfinite(args.timeout) or args.timeout < 0):
-        raise LoomError("--timeout must be >= 0")
-    if args.gpu_wait is not None and (not math.isfinite(args.gpu_wait) or args.gpu_wait < 0):
-        raise LoomError("--gpu-wait must be >= 0")
+    _validate_run_args(args)
     if args.max_parallel < 0:
         raise LoomError("--max-parallel must be >= 0")
     if args.gpu is not None:
@@ -3627,8 +3701,8 @@ def watch_snapshot(roots: list[Path]) -> dict:
                     counts["idle"] += 1
                 agent_col = str((last or {}).get("agent") or (last_run or {}).get("agent") or "-")
                 gpu_col = "-"
-                cyc_col = f"c{last['n']}({last['kind']})" if last else "c0"
-            note = last["note"] if last else first_line(sections(thread.text(CHARTER)).get("goal"))
+                cyc_col = f"c{last.get('n', '?')}({last.get('kind', '?')})" if last else "c0"
+            note = str(last.get("note", "")) if last else first_line(sections(thread.text(CHARTER)).get("goal"))
             asks = state.get("waiting on the researcher")
             ask_items = []
             if not blank(asks):
@@ -3668,13 +3742,7 @@ def watch_snapshot(roots: list[Path]) -> dict:
                 "alerts": [str(exc)],
             })
 
-    pool_dir = _pool.default_pool_dir(roots[0] if roots else Path.cwd())
-    configured_pool = os.environ.get("LOOM_GPU_POOL", "").strip()
-    try:
-        pool_ids = _pool.parse_gpu_pool_list(configured_pool) if configured_pool else None
-    except _pool.PoolError:
-        pool_ids = None
-    leases = _pool.pool_status(pool_dir, pool_ids)
+    leases = _pool_leases_for(roots[0] if roots else Path.cwd())
     cooldowns = _agents.active_cooldowns()
     used, free = disk(roots[0]) if roots else (0, 0)
     return {
@@ -3779,7 +3847,12 @@ def cmd_watch(args) -> int:
 
 
 def start_thread(root: Path) -> list[str]:
+    if root.exists() and not root.is_dir():
+        raise LoomError(f"not a directory: {root}")
     root.mkdir(parents=True, exist_ok=True)
+    for guarded in (CHARTER, STATE, CONFIG, DEFAULTS["resources"]["scratch"], STORE):
+        if (root / guarded).is_symlink():
+            raise LoomError(f"{root / guarded} must not be a symlink")
     made = []
     for name, body in ((CHARTER, CHARTER_TEMPLATE), (STATE, STATE_TEMPLATE), (CONFIG, CONFIG_TEMPLATE)):
         if not (root / name).exists():

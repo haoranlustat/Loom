@@ -47,6 +47,12 @@ Every research thread is a standalone folder containing:
   unauthorized edit halts `loom check`, `loom brief`, `loom done`, and `loom run`.
 - `.loom/run.lock`: Exclusive OS `flock` (`ThreadLock`) preventing two runners
   from colliding in the same thread; automatically freed by the kernel on crash or `SIGKILL`.
+- **Strict Thread-Root Containment:** Every file write, cleanup, cache prune,
+  log rotation, rollback restore, lock/store open, and `install.sh` target
+  validates paths strictly within `thread.root` (or the staged install target)
+  without following symlinks (`O_NOFOLLOW` on lock/log descriptors, exclusive
+  `O_EXCL` atomic temp files, symlink-free `scratch/` and `ignore` subfolder
+  validation, and SHA-256 hex checks on snapshot cache keys).
 
 ### Layer 2: Cycle Execution, Diff/Verify Enforcement & Git Checkpointing
 
@@ -93,8 +99,10 @@ and terminates hung process groups cleanly on timeout or `SIGTERM`.
   harnesses (`claude`, `codex`, `agy --mode accept-edits`, `grok`, `dsh`), direct
   OpenAI-compatible and Anthropic APIs (`deepseek`, `xai`, `openai` including
   `o1`/`o3`/`o4`/`gpt-5` `max_completion_tokens`, `gemini`, `anthropic`, `api`,
-  with transient 500/502/504/network retries, line-range `read_file`, surgical
-  `edit_file` + `write_file` sharing protected-target and `stepback` guards,
+  with transient 500/502/504/network retries, line-range `read_file`, atomic
+  surgical `edit_file` + `write_file` and guarded `run_shell` (delegating to
+  the single-source-of-truth `hooks.check_shell_command` guard so thread-root
+  containment, protected-target, and `stepback` rules stay unified),
   turn-budget wrap-up notices, Anthropic `max_tokens = 8192` default, and
   per-cycle + Anthropic prompt-cache token accounting), interactive GUI app
   handoff (`app`), role overrides (`--stepback-agent`, `--cleanup-agent`), user
@@ -114,15 +122,19 @@ and terminates hung process groups cleanly on timeout or `SIGTERM`.
   (`.codex/hooks.json` / `$CODEX_HOME/hooks.json` or `~/.codex/hooks.json`,
   including `apply_patch` header enforcement), or Antigravity
   (`.agents/hooks.json` / `~/.gemini/config/hooks.json`, emitting strict
-  protojson responses). `PreToolUse` blocks direct edits, `apply_patch`
-  updates/deletes, or shell writes (including wrapped `env`/`command`/`exec`/
-  `nice`/`nohup`/`timeout`/`sudo`, in-place `sed`/`perl`/`awk`, and destructive
+  protojson responses). `hooks.check_shell_command(...)` serves as the single
+  source of truth shared with `agents.py` `run_shell`: `PreToolUse` blocks
+  out-of-thread-root mutations, direct edits, `apply_patch` updates/deletes, or
+  shell writes (including wrapped `env`/`command`/`exec`/`nice`/`nohup`/
+  `timeout`/`sudo`/`xargs`/`eval`, subshells/brace groups, piped/`<<<`/heredoc
+  stdin forwarding, in-place `sed`/`perl`/`awk`/`gawk`, and destructive
   `git rm`/`mv`/`checkout`/`restore`/`clean`/`reset --hard`) to sealed
   `CHARTER.md`, sealed `loom.toml`, and `.loom/`, plus code edits during
-  `stepback` and new file creation during over-budget `cleanup`. `Stop` reminds the agent to update `STATE.md` and run
-  `loom done` when code changed without closing a cycle (guarded by
-  `stop_hook_active` / `continuationActive` and `terminationReason` so it never
-  loops or hijacks cancellations). Hooks fail open outside Loom threads.
+  `stepback` and new file creation during over-budget `cleanup`. `Stop` reminds
+  the agent to update `STATE.md` and run `loom done` when code changed without
+  closing a cycle (guarded by `stop_hook_active` / `continuationActive` and
+  `terminationReason` so it never loops or hijacks cancellations). Hooks fail
+  open outside Loom threads.
 
 ### Layer 4: Portfolio Control & Dynamic Shared GPU Pool
 
@@ -211,5 +223,18 @@ All `fcntl.flock` locks are opened non-inheritable (`O_CLOEXEC`) and follow a st
 | `skills/loom/scripts/ops.py` | Operational recovery & observability: `history`/`log`, `answer`, thread-scoped `rollback`, `report`, `doctor` |
 | `skills/loom/scripts/agents.py` | CLI/API/App runners, live output tee, shared `~/.loom/cooldown.json` pool |
 | `skills/loom/scripts/pool.py` | OS-`flock` shared GPU pool (dynamic & static leases), lock-safe status |
-| `skills/loom/scripts/hooks.py` | Triple-client Claude Code, Codex & Antigravity `PreToolUse` / `Stop` / `SessionStart` hooks and installers |
+| `skills/loom/scripts/hooks.py` | Triple-client Claude Code, Codex & Antigravity hooks, installers, and canonical `check_shell_command` guard |
 | `skills/loom/scripts/claims.py` | Optional typed claims, frozen evidence, blind falsification packets, `delta` |
+
+## 4. Test Suite Layout
+
+The standard-library test suite (`python3 -W default -m unittest discover -s tests`) is organized into six domain-aligned modules:
+
+| File | Coverage |
+|---|---|
+| `tests/test_kernel.py` | Core `loom.py`: init, seal, brief, done, check, budgets, stepback, cleanup, containment, snapshots, auto-commit, config, run loop |
+| `tests/test_agents.py` | `agents.py`: CLI presets, OpenAI/Anthropic API adapters, retries, cooldowns, token accounting, `read_file`/`write_file`/`edit_file`/`run_shell` containment |
+| `tests/test_hooks.py` | `hooks.py`: Claude Code, Codex `apply_patch`, Antigravity, canonical `check_shell_command`, stdin/payload safety, install/health |
+| `tests/test_pool_ops.py` | `pool.py` GPU `flock` leases, `ops.py` (`history`, `rollback`, `answer`, `report`, `doctor`), portfolio `up`/`watch`/`stop`/`status`, `install.sh` |
+| `tests/test_claims.py` | Optional `claims.py`: claim store, arithmetic/evidence grounding, blind packets, verdicts, `delta`, `ack` |
+| `tests/test_soak.py` | Long-horizon 50-cycle constant-space soak, log rotation, and concurrency stress tests |

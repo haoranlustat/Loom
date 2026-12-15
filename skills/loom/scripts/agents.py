@@ -11,6 +11,7 @@ import codecs
 import collections
 import datetime as _dt
 import fcntl
+import importlib.util
 import json
 import math
 import os
@@ -19,6 +20,7 @@ import selectors
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -89,6 +91,7 @@ API_HINTS = {
 
 MAX_FILE_BYTES = 32768
 MAX_EDIT_BYTES = 256 * 1024
+MAX_API_RESPONSE_BYTES = 16 * 1024 * 1024
 MAX_OUTPUT_CHARS = 16384
 MAX_CLI_TAIL_CHARS = 8192
 DEFAULT_MAX_CAPTURE_BYTES = 64 * 1024
@@ -217,7 +220,10 @@ def _cooldown_lock_path(path: Path) -> Path:
 
 def _open_lockfile(path: Path):
     path.parent.mkdir(parents=True, exist_ok=True)
-    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0)
+    flags = (
+        os.O_RDWR | os.O_CREAT
+        | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    )
     fd = os.open(str(path), flags, 0o666)
     try:
         os.set_inheritable(fd, False)
@@ -227,19 +233,34 @@ def _open_lockfile(path: Path):
         raise
 
 
-def _atomic_write_json(path: Path, data: dict) -> None:
+def _atomic_write_bytes(path: Path, data: bytes, *, mode: int | None = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.parent / f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0)
+    tmp = path.parent / f".{path.name}.{os.getpid()}.{threading.get_ident()}.{os.urandom(4).hex()}.tmp"
+    fd = os.open(str(tmp), flags, 0o666)
     try:
-        with tmp.open("w", encoding="utf-8") as handle:
-            json.dump(data, handle, indent=2, ensure_ascii=False)
-            handle.write("\n")
+        os.set_inheritable(fd, False)
+        with os.fdopen(fd, "wb") as handle:
+            fd = -1
+            handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
+        if mode is not None:
+            os.chmod(tmp, mode)
         os.replace(tmp, path)
     except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         tmp.unlink(missing_ok=True)
         raise
+
+
+def _atomic_write_json(path: Path, data: dict) -> None:
+    payload = (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    _atomic_write_bytes(path, payload)
 
 
 def _read_cooldown_entries(path: Path) -> dict[str, dict]:
@@ -1239,7 +1260,7 @@ TOOL_DEFS = [
 
 
 def _safe_path(root: Path, raw_path: str) -> Path:
-    if not raw_path or not isinstance(raw_path, str):
+    if not raw_path or not isinstance(raw_path, str) or "\x00" in raw_path:
         raise ValueError("path must be a non-empty string")
     root_resolved = root.resolve()
     candidate = Path(raw_path)
@@ -1272,6 +1293,82 @@ def _same_inode_as_protected(target: Path, root: Path) -> str | None:
     return None
 
 
+def _is_protected_rel(target: Path, root_resolved: Path) -> str | None:
+    try:
+        rel = target.relative_to(root_resolved).as_posix()
+    except ValueError:
+        return None
+    parts_lower = [part.lower() for part in Path(rel).parts]
+    if (
+        rel.lower() in PROTECTED_FILES_LOWER
+        or Path(rel).name.lower() == "charter.md"
+        or ".loom" in parts_lower
+    ):
+        return rel
+    if Path(rel).name.lower() == "loom.toml":
+        try:
+            if (target.parent / "CHARTER.md").is_file():
+                return rel
+        except OSError:
+            pass
+    return None
+
+
+_HOOKS_MOD = None
+
+
+def _load_hooks_module():
+    """Lazily load sibling `hooks.py` (single source of truth for shell guards)."""
+    global _HOOKS_MOD
+    if _HOOKS_MOD is not None:
+        return _HOOKS_MOD
+    existing = sys.modules.get("_loom_hooks")
+    if existing is not None and hasattr(existing, "check_shell_command"):
+        _HOOKS_MOD = existing
+        return _HOOKS_MOD
+    path = Path(__file__).resolve().parent / "hooks.py"
+    spec = importlib.util.spec_from_file_location("_loom_hooks", path)
+    if spec is None or spec.loader is None:
+        raise AgentError(f"missing hooks module: {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    _HOOKS_MOD = module
+    return module
+
+
+def _safe_stepback_scratch(root_resolved: Path, env: dict[str, str]) -> Path | None:
+    """Return resolved scratch dir strictly inside `root_resolved` without symlink/.. traversal."""
+    scratch_env = (env.get("LOOM_SCRATCH") or "").strip()
+    raw_scratch = (
+        (Path(scratch_env).expanduser()
+         if Path(scratch_env).expanduser().is_absolute()
+         else root_resolved / Path(scratch_env).expanduser())
+        if scratch_env else (root_resolved / "scratch")
+    )
+    try:
+        scratch_dir = raw_scratch.resolve()
+        if raw_scratch.is_symlink() or not scratch_dir.is_relative_to(root_resolved) \
+                or scratch_dir == root_resolved:
+            return None
+        cur_check = Path(raw_scratch.anchor) if raw_scratch.is_absolute() else Path(".")
+        walk_parts = raw_scratch.parts[1:] if raw_scratch.is_absolute() else raw_scratch.parts
+        under_root = False
+        for part in walk_parts:
+            cur_check = cur_check / part
+            if not under_root:
+                try:
+                    if cur_check.resolve() == root_resolved:
+                        under_root = True
+                except OSError:
+                    pass
+            elif part == ".." or cur_check.is_symlink():
+                return None
+        return scratch_dir if under_root else None
+    except OSError:
+        return None
+
+
 def _validate_write_target(
     cwd: Path,
     raw_path: str,
@@ -1282,12 +1379,7 @@ def _validate_write_target(
     root_resolved = cwd.resolve()
     target = _safe_path(cwd, raw_path)
     rel = target.relative_to(root_resolved).as_posix()
-    parts_lower = [part.lower() for part in Path(rel).parts]
-    if (
-        rel.lower() in PROTECTED_FILES_LOWER
-        or Path(rel).name.lower() == "charter.md"
-        or (parts_lower and parts_lower[0] == ".loom")
-    ):
+    if _is_protected_rel(target, root_resolved) is not None:
         return None, rel, f"error: {rel} is protected by Loom and cannot be edited directly."
     if target.exists():
         matched = _same_inode_as_protected(target, root_resolved)
@@ -1298,45 +1390,8 @@ def _validate_write_target(
     if target.exists() and not target.is_file():
         return None, rel, f"error: cannot write to non-regular file: {rel}"
     if env.get("LOOM_CYCLE_MODE") == "stepback" and rel.lower() != "state.md":
-        in_scratch = False
-        scratch_env = (env.get("LOOM_SCRATCH") or "").strip()
-        raw_scratch = (
-            (Path(scratch_env).expanduser()
-             if Path(scratch_env).expanduser().is_absolute()
-             else root_resolved / Path(scratch_env).expanduser())
-            if scratch_env else (root_resolved / "scratch")
-        )
-        try:
-            # Reject symlinked scratch directory (or symlinked ancestor under thread root,
-            # or `..` traversal under thread root) BEFORE resolving symlinks, so a symlink
-            # `sub -> src` with `LOOM_SCRATCH=sub/scratch` cannot bypass the stepback guard.
-            scratch_dir = raw_scratch.resolve()
-            has_symlink = raw_scratch.is_symlink()
-            if not has_symlink and scratch_dir.is_relative_to(root_resolved) \
-                    and scratch_dir != root_resolved:
-                cur_check = Path(raw_scratch.anchor) if raw_scratch.is_absolute() else Path(".")
-                walk_parts = raw_scratch.parts[1:] if raw_scratch.is_absolute() else raw_scratch.parts
-                under_root = False
-                for part in walk_parts:
-                    cur_check = cur_check / part
-                    if not under_root:
-                        try:
-                            if cur_check.resolve() == root_resolved:
-                                under_root = True
-                        except OSError:
-                            pass
-                    else:
-                        if part == ".." or cur_check.is_symlink():
-                            has_symlink = True
-                            break
-                if not under_root:
-                    has_symlink = True
-            if not has_symlink and scratch_dir.is_relative_to(root_resolved) \
-                    and scratch_dir != root_resolved \
-                    and target.is_relative_to(scratch_dir):
-                in_scratch = True
-        except OSError:
-            pass
+        scratch_dir = _safe_stepback_scratch(root_resolved, env)
+        in_scratch = scratch_dir is not None and target.is_relative_to(scratch_dir)
         existing_shebang = False
         if target.is_file() and not target.is_symlink():
             try:
@@ -1411,24 +1466,10 @@ def _exec_tool(name: str, args: dict, cwd: Path, env: dict[str, str],
                         else:
                             collected.append(raw_line)
                             collected_bytes += len(raw_line)
-                    if end_line is not None and idx >= end_line:
+                    if (end_line is not None and idx >= end_line) or truncated_slice:
                         rem_bytes = 0
                         rem_newlines = 0
                         last_byte = b""
-                        while True:
-                            buf = fh.read(65536)
-                            if not buf:
-                                break
-                            rem_bytes += len(buf)
-                            rem_newlines += buf.count(b"\n")
-                            last_byte = buf[-1:]
-                        if rem_bytes > 0:
-                            total += rem_newlines + (0 if last_byte == b"\n" else 1)
-                        break
-                    if truncated_slice and end_line is None:
-                        rem_bytes = 0
-                        rem_newlines = 0
-                        last_byte = raw_line[-1:]
                         while True:
                             buf = fh.read(65536)
                             if not buf:
@@ -1460,8 +1501,7 @@ def _exec_tool(name: str, args: dict, cwd: Path, env: dict[str, str],
             if err is not None:
                 return err
             assert target is not None
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(content, encoding="utf-8")
+            _atomic_write_bytes(target, content.encode("utf-8"))
             return f"wrote {rel} ({len(content)} chars)"
         if name == "edit_file":
             old_string = args.get("old_string")
@@ -1503,12 +1543,31 @@ def _exec_tool(name: str, args: dict, cwd: Path, env: dict[str, str],
             if err is not None:
                 return err
             assert target is not None
-            target.write_bytes(updated.encode("utf-8"))
+            try:
+                existing_mode = stat.S_IMODE(target.stat().st_mode)
+            except OSError:
+                existing_mode = None
+            _atomic_write_bytes(target, updated.encode("utf-8"), mode=existing_mode)
             return f"edited {rel} (replaced 1 occurrence; {len(updated)} chars)"
         if name == "run_shell":
             command = args.get("command", "")
             if not isinstance(command, str) or not command.strip():
                 return "error: command must be a non-empty string"
+            if "\x00" in command:
+                return "error: command contains NUL byte"
+            root_resolved = cwd.resolve()
+            stepback = env.get("LOOM_CYCLE_MODE") == "stepback"
+            scratch_dir = _safe_stepback_scratch(root_resolved, env)
+            guard_err = _load_hooks_module().check_shell_command(
+                command,
+                root_resolved,
+                cwd=root_resolved,
+                env=env,
+                stepback=stepback,
+                scratch_dir=scratch_dir,
+            )
+            if guard_err is not None:
+                return f"error: {guard_err}"
             rc, output, timed_out = _run_subprocess(
                 [_posix_shell(), "-c", command],
                 cwd, env, timeout=cmd_timeout, capture=True, devnull_stdin=True,
@@ -1601,7 +1660,15 @@ def _http_post_json(url: str, payload: dict, headers: dict[str, str], timeout: f
         req = urllib.request.Request(url, data=data, headers=headers, method="POST")
         try:
             with opener.open(req, timeout=req_timeout) as resp:
-                parsed = json.loads(resp.read().decode("utf-8"))
+                try:
+                    raw_body = resp.read(MAX_API_RESPONSE_BYTES + 1)
+                except TypeError:
+                    raw_body = resp.read()
+                if len(raw_body) > MAX_API_RESPONSE_BYTES:
+                    raise AgentError(
+                        f"API response exceeded {MAX_API_RESPONSE_BYTES // (1024 * 1024)} MiB limit"
+                    )
+                parsed = json.loads(raw_body.decode("utf-8"))
             if not isinstance(parsed, dict):
                 raise AgentError(
                     f"invalid API response: expected JSON object, got {type(parsed).__name__}"
