@@ -1,47 +1,296 @@
-"""Regression tests for Loom v1.0.1 claims hardening in `skills/loom/scripts/claims.py`.
+"""Tests for Loom's optional claims verification store (`skills/loom/scripts/claims.py`).
 
 Standard library only (Python 3.11+):
-  python3 -W default -m unittest tests/test_v101_claims.py -v
+  PYTHONDONTWRITEBYTECODE=1 python3 -W default -m unittest tests/test_claims.py -v
 
-Covers all v1.0.1 Fix Track B findings:
-  - P1 #2: IEEE-754 NaN/Inf bypass, OverflowError crash, complex result, scientific-notation
-           smuggling, and pure-literal ratio fabrication (`999 / 10`) in `check_claim` / `safe_eval`
-  - P1 #3: Duplicate normalized `[[attack]]` rejection in `cmd_verdict`
-  - P1 #4: Corrupt / non-dict / invalid-UTF-8 / missing-field claim, verdict, log, and seen JSON
-           handling in `ClaimStore` and `build_view` (clean `ClaimError` exit 2, never KeyError/TypeError)
-  - P2 #1a: `cmd_assert` cleanup of reserved `C-XXXX.json` and `evidence/C-XXXX/` on copy failure
-  - P2 #1b: `cmd_ack` recording max event `seq` rather than `len(events)` when `log.jsonl` has blank lines
+Covers claim filing, evidence freezing, arithmetic/grounding anti-cheat (`[[derived]]`),
+blind checking (`[[attack]]` uniqueness, verdicts), delta/HTML views, atomic/FD-safe
+writes, `ack`, and strict store isolation.
 """
 from __future__ import annotations
 
 import contextlib
-import importlib.util
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-SCRIPTS = REPO_ROOT / "skills" / "loom" / "scripts"
+_TESTS_DIR = str(Path(__file__).resolve().parent)
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
+
+from _helpers import (
+    ClaimCase,
+    LoomOpsTestBase,
+    LoomTestBase,
+    REPO_ROOT,
+    claims_mod,
+    loom,
+)
 
 
-def _load(name: str):
-    spec = importlib.util.spec_from_file_location(f"_test_v101_claims_{name}", SCRIPTS / f"{name}.py")
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = mod
-    spec.loader.exec_module(mod)
-    return mod
+METRICS = '{\n  "acc_new": 0.8412,\n  "acc_old": 0.8382,\n  "seeds": [0, 1, 2]\n}\n'
+
+CLAIM = textwrap.dedent('''\
+    thread = "alpha"
+    assertion = "The new model reaches 84.12% accuracy, 0.30 points above the old one (83.82%)."
+    scope = "Toy dataset, three seeds, default hyperparameters."
+    weakest_point = "Three seeds may not separate a 0.30 point gap from noise."
+    narrative = "SECRET-NARRATIVE: I am sure this is right."
+
+    [[evidence]]
+    path = "metrics.json"
+    quote = '"acc_new": 0.8412'
+
+    [[derived]]
+    value = "0.30"
+    from = "84.12 - 83.82"
+    ''')
+
+ATTACK = '\n[[attack]]\ntried = "Recomputed the stated difference from E1."\n' \
+         'found = "84.12 minus 83.82 is 0.30, as the claim says."\n'
+
+SURVIVED = (
+    'claim = "{c}"\noutcome = "survived"\n'
+    + ATTACK
+    + '\n[[attack]]\ntried = "Checked that the declared scope matches the conditions in E1."\n'
+      'found = "Three seeds and default settings match E1 with no unstated condition."\n'
+    + '\n[[attack]]\ntried = "Tested the declared weakest point on three-seed sample size."\n'
+      'found = "The claim explicitly qualifies the 0.30 gap as three-seed toy evidence."\n'
+)
+
+REFUTED = textwrap.dedent('''\
+    claim = "{c}"
+    outcome = "refuted"
+
+    [[counter]]
+    cites = "E1"
+    quote = '"seeds": [0, 1, 2]'
+    argument = "Only three seeds are shown, which cannot support the claim as worded."
+    ''')
 
 
-loom = _load("loom")
-claims_mod = loom._claims
+class ResultIsAClaim(ClaimCase):
+    def test_well_formed_claim_is_filed_and_evidence_frozen(self):
+        self.assertIn("C-0001 asserted", self.ok("assert", self.file(CLAIM)))
+        (self.root / "metrics.json").write_text("{}")  # later edits change nothing
+        self.assertIn('"acc_new": 0.8412', self.ok("blind", "C-0001"))
 
-METRICS = '{\n  "acc_new": 0.8412,\n  "acc_old": 0.8382,\n  "std": 0.0077,\n  "hits": 3,\n  "total": 4\n}\n'
+    def test_every_slot_is_required(self):
+        for slot in ("thread", "assertion", "scope", "weakest_point"):
+            body = "\n".join(l for l in CLAIM.splitlines() if not l.startswith(slot + " "))
+            self.refused("assert", body, f"`{slot}` is required")
+        self.refused("assert", CLAIM.split("[[evidence]]")[0], "at least one [[evidence]]")
+
+    def test_a_dodged_weakest_point_is_refused(self):
+        body = CLAIM.replace("Three seeds may not separate a 0.30 point gap from noise.", "None")
+        self.refused("assert", body, "says too little")
+
+    def test_evidence_must_exist_and_contain_the_quote(self):
+        self.refused("assert", CLAIM.replace("metrics.json", "nope.json"), "not found")
+        self.refused("assert", CLAIM.replace('"acc_new": 0.8412', '"acc_new": 0.9'),
+                     "quote not found")
+        self.refused("assert", CLAIM.replace('path = "metrics.json"',
+                                             'path = "metrics.json"\nlines = "40-50"'),
+                     "bad line range")
+
+    def test_figures_must_come_from_the_evidence(self):
+        self.refused("assert", CLAIM.replace("84.12% accuracy", "91.50% accuracy"),
+                     "91.50% is in the assertion but in no evidence")
+
+    def test_arithmetic_is_recomputed(self):
+        body = CLAIM.replace('value = "0.30"', 'value = "0.50"').replace("0.30 points", "0.50 points")
+        self.refused("assert", body, "it evaluates to 0.30")
+        self.refused("assert", CLAIM.replace("84.12 - 83.82", "84.42 - 84.12"),
+                     "appears in no evidence slice")
+
+    def test_misplaced_top_level_key_gets_a_hint(self):
+        body = CLAIM.replace('narrative = "SECRET-NARRATIVE: I am sure this is right."\n', "")
+        self.refused("assert", body + 'narrative = "late"\n', "move it above the first [[table]]")
+
+    def test_grounding_and_arithmetic_helpers(self):
+        self.assertTrue(loom.grounded("84.1%", [0.8412]))
+        self.assertFalse(loom.grounded("84.1", [0.8412]))
+        self.assertAlmostEqual(loom.safe_eval("mean(1, 2, 3) * 2"), 4.0)
+        for hostile in ("__import__('os').system('true')", "open('x')", "a + 1", "(1).real"):
+            with self.assertRaises((ValueError, SyntaxError)):
+                loom.safe_eval(hostile)
+
+
+class CheckerIsBlind(ClaimCase):
+    def setUp(self):
+        super().setUp()
+        self.ok("assert", self.file(CLAIM))
+
+    def test_packet_holds_the_claim_and_evidence_and_nothing_else(self):
+        packet = self.ok("blind", "C-0001")
+        self.assertIn("The new model reaches 84.12% accuracy", packet)
+        self.assertIn('"acc_new": 0.8412', packet)
+        self.assertNotIn("SECRET-NARRATIVE", packet)
+        self.assertNotIn("alpha", packet)
+
+    def test_blind_without_an_id_lists_what_is_waiting(self):
+        self.assertIn("1 claim(s) waiting", self.ok("blind"))
+        self.judge(SURVIVED, "C-0001")
+        self.assertIn("0 claim(s) waiting", self.ok("blind"))
+
+    def test_a_refutation_must_quote_the_evidence(self):
+        self.refused("verdict", 'claim = "C-0001"\noutcome = "refuted"\n', "at least one [[counter]]")
+        self.refused("verdict", REFUTED.format(c="C-0001").replace("[0, 1, 2]", "[0]"),
+                     "quote not found in E1")
+        self.refused("verdict", REFUTED.format(c="C-0001").replace('"E1"', '"E9"'),
+                     "must name evidence from the packet")
+        self.assertIn("refuted", self.judge(REFUTED, "C-0001"))
+
+    def test_survival_needs_three_recorded_attacks(self):
+        two = 'claim = "C-0001"\noutcome = "survived"\n' + ATTACK * 2
+        self.refused("verdict", two, "survival needs 3 recorded attacks")
+        empty = SURVIVED.format(c="C-0001").replace("84.12 minus 83.82 is 0.30, as the claim says.", "ok")
+        self.refused("verdict", empty, "say what you tried and what you found")
+        mixed = SURVIVED.format(c="C-0001") + REFUTED.format(c="C-0001").split("\n\n", 1)[1]
+        self.refused("verdict", mixed, "has not survived")
+        self.assertIn("survived 3 attacks", self.judge(SURVIVED, "C-0001"))
+
+    def test_one_verdict_per_claim(self):
+        self.judge(SURVIVED, "C-0001")
+        self.refused("verdict", REFUTED.format(c="C-0001"), "already has a verdict")
+        self.refused("verdict", SURVIVED.format(c="C-0099"), "unknown claim")
+
+
+class ResearcherReadsTheDelta(ClaimCase):
+    def claim(self, thread="alpha"):
+        self.ok("assert", self.file(CLAIM.replace('"alpha"', f'"{thread}"')))
+
+    def test_survivors_appear_once(self):
+        self.claim()
+        self.judge(SURVIVED, "C-0001")
+        self.assertIn("## C-0001 · alpha", self.ok("delta"))
+        self.ok("ack")
+        later = self.ok("delta")
+        self.assertIn("No claim has survived falsification since your last ack.", later)
+        self.assertNotIn("## C-0001", later)
+        self.assertIn("## C-0001", self.ok("delta", "--all"))
+
+    def test_refuted_claims_go_back_to_the_thread_not_the_researcher(self):
+        self.claim()
+        self.judge(REFUTED, "C-0001")
+        delta = self.ok("delta")
+        self.assertIn("No claim has survived", delta)
+        self.assertIn("1 was refuted and went back to its thread.", delta)
+        self.assertNotIn("Only three seeds", delta)
+        self.assertIn("Only three seeds", self.ok("delta", "--thread", "alpha"))
+
+    def test_three_refutations_in_a_row_surface_as_stuck(self):
+        for number in (1, 2):
+            self.claim()
+            self.judge(REFUTED, f"C-000{number}")
+        self.assertNotIn("## Stuck", self.ok("delta"))
+        self.claim()
+        self.judge(REFUTED, "C-0003")
+        self.assertIn("C-0001 → C-0002 → C-0003", self.ok("delta"))
+        self.assertIn("1 thread is stuck.", self.ok("delta"))
+        self.ok("ack")
+        self.assertNotIn("## Stuck", self.ok("delta"))
+
+    def test_a_survival_breaks_the_streak(self):
+        for number, template in ((1, REFUTED), (2, SURVIVED), (3, REFUTED), (4, REFUTED)):
+            self.claim()
+            self.judge(template, f"C-000{number}")
+        self.assertNotIn("## Stuck", self.ok("delta"))
+
+    def test_html_delta_is_self_contained_and_escaped(self):
+        self.ok("assert", self.file(CLAIM.replace("Toy dataset,", "Toy <script>x</script> dataset,")))
+        self.judge(SURVIVED, "C-0001")
+        self.ok("delta", "--html", "delta.html")
+        page = (self.root / "delta.html").read_text()
+        self.assertIn("&lt;script&gt;", page)
+        self.assertNotIn("<script>", page)
+        self.assertNotIn("http", page)
+
+    def test_store_is_found_from_a_subfolder_or_the_environment(self):
+        (self.root / "deep" / "er").mkdir(parents=True)
+        os.chdir(self.root / "deep" / "er")
+        self.ok("delta")
+        with tempfile.TemporaryDirectory() as elsewhere:
+            os.chdir(elsewhere)
+            self.assertEqual(self.run_loom("delta")[0], 2)
+            os.environ["LOOM_HOME"] = str(self.root)
+            self.ok("delta")
+            os.chdir(self.root)
+
+
+class TestClaimsAtomicityAndExamples(LoomTestBase):
+
+    def test_claims_atomic_write_and_append_jsonl_thread_safety_and_non_inheritable_fd(self):
+        target_txt = self.env_dir / "claims_atomic.txt"
+        target_jsonl = self.env_dir / "claims_log.jsonl"
+        errors: list[BaseException] = []
+
+        def worker(tid: int):
+            try:
+                for i in range(15):
+                    claims_mod.atomic_write(target_txt, f"tid={tid} i={i}\n")
+                    claims_mod.append_jsonl(target_jsonl, {"tid": tid, "i": i})
+            except BaseException as exc:
+                errors.append(exc)
+
+        workers = [threading.Thread(target=worker, args=(i,)) for i in range(6)]
+        for w in workers:
+            w.start()
+        for w in workers:
+            w.join()
+
+        self.assertEqual(errors, [])
+        self.assertTrue(target_txt.read_text(encoding="utf-8").startswith("tid="))
+        self.assertEqual(list(self.env_dir.glob(".*.tmp.*")), [])
+        lines = [json.loads(line) for line in target_jsonl.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(lines), 90)
+
+        # Verify append_jsonl opens with O_CLOEXEC and marks fd non-inheritable.
+        seen_inheritable: list[bool] = []
+        real_open = os.open
+
+        def spy_open(path, flags, mode=0o777):
+            fd = real_open(path, flags, mode)
+            if str(path).endswith("cloexec_probe.jsonl"):
+                seen_inheritable.append(os.get_inheritable(fd))
+            return fd
+
+        probe_log = self.env_dir / "cloexec_probe.jsonl"
+        with mock.patch.object(claims_mod.os, "open", side_effect=spy_open):
+            claims_mod.append_jsonl(probe_log, {"ok": True})
+        self.assertEqual(seen_inheritable, [False])
+
+    def test_examples_claims_replay_matches_expected_byte_for_byte(self):
+        expected_dir = REPO_ROOT / "examples" / "claims" / "expected"
+        before = {
+            p.relative_to(expected_dir).as_posix(): p.read_bytes()
+            for p in sorted(expected_dir.rglob("*"))
+            if p.is_file()
+        }
+        self.assertTrue(before, f"no expected files found in {expected_dir}")
+        res = subprocess.run(
+            ["bash", str(REPO_ROOT / "examples" / "claims" / "run.sh")],
+            cwd=str(REPO_ROOT),
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        after = {
+            p.relative_to(expected_dir).as_posix(): p.read_bytes()
+            for p in sorted(expected_dir.rglob("*"))
+            if p.is_file()
+        }
+        self.assertEqual(before, after, "examples/claims/expected changed after replay")
+
+
+V101_METRICS = '{\n  "acc_new": 0.8412,\n  "acc_old": 0.8382,\n  "std": 0.0077,\n  "hits": 3,\n  "total": 4\n}\n'
 
 BASE_CLAIM = textwrap.dedent('''\
     thread = "alpha"
@@ -76,7 +325,7 @@ DISTINCT_SURVIVED = textwrap.dedent('''\
     ''')
 
 
-class TestV101ClaimsHardening(unittest.TestCase):
+class TestClaimsHardening(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self._env_tmp = tempfile.TemporaryDirectory()
@@ -89,7 +338,7 @@ class TestV101ClaimsHardening(unittest.TestCase):
             os.environ.pop(key, None)
         os.environ["LOOM_COOLDOWN_FILE"] = str(self.env_dir / "cooldown.json")
         os.environ["LOOM_GPU_POOL_DIR"] = str(self.env_dir / "gpus")
-        (self.root / "metrics.json").write_text(METRICS, encoding="utf-8")
+        (self.root / "metrics.json").write_text(V101_METRICS, encoding="utf-8")
         self.ok("init")
 
     def tearDown(self):
@@ -365,6 +614,58 @@ class TestV101ClaimsHardening(unittest.TestCase):
         self.assertIn("No claim has survived falsification since your last ack.", after_ack)
         self.assertNotIn("## C-0001", after_ack)
         self.assertIn("## C-0001 · alpha", self.ok("delta", "--all"))
+
+
+class TestClaimsStoreIsolation(LoomOpsTestBase):
+
+    def test_claims_never_hijacks_home_dot_loom_and_handles_bom_and_portable_html(self):
+        # Create global ~/.loom/gpus (like Loom itself does in production).
+        (self.fake_home / ".loom" / "gpus").mkdir(parents=True)
+        elsewhere = self.fake_home / "random_project"
+        elsewhere.mkdir()
+        os.chdir(elsewhere)
+        with self.assertRaises(claims_mod.ClaimError):
+            claims_mod.ClaimStore()
+        os.chdir(self.root)
+
+        # Symlinked .loom rejected by ClaimStore and ensure_store.
+        bad_proj = self.root / "bad_claim_proj"
+        bad_proj.mkdir()
+        (bad_proj / ".loom").symlink_to(self.env_dir)
+        with self.assertRaises(claims_mod.ClaimError):
+            claims_mod.ClaimStore(str(bad_proj))
+        with self.assertRaises(claims_mod.ClaimError):
+            claims_mod.ensure_store(bad_proj)
+
+        # UTF-8 BOM TOML draft + portable HTML rendering.
+        t = self.make_thread("t_claim_bom")
+        (t / "eval.txt").write_text("accuracy = 91.50%\n", encoding="utf-8")
+        draft = t / "draft.toml"
+        draft.write_bytes((
+            '\ufeffthread = "t_claim_bom"\n'
+            'assertion = "Model reaches 91.50% accuracy on eval."\n'
+            'scope = "Single dev evaluation split with fixed seed."\n'
+            'weakest_point = "Single seed may overstate true stability across runs."\n'
+            '[[evidence]]\n'
+            f'path = "{t / "eval.txt"}"\n'
+        ).encode("utf-8"))
+        self.ok("assert", "--home", str(t), str(draft))
+        html_out = claims_mod.render_html({
+            "generated": "2026-04-05T09:30:00Z", "all": True,
+            "survived": [], "stuck": [], "count": {"asserted": 1, "refuted": 0, "survived": 0},
+        })
+        self.assertIn("5 April 2026, 09:30 UTC", html_out)
+
+        # safe_eval exponent cap (<= 10) and short-scope/weakest_point dodge rejection.
+        self.assertEqual(claims_mod.safe_eval("2 ** 10"), 1024.0)
+        with self.assertRaises(ValueError):
+            claims_mod.safe_eval("2 ** 11")
+        probs, _ = claims_mod.check_claim({
+            "thread": "t1", "assertion": "Accuracy is 91.50%.",
+            "scope": "too short", "weakest_point": "short",
+            "evidence": [{"path": str(t / "eval.txt")}],
+        })
+        self.assertTrue(any("says too little" in p for p in probs), probs)
 
 
 if __name__ == "__main__":
