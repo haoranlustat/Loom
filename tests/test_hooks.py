@@ -2144,6 +2144,28 @@ class TestHooksThreadRootContainment(HooksTestBase):
             ]
             for cmd in allowed:
                 self.assert_shell_allowed(cmd, t)
+
+            # Linux-parity check: when TMPDIR is unset in os.environ, $TMPDIR and any $UNSET_VAR
+            # root-escape or protected-file expansion MUST still be blocked without false positives.
+            with mock.patch.dict(os.environ):
+                os.environ.pop("TMPDIR", None)
+                unset_blocked = [
+                    "rm -rf $TMPDIR/victim.txt",
+                    "rm -rf $TMPDIR",
+                    "rm -rf $UNSET_VAR/victim.txt",
+                    "rm -rf ${UNSET_VAR}../outside_shell",
+                    "rm -f ${UNSET_PREFIX}CHARTER.md",
+                    "cd $UNSET_VAR/tmp && rm -f victim.txt",
+                ]
+                for cmd in unset_blocked:
+                    self.assert_shell_denied(cmd, t)
+                unset_allowed = [
+                    "rm -f scratch/run_${UNSET_SEED}.log",
+                    "rm -f $UNSET_SINGLE",
+                    "TMPDIR=scratch rm -f $TMPDIR/ok.log",
+                ]
+                for cmd in unset_allowed:
+                    self.assert_shell_allowed(cmd, t)
         finally:
             sym_dir.unlink(missing_ok=True)
 

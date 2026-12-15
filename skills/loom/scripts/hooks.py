@@ -30,6 +30,7 @@ import re
 import shlex
 import stat
 import sys
+import tempfile
 import threading
 from pathlib import Path
 
@@ -1000,8 +1001,12 @@ def _expand_token_candidates(
                 for b in results for v in values[:MAX_BRACE_EXPANSIONS]
             ][:MAX_BRACE_EXPANSIONS]
 
-    env_defaults = {"HOME": str(Path.home()), "PWD": str(cur_cwd)}
-    for env_k in ("TMPDIR", "LOOM_SCRATCH", "LOOM_ROOT"):
+    env_defaults = {
+        "HOME": str(Path.home()),
+        "PWD": str(cur_cwd),
+        "TMPDIR": os.environ.get("TMPDIR") or tempfile.gettempdir(),
+    }
+    for env_k in ("LOOM_SCRATCH", "LOOM_ROOT"):
         if env_v := os.environ.get(env_k):
             env_defaults[env_k] = env_v
     merged = {**env_defaults, **shell_vars}
@@ -1009,6 +1014,9 @@ def _expand_token_candidates(
     for item in results:
         replaced = _VAR_REF_RE.sub(lambda m: merged.get(m.group(1) or m.group(2), m.group(0)), item)
         final.append(replaced)
+        empty_sub = _VAR_REF_RE.sub(lambda m: merged.get(m.group(1) or m.group(2), ""), item)
+        if empty_sub and empty_sub != replaced:
+            final.append(empty_sub)
         final.extend(_extract_sub_emitted_paths(replaced))
     return final
 
@@ -2051,8 +2059,11 @@ def _bash_protected_reason(
                     if not dest_arg:
                         cur_cwd = Path.home().resolve()
                     elif dest_arg != "-":
-                        cur_cwd = _resolve_dir(
-                            _expand_token_candidates(dest_arg, shell_vars, loop_vars, cur_cwd)[0], cur_cwd,
+                        cands = _expand_token_candidates(dest_arg, shell_vars, loop_vars, cur_cwd)
+                        resolved_cands = [_resolve_dir(c, cur_cwd) for c in cands]
+                        cur_cwd = next(
+                            (d for d in resolved_cands if root is not None and not d.is_relative_to(root)),
+                            resolved_cands[0],
                         )
                     prev_stage = stage
                     continue
