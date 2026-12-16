@@ -1,6 +1,6 @@
 """Shared stdlib-only test harness for the Loom test suite.
 
-Loads Loom's core script and sibling modules once so all 6 domain-aligned test
+Loads Loom's core script and sibling modules once so all 5 domain-aligned test
 modules share identical module references, isolated temporary environments, and
 clean tearDown guarantees without touching `~/.loom`, `~/.claude`, or `/tmp`.
 """
@@ -32,7 +32,6 @@ STATE_TPL = (
     "## Waiting on the researcher\n{asks}\n"
 )
 STATE = "# State\n\n## Big picture\nOn track.\n\n## Next\n{next}\n\n## Waiting on the researcher\n{asks}\n"
-METRICS_JSON = '{\n  "acc_new": 0.8412,\n  "acc_old": 0.8382,\n  "seeds": [0, 1, 2]\n}\n'
 
 AGENT = r"""
 import pathlib, subprocess, sys
@@ -125,7 +124,6 @@ ops_mod = loom._ops
 pool_mod = loom._pool
 agents_mod = loom._agents
 hooks_mod = loom._hooks
-claims_mod = loom._claims
 
 
 def git_cmd(cwd: Path, *args: str) -> subprocess.CompletedProcess:
@@ -307,8 +305,9 @@ class LoomOpsTestBase(LoomTestBase):
         return stdout
 
 
-class ClaimCase(unittest.TestCase):
-    """Base for standalone claims-store tests."""
+class ThreadCase(unittest.TestCase):
+    """Base for core sealed-thread lifecycle tests."""
+    limits = ""
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -324,10 +323,19 @@ class ClaimCase(unittest.TestCase):
         os.environ["LOOM_GPU_POOL_DIR"] = str(Path(self._env_tmp.name) / "gpus")
         for name in ("LOOM_HOME", "LOOM_NOW"):
             os.environ.pop(name, None)
-        (self.root / "metrics.json").write_text(METRICS_JSON, encoding="utf-8")
         self.ok("init")
+        self._probes = (loom.disk, loom.gpus)
+        loom.disk = lambda path: (40, 500 * 2 ** 30)
+        loom.gpus = lambda: []
+        charter = re.sub(r"<[^>]+>", "A sentence the researcher wrote.", loom.CHARTER_TEMPLATE)
+        (self.root / "CHARTER.md").write_text(charter, encoding="utf-8")
+        if self.limits:
+            (self.root / "loom.toml").write_text(self.limits, encoding="utf-8")
+        self.ok("seal")
+        self.steps = 0
 
     def tearDown(self):
+        loom.disk, loom.gpus = self._probes
         os.chdir(self._cwd)
         for key, val in self._saved_loom_env.items():
             if val is None:
@@ -347,40 +355,6 @@ class ClaimCase(unittest.TestCase):
         code, output = self.run_loom(*argv)
         self.assertEqual(code, 0, output)
         return output
-
-    def file(self, body, name="draft.toml"):
-        (self.root / name).write_text(body, encoding="utf-8")
-        return name
-
-    def refused(self, command, body, fragment):
-        code, output = self.run_loom(command, self.file(body))
-        self.assertEqual(code, 1, output)
-        self.assertIn(fragment, output)
-
-    def judge(self, template, claim):
-        return self.ok("verdict", self.file(template.format(c=claim), "v.toml"))
-
-
-class ThreadCase(ClaimCase):
-    """Base for core sealed-thread lifecycle tests."""
-    limits = ""
-
-    def setUp(self):
-        super().setUp()
-        (self.root / "metrics.json").unlink()
-        self._probes = (loom.disk, loom.gpus)
-        loom.disk = lambda path: (40, 500 * 2 ** 30)
-        loom.gpus = lambda: []
-        charter = re.sub(r"<[^>]+>", "A sentence the researcher wrote.", loom.CHARTER_TEMPLATE)
-        (self.root / "CHARTER.md").write_text(charter, encoding="utf-8")
-        if self.limits:
-            (self.root / "loom.toml").write_text(self.limits, encoding="utf-8")
-        self.ok("seal")
-        self.steps = 0
-
-    def tearDown(self):
-        loom.disk, loom.gpus = self._probes
-        super().tearDown()
 
     def plan(self, asks="Nothing."):
         self.steps += 1

@@ -1,6 +1,6 @@
 ---
 name: loom
-description: Loom keeps AI research agents on the goal, simple, within resources, isolated across parallel threads, and working unattended across any model, CLI, API, or app. Use this skill whenever you work in a research or experiment project that has a CHARTER.md, a STATE.md, a loom.toml, or a .loom folder; whenever you are asked to run long-horizon research agents unattended or continuously, run several research threads in parallel without interference (locks, GPU pinning), switch between Claude Code, Codex, Antigravity, Grok Build, DeepSeek Harness, or direct APIs, keep a project small and readable, stop an agent drifting from its goal or over-engineering, manage disk space, scratch files, or idle GPUs, or report where several agents' threads stand; and whenever the user mentions Loom, a charter, a cycle, a step back, a research thread, or asks "what are my agents doing". Also use it when a result must be verified before the researcher relies on it (claim, blind check, verdict, delta).
+description: Loom keeps AI research agents on the goal, simple, within resources, isolated across parallel threads, and working unattended across any model, CLI, API, or app. Use this skill whenever you work in a research or experiment project that has a CHARTER.md, a STATE.md, a loom.toml, or a .loom folder; whenever you are asked to run long-horizon research agents unattended or continuously, run several research threads in parallel without interference (locks, GPU pinning), switch between Claude Code, Codex, Antigravity, Grok Build, DeepSeek Harness, or direct APIs, keep a project small and readable, stop an agent drifting from its goal or over-engineering, manage disk space, scratch files, or idle GPUs, or report where several agents' threads stand; and whenever the user mentions Loom, a charter, a cycle, a step back, a research thread, or asks "what are my agents doing".
 ---
 
 # Loom
@@ -175,36 +175,3 @@ loom rollback 3 --dry-run        # preview or execute thread-scoped restore to c
 loom report ~/research --json    # portfolio metrics: cycles, GPU-s, total_tokens_in/out (--json / --csv)
 loom doctor                      # check Python, git, GPUs, CLIs/APIs, hook health/stale scripts, and thread seal/budget
 ```
-
-## When a result has to be trusted
-
-Optional, for a number the researcher will build on. A result is filed as a *claim*,
-checked by an agent that sees nothing but the claim and its evidence, and reaches the
-researcher only if it survives.
-
-```toml
-thread = "sparse-attention"
-assertion = "The fine-tuned model reaches 84.12% accuracy, 0.30 points above the base model (83.82%)."
-scope = "Dev split, 3 seeds, default learning rate."
-weakest_point = "Three seeds may not separate a 0.30 point gap from seed noise."
-
-[[evidence]]                 # files the experiment wrote, not notes about them
-path = "results/eval.json"
-quote = '"accuracy": 0.8412' # optional: text that must be there
-
-[[derived]]                  # any number you computed rather than read
-value = "0.30"
-from = "84.12 - 83.82"
-```
-
-1. `loom assert claim.toml` checks the claim (every slot present, every number found
-   in the evidence, the arithmetic right) and freezes the evidence.
-2. `loom blind C-0001` prints the packet. Give it to a fresh context with no other
-   background: a new subagent or a new session. If you wrote the claim, you cannot
-   judge it.
-3. The checker recomputes every number, attacks the weakest point first, and files a
-   verdict with `loom verdict verdict.toml`. The file names the claim
-   (`claim = "C-0001"`) and gives `outcome = "refuted"` with one `[[counter]]`
-   (`cites`, `quote`, `argument`), or `outcome = "survived"` with at least three
-   `[[attack]]` entries (`tried`, `found`).
-4. `loom delta` shows the researcher what survived since their last `loom ack`.

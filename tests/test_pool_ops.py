@@ -15,6 +15,7 @@ import io
 import json
 import math
 import os
+import select
 import shutil
 import signal
 import stat
@@ -326,7 +327,11 @@ class TestDynamicGpuPoolAndPortfolio(LoomTestBase):
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             )
             try:
-                time.sleep(0.35)
+                assert proc.stdout is not None
+                ready, _, _ = select.select([proc.stdout], [], [], 10.0)
+                self.assertTrue(ready, "watch did not emit its first frame within 10s")
+                first_line = proc.stdout.readline()
+                self.assertIn("Loom watch", first_line)
                 self.assertIsNone(proc.poll(), "watch should stay alive while thread is running")
                 proc.terminate()
                 rc = proc.wait(timeout=5)
@@ -2544,10 +2549,10 @@ class TestCiWorkflow(LoomTestBase):
             "bash -n install.sh examples/*/run.sh",
             "# Loom: One Researcher, Ten Agent Research Threads",
             "./examples/thread/run.sh",
-            "./examples/claims/run.sh",
             "./examples/portfolio/run.sh",
         ):
             self.assertIn(needle, text, f"missing expected CI check: {needle}")
+        self.assertNotIn("examples/claims", text)
         # Ensure zero tabs in YAML and zero trailing whitespace.
         self.assertNotIn("\t", text)
         for lineno, line in enumerate(text.splitlines(), 1):

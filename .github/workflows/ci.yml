@@ -122,9 +122,5 @@ jobs:
         run: python -W default -m unittest discover -s tests -v
       - name: Run one thread from start to stop
         run: ./examples/thread/run.sh
-      - name: Replay the claims walkthrough and check it still matches
-        run: |
-          ./examples/claims/run.sh
-          git diff --exit-code -- examples/claims/expected
       - name: Run 4-thread x 2-GPU portfolio walkthrough
         run: ./examples/portfolio/run.sh

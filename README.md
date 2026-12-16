@@ -179,11 +179,4 @@ To watch a whole thread run in one second, with a stand-in for the agent, try th
 [`SKILL.md`](skills/loom/SKILL.md), and the 4-layer harness design is in
 [`ARCHITECTURE.md`](ARCHITECTURE.md).
 
-## When a result has to be trusted
-
-Optional. For a number you will build on, an agent can file the result as a *claim*
-with its evidence, and a second agent that sees nothing else tries to break it. You
-read only what survived. See the last section of [`SKILL.md`](skills/loom/SKILL.md)
-and the [claims walkthrough](examples/claims).
-
 [MIT](LICENSE)

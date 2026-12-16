@@ -21,9 +21,6 @@ An agent runs, every cycle:
   loom done KIND "NOTE"          close the cycle: principle, detail, cleanup, stepback,
                                  finished or waiting
   loom check                     the seal, the budget and the disk, as an exit code
-
-Optional, for a result that has to be trusted (see claims.py):
-  loom assert / blind / verdict / delta / ack
 """
 from __future__ import annotations
 
@@ -50,7 +47,7 @@ import time
 import tomllib
 from pathlib import Path
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 STORE = ".loom"
 
@@ -75,7 +72,6 @@ def _load_sibling(name: str):
 
 
 _agents = _load_sibling("agents")
-_claims = _load_sibling("claims")
 _pool = _load_sibling("pool")
 _hooks = _load_sibling("hooks")
 _ops = _load_sibling("ops") if (Path(__file__).resolve().parent / "ops.py").is_file() else None
@@ -104,16 +100,69 @@ def _self_module():
     return _SelfModule()
 
 # Re-exported and shared primitives for callers, hooks, ops, and tests.
-grounded = _claims.grounded
-safe_eval = _claims.safe_eval
 parse_gpu_spec = _pool.parse_gpu_spec
-now = _claims.now
-flat = _claims.flat
-clip = _claims.clip
-atomic_write = _claims.atomic_write
-append_jsonl = _claims.append_jsonl
 _open_lockfile = _pool._open_lockfile
 _read_lock_json = _pool._read_json
+
+
+def now() -> str:
+    return os.environ.get("LOOM_NOW") or \
+        _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def flat(value) -> str:
+    return " ".join(value.split()) if isinstance(value, str) else ""
+
+
+def clip(value: str, limit: int = 240) -> str:
+    return value if len(value) <= limit else value[: limit - 1] + "…"
+
+
+def atomic_write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0)
+    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}.{os.urandom(4).hex()}"
+    fd = os.open(str(tmp), flags, 0o666)
+    try:
+        os.set_inheritable(fd, False)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            fd = -1
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def append_jsonl(path: Path, record: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    flags = (
+        os.O_RDWR | os.O_CREAT | os.O_APPEND
+        | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    )
+    fd = os.open(str(path), flags, 0o666)
+    try:
+        os.set_inheritable(fd, False)
+        handle = os.fdopen(fd, "a+", encoding="utf-8")
+    except BaseException:
+        os.close(fd)
+        raise
+    with handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            handle.seek(0, os.SEEK_END)
+            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _RESERVED_SCRATCH_ROOTS = frozenset({".loom", ".git", "charter.md", "state.md", "loom.toml"})
@@ -3858,14 +3907,17 @@ def start_thread(root: Path) -> list[str]:
         if not (root / name).exists():
             (root / name).write_text(body, encoding="utf-8")
             made.append(name)
-    (root / DEFAULTS["resources"]["scratch"]).mkdir(exist_ok=True)
+    for dirname in (DEFAULTS["resources"]["scratch"], STORE):
+        sub = root / dirname
+        if sub.exists() and not sub.is_dir():
+            raise LoomError(f"{sub} must be a directory")
+        sub.mkdir(exist_ok=True)
     return made
 
 
 def cmd_init(args) -> int:
     root = Path(args.folder or args.home or ".").expanduser().resolve()
     made = start_thread(root)
-    _claims.ensure_store(root)
     print(f"Thread ready at {root}" + (f" (new: {', '.join(made)})" if made else ""))
     print(f"  1. Fill in {CHARTER}: the goal, the question, when it is done, what is out of scope.")
     print("  2. loom seal")
@@ -3879,8 +3931,7 @@ def main(argv=None) -> int:
                                  "resources, and working.")
     parser.add_argument("--version", action="version", version=f"loom {__version__}")
     parser.add_argument("--home", help="the thread's folder (default: here, or the nearest "
-                                       "folder above with a CHARTER.md). For claims: the "
-                                       "folder that holds .loom/ (default: $LOOM_HOME)")
+                                       "folder above with a CHARTER.md)")
     home_parent = argparse.ArgumentParser(add_help=False)
     home_parent.add_argument("--home", default=argparse.SUPPRESS,
                              help="the thread's folder (default: here, or nearest parent with CHARTER.md)")
@@ -3992,7 +4043,6 @@ def main(argv=None) -> int:
     command.set_defaults(func=cmd_watch)
 
     _hooks.register(sub, parents=[home_parent])
-    _claims.register(sub, parents=[home_parent])
     if _ops is not None:
         _ops.register(sub, parents=[home_parent], core=_self_module())
 
@@ -4017,7 +4067,7 @@ def main(argv=None) -> int:
     args = parser.parse_args(raw_argv)
     if up_cmd is not None:
         args.cmd = up_cmd
-    caught_errors = (LoomError, _agents.AgentError, _claims.ClaimError, _pool.PoolError, _hooks.HookError)
+    caught_errors = (LoomError, _agents.AgentError, _pool.PoolError, _hooks.HookError)
     if _ops is not None:
         caught_errors = (*caught_errors, _ops.OpsError)
     try:

@@ -25,7 +25,6 @@ and no external runtime dependencies.
 | Layer 1: Sealed Thread Contract & Mechanical Invariants               |
 |   CHARTER.md + loom.toml (SHA-256 sealed) + rewritten STATE.md        |
 |   File/depth/state/disk/thread_gb budgets + ThreadLock (.loom/run.lock)|
-|   Optional blind claim verification (assert / blind / verdict / delta)|
 +-----------------------------------------------------------------------+
 ```
 
@@ -213,7 +212,7 @@ All `fcntl.flock` locks are opened non-inheritable (`O_CLOEXEC`) and follow a st
 4. `<cooldown>.lock` (sub-millisecond read/update of the shared cooldown file)
 5. `.loom/done.lock` (brief final close serialization in `loom done` and `loom rollback`, never held during `verify_cmd`)
 6. `<git-common-dir>/loom-commit.lock` (scoped `auto_commit` in `loom done` and forward-commit execution in `loom rollback`)
-7. `.loom/cycles.jsonl` / `.loom/log.jsonl` (single-line append + `fsync`)
+7. `.loom/cycles.jsonl` (single-line append + `fsync`)
 
 ## 3. Module Map
 
@@ -224,11 +223,10 @@ All `fcntl.flock` locks are opened non-inheritable (`O_CLOEXEC`) and follow a st
 | `skills/loom/scripts/agents.py` | CLI/API/App runners, live output tee, shared `~/.loom/cooldown.json` pool |
 | `skills/loom/scripts/pool.py` | OS-`flock` shared GPU pool (dynamic & static leases), lock-safe status |
 | `skills/loom/scripts/hooks.py` | Triple-client Claude Code, Codex & Antigravity hooks, installers, and canonical `check_shell_command` guard |
-| `skills/loom/scripts/claims.py` | Optional typed claims, frozen evidence, blind falsification packets, `delta` |
 
 ## 4. Test Suite Layout
 
-The standard-library test suite (`python3 -W default -m unittest discover -s tests`) is organized into six domain-aligned modules:
+The standard-library test suite (`python3 -W default -m unittest discover -s tests`) is organized into five domain-aligned modules (plus `tests/_helpers.py`):
 
 | File | Coverage |
 |---|---|
@@ -236,5 +234,4 @@ The standard-library test suite (`python3 -W default -m unittest discover -s tes
 | `tests/test_agents.py` | `agents.py`: CLI presets, OpenAI/Anthropic API adapters, retries, cooldowns, token accounting, `read_file`/`write_file`/`edit_file`/`run_shell` containment |
 | `tests/test_hooks.py` | `hooks.py`: Claude Code, Codex `apply_patch`, Antigravity, canonical `check_shell_command`, stdin/payload safety, install/health |
 | `tests/test_pool_ops.py` | `pool.py` GPU `flock` leases, `ops.py` (`history`, `rollback`, `answer`, `report`, `doctor`), portfolio `up`/`watch`/`stop`/`status`, `install.sh` |
-| `tests/test_claims.py` | Optional `claims.py`: claim store, arithmetic/evidence grounding, blind packets, verdicts, `delta`, `ack` |
 | `tests/test_soak.py` | Long-horizon 50-cycle constant-space soak, log rotation, and concurrency stress tests |

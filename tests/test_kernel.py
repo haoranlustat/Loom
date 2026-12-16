@@ -2168,15 +2168,26 @@ class TestStoreBoundedness(LoomTestBase):
         self.assertEqual(len(final_blobs), 1)
         self.assertNotEqual(final_blobs, initial_blobs)
 
+        # Verify `_read_small_verified_text` rejects mismatched SHA-256 and returns text on exact match.
+        thread_obj = loom.Thread(str(t))
+        actual_sha = hashlib.sha256(model.read_bytes()).hexdigest()
+        self.assertIsNone(loom._read_small_verified_text(thread_obj, "model.py", "0" * 64))
+        self.assertEqual(
+            loom._read_small_verified_text(thread_obj, "model.py", actual_sha),
+            model.read_text(encoding="utf-8"),
+        )
+
     def test_atomic_writes_safe_under_concurrent_threads(self):
         target_txt = self.env_dir / "concurrent.txt"
         target_json = self.env_dir / "concurrent.json"
+        target_jsonl = self.env_dir / "concurrent.jsonl"
         errors: list[BaseException] = []
 
         def worker(tid: int):
             try:
                 for i in range(15):
                     loom.atomic_write(target_txt, f"thread={tid} iter={i}\n")
+                    loom.append_jsonl(target_jsonl, {"thread": tid, "iter": i})
                     hooks_mod._atomic_write_json(target_json, {"thread": tid, "iter": i})
             except BaseException as exc:
                 errors.append(exc)
@@ -2191,8 +2202,63 @@ class TestStoreBoundedness(LoomTestBase):
         self.assertTrue(target_txt.read_text(encoding="utf-8").startswith("thread="))
         parsed = json.loads(target_json.read_text(encoding="utf-8"))
         self.assertIn("thread", parsed)
+        jsonl_rows = [json.loads(line) for line in target_jsonl.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(jsonl_rows), 90)
         leftovers = list(self.env_dir.glob(".*.tmp.*"))
         self.assertEqual(leftovers, [])
+
+        # Verify atomic_write (O_EXCL + O_CLOEXEC) and append_jsonl (O_CLOEXEC + O_NOFOLLOW) flags.
+        seen_atomic_flags: list[int] = []
+        seen_append_flags: list[int] = []
+        seen_inheritable: list[bool] = []
+        real_open = os.open
+
+        def spy_open(path, flags, mode=0o777):
+            fd = real_open(path, flags, mode)
+            p_str = str(path)
+            if ".atomic_probe.txt.tmp." in p_str:
+                seen_atomic_flags.append(flags)
+                seen_inheritable.append(os.get_inheritable(fd))
+            elif p_str.endswith("cloexec_probe.jsonl"):
+                seen_append_flags.append(flags)
+                seen_inheritable.append(os.get_inheritable(fd))
+            return fd
+
+        probe_txt = self.env_dir / "atomic_probe.txt"
+        probe_log = self.env_dir / "cloexec_probe.jsonl"
+        with mock.patch.object(loom.os, "open", side_effect=spy_open):
+            loom.atomic_write(probe_txt, "hello\n")
+            loom.append_jsonl(probe_log, {"ok": True})
+        self.assertEqual(len(seen_atomic_flags), 1)
+        self.assertTrue(
+            seen_atomic_flags[0] & os.O_EXCL,
+            f"atomic_write missing O_EXCL: {seen_atomic_flags[0]:#x}",
+        )
+        self.assertEqual(len(seen_append_flags), 1)
+        if hasattr(os, "O_CLOEXEC"):
+            self.assertTrue(
+                seen_atomic_flags[0] & os.O_CLOEXEC,
+                f"atomic_write missing O_CLOEXEC: {seen_atomic_flags[0]:#x}",
+            )
+            self.assertTrue(
+                seen_append_flags[0] & os.O_CLOEXEC,
+                f"append_jsonl missing O_CLOEXEC: {seen_append_flags[0]:#x}",
+            )
+        if hasattr(os, "O_NOFOLLOW"):
+            self.assertTrue(
+                seen_append_flags[0] & os.O_NOFOLLOW,
+                f"append_jsonl missing O_NOFOLLOW: {seen_append_flags[0]:#x}",
+            )
+        self.assertEqual(seen_inheritable, [False, False])
+
+        if hasattr(os, "O_NOFOLLOW"):
+            real_target = self.env_dir / "real_target.jsonl"
+            real_target.write_text("", encoding="utf-8")
+            sym_log = self.env_dir / "symlink_probe.jsonl"
+            sym_log.symlink_to(real_target)
+            with self.assertRaises(OSError):
+                loom.append_jsonl(sym_log, {"evil": True})
+            self.assertEqual(real_target.read_text(encoding="utf-8"), "")
 
 
 class TestStateAndOscillationGuardrails(LoomTestBase):
@@ -3289,15 +3355,15 @@ class TestFormatDiffAndLiteralAutoCommit(LoomTestBase):
 
 
 class TestVersionCurrent(LoomTestBase):
-    def test_version_is_1_1_0_in_cli_and_plugin_manifest(self):
-        self.assertEqual(loom.__version__, "1.1.0")
+    def test_version_is_1_2_0_in_cli_and_plugin_manifest(self):
+        self.assertEqual(loom.__version__, "1.2.0")
         res = subprocess.run(
             [sys.executable, str(LOOM_SCRIPT), "--version"],
             capture_output=True, text=True, check=True,
         )
-        self.assertEqual(res.stdout.strip(), "loom 1.1.0")
+        self.assertEqual(res.stdout.strip(), "loom 1.2.0")
         plugin = json.loads((REPO_ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
-        self.assertEqual(plugin["version"], "1.1.0")
+        self.assertEqual(plugin["version"], "1.2.0")
 
 
 class TestFifoSnapshotSafety(LoomTestBase):
