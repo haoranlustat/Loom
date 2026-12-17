@@ -3355,15 +3355,101 @@ class TestFormatDiffAndLiteralAutoCommit(LoomTestBase):
 
 
 class TestVersionCurrent(LoomTestBase):
-    def test_version_is_1_2_0_in_cli_and_plugin_manifest(self):
-        self.assertEqual(loom.__version__, "1.2.0")
+    def test_version_is_1_2_1_in_cli_and_plugin_manifest(self):
+        self.assertEqual(loom.__version__, "1.2.1")
         res = subprocess.run(
             [sys.executable, str(LOOM_SCRIPT), "--version"],
             capture_output=True, text=True, check=True,
         )
-        self.assertEqual(res.stdout.strip(), "loom 1.2.0")
+        self.assertEqual(res.stdout.strip(), "loom 1.2.1")
         plugin = json.loads((REPO_ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
-        self.assertEqual(plugin["version"], "1.2.0")
+        self.assertEqual(plugin["version"], "1.2.1")
+
+
+class TestBriefErgonomicsAndSharedPrimitives(LoomTestBase):
+    def test_brief_modes_are_unambiguous_and_suppress_idle_gpu_nudge_outside_work(self):
+        cfg = (
+            "[budget]\nfiles = 2\ndepth = 1\nstate_lines = 40\n"
+            "[cycle]\nstep_back_every = 5\ndetail_streak = 2\n"
+            "[resources]\ndisk_clean_at = 80\ndisk_stop_at = 90\ngpu = \"0\"\n"
+        )
+        t = self.make_thread("t_brief", config_text=cfg)
+        loom.gpus = lambda: [{"index": "0", "busy": 0, "used": 0, "total": 24 * 2 ** 30}]
+
+        # work mode: explicit Forbidden rules + idle GPU start nudge
+        work_brief = self.ok("brief", "--home", str(t))
+        self.assertIn("## This cycle: one step of work", work_brief)
+        self.assertIn("Forbidden:", work_brief)
+        self.assertIn("GPU 0  idle. Start the next experiment on it.", work_brief)
+
+        # cleanup (over budget)
+        for idx in range(3):
+            (t / f"f{idx}.py").write_text("x = 1\n", encoding="utf-8")
+        cleanup_brief = self.ok("brief", "--home", str(t))
+        self.assertIn("## This cycle: clean up\n", cleanup_brief)
+        self.assertIn("Forbidden:", cleanup_brief)
+        self.assertIn('done cleanup "<what you removed>"', cleanup_brief)
+        self.assertIn("- GPU 0  idle\n", cleanup_brief)
+        self.assertNotIn("Start the next experiment on it.", cleanup_brief)
+        for idx in range(3):
+            (t / f"f{idx}.py").unlink()
+
+        # disk-warn & disk-stop
+        loom.disk = lambda _p: (85, 20 * 2 ** 30)
+        warn_brief = self.ok("brief", "--home", str(t))
+        self.assertIn("## This cycle: clean up\n", warn_brief)
+        self.assertNotIn("Start the next experiment on it.", warn_brief)
+
+        loom.disk = lambda _p: (95, 5 * 2 ** 30)
+        stop_brief = self.ok("brief", "--home", str(t))
+        self.assertIn("## This cycle: clean up (disk stop)", stop_brief)
+        self.assertIn("Stop writing.", stop_brief)
+        self.assertNotIn("Start the next experiment on it.", stop_brief)
+        loom.disk = lambda _p: (40, 500 * 2 ** 30)
+
+        # stepback (2 details in a row)
+        for _ in range(2):
+            self.set_state(t)
+            self.ok("done", "--home", str(t), "detail", "Added a small helper option.")
+        sb_brief = self.ok("brief", "--home", str(t))
+        self.assertIn("## This cycle: step back", sb_brief)
+        self.assertIn("Forbidden:", sb_brief)
+        self.assertIn("- GPU 0  idle\n", sb_brief)
+        self.assertNotIn("Start the next experiment on it.", sb_brief)
+
+        # waiting mode
+        self.set_state(t, asks="Approve larger batch size?")
+        self.ok("done", "--home", str(t), "waiting", "Need researcher approval on batch size.")
+        wait_brief = self.ok("brief", "--home", str(t))
+        self.assertIn("## This cycle: waiting on the researcher", wait_brief)
+        self.assertIn("Forbidden:", wait_brief)
+        self.assertIn("loom answer", wait_brief)
+        self.assertNotIn("one step of work", wait_brief)
+        self.assertNotIn("Start the next experiment on it.", wait_brief)
+
+        # finished mode
+        self.set_state(t, next_step="None.", asks="Nothing.")
+        self.ok("done", "--home", str(t), "finished", "All charter criteria satisfied cleanly.")
+        fin_brief = self.ok("brief", "--home", str(t))
+        self.assertIn("## This cycle: finished", fin_brief)
+        self.assertNotIn("one step of work", fin_brief)
+        self.assertNotIn("Start the next experiment on it.", fin_brief)
+
+    def test_shared_lock_and_atomic_write_primitives_hardened_across_modules(self):
+        # hooks._open_hook_lock uses O_NOFOLLOW via shared pool._open_lockfile
+        outside = self.env_dir / "outside_hook.lock"
+        outside.write_text("do not touch\n", encoding="utf-8")
+        store = self.root / ".loom_hook_test"
+        store.mkdir()
+        (store / "hook_session.lock").symlink_to(outside)
+        with self.assertRaises(OSError):
+            hooks_mod._open_hook_lock(store)
+
+        # agents._read_cooldown_entries handles UTF-8 BOM cleanly
+        cd_file = self.env_dir / "bom_cooldown.json"
+        cd_file.write_bytes(b"\xef\xbb\xbf" + json.dumps({"openai": {"until": 9999999999.0}}).encode("utf-8"))
+        entries = agents_mod._read_cooldown_entries(cd_file)
+        self.assertIn("openai", entries)
 
 
 class TestFifoSnapshotSafety(LoomTestBase):

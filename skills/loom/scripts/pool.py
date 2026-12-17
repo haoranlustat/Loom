@@ -14,6 +14,7 @@ import math
 import os
 import random
 import re
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -175,6 +176,71 @@ def _open_lockfile(path: Path):
     except BaseException:
         os.close(fd)
         raise
+
+
+def _probe_lock(path: Path, fallback: dict) -> dict | None:
+    """Return holder JSON if `path` is currently exclusively locked, else None."""
+    read_flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        fd = os.open(str(path), read_flags)
+        try:
+            os.set_inheritable(fd, False)
+            handle = os.fdopen(fd, "r", encoding="utf-8")
+        except BaseException:
+            os.close(fd)
+            raise
+    except OSError:
+        return None
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        handle.close()
+        return _read_json(path) or dict(fallback)
+    else:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        handle.close()
+        return None
+
+
+def _atomic_write_bytes(
+    path: Path,
+    data: bytes,
+    *,
+    mode: int | None = None,
+    executable: bool | None = None,
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0)
+    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}.{os.urandom(4).hex()}"
+    fd = os.open(str(tmp), flags, 0o666)
+    try:
+        os.set_inheritable(fd, False)
+        with os.fdopen(fd, "wb") as handle:
+            fd = -1
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if mode is not None:
+            os.chmod(tmp, mode)
+        elif executable is not None:
+            cur_perm = tmp.stat().st_mode & 0o777
+            os.chmod(tmp, (cur_perm | 0o111) if executable else (cur_perm & ~0o111))
+        os.replace(tmp, path)
+    except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _atomic_write_json(path: Path, data: dict) -> None:
+    payload = (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    _atomic_write_bytes(path, payload)
 
 
 def _read_json(path: Path) -> dict:
@@ -487,31 +553,7 @@ def pool_status(pool_dir: Path, gpu_ids: list[str] | None = None) -> dict[str, d
             gid = path.name[len("gpu-"):-len(".lock")]
             if _valid_gpu_id(gid) and gid not in found_ids:
                 found_ids.append(gid)
-    status: dict[str, dict | None] = {}
-    read_flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
-    for gid in found_ids:
-        path = pool_dir / f"gpu-{gid}.lock"
-        try:
-            if path.is_symlink() or not path.is_file():
-                status[gid] = None
-                continue
-            fd = os.open(str(path), read_flags)
-            try:
-                os.set_inheritable(fd, False)
-                handle = os.fdopen(fd, "r", encoding="utf-8")
-            except BaseException:
-                os.close(fd)
-                raise
-        except OSError:
-            status[gid] = None
-            continue
-        try:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
-        except BlockingIOError:
-            handle.close()
-            status[gid] = _read_json(path) or {"gpu": gid, "pid": "?"}
-        else:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-            handle.close()
-            status[gid] = None
-    return status
+    return {
+        gid: _probe_lock(pool_dir / f"gpu-{gid}.lock", {"gpu": gid, "pid": "?"})
+        for gid in found_ids
+    }

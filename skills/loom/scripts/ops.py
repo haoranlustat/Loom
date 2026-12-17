@@ -27,15 +27,6 @@ from pathlib import Path
 
 SHA_RE = re.compile(r"^[0-9a-fA-F]{4,64}$")
 
-GIT_OP_MARKERS = (
-    "MERGE_HEAD",
-    "REBASE_HEAD",
-    "rebase-merge",
-    "rebase-apply",
-    "CHERRY_PICK_HEAD",
-    "BISECT_LOG",
-)
-
 CLI_NAMES = ("claude", "codex", "agy", "grok", "dsh")
 
 API_ENV_NAMES = (
@@ -167,52 +158,29 @@ def cmd_history(args, core) -> int:
 # ---------------------------------------------------------------------------
 
 def _run_git(
+    core,
     git_bin: str,
     cwd: Path,
     git_args: list[str],
     *,
     text: bool = True,
 ) -> subprocess.CompletedProcess:
-    git_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
     try:
-        return subprocess.run(
-            [git_bin, "-C", str(cwd), *git_args],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=text,
-            timeout=30,
-            env=git_env,
-        )
+        return core._run_git(git_bin, cwd, git_args, text=text)
     except (OSError, subprocess.SubprocessError) as exc:
         raise OpsError(f"git command failed: {exc}")
 
 
-def _resolve_git_context(git_bin: str, thread) -> tuple[Path, Path, Path, Path]:
-    probe = _run_git(
-        git_bin,
-        thread.root,
-        ["rev-parse", "--show-toplevel", "--git-dir", "--git-common-dir"],
-    )
-    if probe.returncode != 0:
-        raise OpsError("thread is not inside a git repository")
-    lines = probe.stdout.splitlines()
-    if len(lines) < 3:
-        raise OpsError("could not resolve git repository directories")
-    toplevel = Path(lines[0]).resolve()
-    raw_git_dir = Path(lines[1])
-    git_dir = raw_git_dir if raw_git_dir.is_absolute() else (thread.root / raw_git_dir).resolve()
-    raw_common = Path(lines[2])
-    common_dir = raw_common if raw_common.is_absolute() else (thread.root / raw_common).resolve()
-
-    for marker in GIT_OP_MARKERS:
-        if (git_dir / marker).exists():
-            raise OpsError(f"cannot rollback while git operation is in progress ({marker})")
-
+def _resolve_git_context(git_bin: str, thread, core) -> tuple[Path, Path, Path, Path]:
     try:
-        thread_prefix = thread.root.resolve().relative_to(toplevel)
-    except ValueError:
-        raise OpsError("thread path is outside git worktree")
-    return toplevel, git_dir, common_dir, thread_prefix
+        ctx, err = core._resolve_git_repo(git_bin, thread)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise OpsError(f"git command failed: {exc}")
+    if ctx is None:
+        if err and err.startswith("git operation in progress"):
+            raise OpsError(f"cannot rollback while {err}")
+        raise OpsError(err or "could not resolve git repository directories")
+    return ctx
 
 
 def _has_hidden_part(rel: str) -> bool:
@@ -239,30 +207,14 @@ def _is_inside_child_dirs(rel: str, child_dirs: set[str]) -> bool:
     return False
 
 
-def _verify_safe_thread_path(thread_root_resolved: Path, rel: str, core=None) -> Path:
-    if core is not None and hasattr(core, "_safe_thread_path"):
-        try:
-            return core._safe_thread_path(
-                thread_root_resolved, rel,
-                reject_symlinks=False, reject_parent_symlinks=True, allow_file_parent=True,
-            )
-        except core.LoomError as exc:
-            raise OpsError(str(exc)) from exc
-    rel_path = Path(rel)
-    if rel_path.is_absolute() or not rel_path.parts or ".." in rel_path.parts or "." in rel_path.parts or "\x00" in rel:
-        raise OpsError(f"refusing unsafe path during rollback: {rel!r}")
-    cur = thread_root_resolved
-    for part in rel_path.parts[:-1]:
-        cur = cur / part
-        if cur.is_symlink():
-            bad = cur.relative_to(thread_root_resolved).as_posix()
-            raise OpsError(f"refusing to traverse symlink directory during rollback: {bad}")
-        if cur.exists() and not cur.is_dir():
-            break
-    dest = thread_root_resolved / rel_path
-    if dest == thread_root_resolved or not dest.is_relative_to(thread_root_resolved):
-        raise OpsError(f"path escapes thread root: {rel!r}")
-    return dest
+def _verify_safe_thread_path(thread_root_resolved: Path, rel: str, core) -> Path:
+    try:
+        return core._safe_thread_path(
+            thread_root_resolved, rel,
+            reject_symlinks=False, reject_parent_symlinks=True, allow_file_parent=True,
+        )
+    except core.LoomError as exc:
+        raise OpsError(str(exc)) from exc
 
 
 def _parse_ls_tree_z(raw: bytes) -> list[tuple[str, str, str, str]]:
@@ -292,41 +244,24 @@ def _rel_under_prefix(repo_rel: str, thread_prefix: Path) -> str | None:
         return None
 
 
-def _check_clean_index(git_bin: str, toplevel: Path) -> bool:
+def _check_clean_index(git_bin: str, toplevel: Path, core) -> bool:
     """Verify git index has no staged entries. Returns has_head."""
-    has_head = _run_git(git_bin, toplevel, ["rev-parse", "--verify", "HEAD"]).returncode == 0
-    if has_head:
-        cached = _run_git(git_bin, toplevel, ["diff", "--cached", "--name-only"])
-        if cached.returncode != 0 or cached.stdout.strip():
-            raise OpsError("cannot rollback: git index has pre-existing staged changes")
-    else:
-        staged = _run_git(git_bin, toplevel, ["ls-files", "--stage"])
-        if staged.returncode != 0 or staged.stdout.strip():
-            raise OpsError("cannot rollback: git index has pre-existing staged changes")
+    try:
+        has_head, clean = core._git_check_clean_index(git_bin, toplevel)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise OpsError(f"git command failed: {exc}")
+    if not clean:
+        raise OpsError("cannot rollback: git index has pre-existing staged changes")
     return has_head
 
 
-def _atomic_write_bytes(dest: Path, data: bytes, *, executable: bool) -> None:
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.parent / f".{dest.name}.tmp.{os.getpid()}.{threading.get_ident()}"
-    try:
-        with tmp.open("wb") as handle:
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-        cur_perm = tmp.stat().st_mode & 0o777
-        new_perm = (cur_perm | 0o111) if executable else (cur_perm & ~0o111)
-        os.chmod(tmp, new_perm)
-        os.replace(tmp, dest)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
+def _atomic_write_bytes(dest: Path, data: bytes, *, executable: bool, core) -> None:
+    core._pool._atomic_write_bytes(dest, data, executable=executable)
 
 
 def _atomic_replace_symlink(dest: Path, link_target: str) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.parent / f".{dest.name}.tmp.{os.getpid()}.{threading.get_ident()}"
-    tmp.unlink(missing_ok=True)
+    tmp = dest.parent / f".{dest.name}.tmp.{os.getpid()}.{threading.get_ident()}.{os.urandom(4).hex()}"
     try:
         os.symlink(link_target, tmp)
         os.replace(tmp, dest)
@@ -386,6 +321,7 @@ def _compute_rollback_plan(
     prefix_arg = "." if thread_prefix == Path(".") else thread_prefix.as_posix()
 
     ls_res = _run_git(
+        core,
         git_bin,
         toplevel,
         ["ls-tree", "-r", "-z", commit_sha, "--", prefix_arg],
@@ -424,7 +360,7 @@ def _compute_rollback_plan(
         if obj_type != "blob":
             continue
         if rel.lower() in sealed_files_lower:
-            cat = _run_git(git_bin, toplevel, ["cat-file", "-p", f"{commit_sha}:{repo_rel}"], text=False)
+            cat = _run_git(core, git_bin, toplevel, ["cat-file", "-p", f"{commit_sha}:{repo_rel}"], text=False)
             canonical_name = core.CHARTER if rel.lower() == core.CHARTER.lower() else core.CONFIG
             cur_path = thread.root / canonical_name
             if cat.returncode == 0:
@@ -460,6 +396,7 @@ def _compute_rollback_plan(
     head_files: set[str] = set()
     if has_head:
         head_res = _run_git(
+            core,
             git_bin,
             toplevel,
             ["ls-tree", "-r", "-z", "--name-only", "HEAD", "--", prefix_arg],
@@ -494,7 +431,7 @@ def _compute_rollback_plan(
     restore_list: list[tuple[str, str, str, bytes]] = []
     for rel, (repo_rel, mode) in sorted(target_map.items()):
         dest = _verify_safe_thread_path(thread_root_resolved, rel, core)
-        cat = _run_git(git_bin, toplevel, ["cat-file", "-p", f"{commit_sha}:{repo_rel}"], text=False)
+        cat = _run_git(core, git_bin, toplevel, ["cat-file", "-p", f"{commit_sha}:{repo_rel}"], text=False)
         if cat.returncode != 0:
             err = cat.stderr.decode("utf-8", errors="replace").strip()
             raise OpsError(f"failed to read {repo_rel} from {short_sha}: {err}")
@@ -582,30 +519,15 @@ def _forward_commit_rollback(
     """Create a scoped forward git commit for rollback changes (caller holds loom-commit.lock)."""
     if not touched_repo_paths:
         return None, None
-
-    status = _run_git(
-        git_bin,
-        thread.root,
-        ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--", "."],
-        text=False,
-    )
-    if status.returncode != 0:
+    try:
+        entries = core._git_status_entries(git_bin, thread.root)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise OpsError(f"git command failed: {exc}")
+    if entries is None:
         return None, "rollback forward commit skipped: git status failed"
 
     stage_repo_paths: list[str] = []
-    tokens = status.stdout.split(b"\x00")
-    idx = 0
-    while idx < len(tokens):
-        tok = tokens[idx]
-        idx += 1
-        if not tok:
-            continue
-        entry = tok.decode("utf-8", errors="surrogateescape")
-        if len(entry) < 4:
-            continue
-        x, y, repo_rel = entry[0], entry[1], entry[3:]
-        if x in ("R", "C") or y in ("R", "C"):
-            idx += 1
+    for _x, _y, repo_rel in entries:
         if repo_rel not in touched_repo_paths:
             continue
         rel_to_thread = _rel_under_prefix(repo_rel, thread_prefix)
@@ -617,72 +539,11 @@ def _forward_commit_rollback(
 
     if not stage_repo_paths:
         return None, None
-
-    def _lit(paths: list[str]) -> list[str]:
-        return [f":(literal){p}" for p in paths]
-
-    def _unstage(paths: list[str]) -> None:
-        if not paths:
-            return
-        lit_paths = _lit(paths)
-        if has_head:
-            res = _run_git(git_bin, toplevel, ["reset", "-q", "--", *lit_paths])
-            if res.returncode != 0:
-                _run_git(git_bin, toplevel, ["reset", "-q"])
-        else:
-            res = _run_git(git_bin, toplevel, ["rm", "--cached", "-r", "--ignore-unmatch", "-q", "--", *lit_paths])
-            if res.returncode != 0:
-                _run_git(git_bin, toplevel, ["read-tree", "--empty"])
-
-    add_res = _run_git(git_bin, toplevel, ["add", "--", *_lit(stage_repo_paths)])
-    if add_res.returncode != 0:
-        _unstage(stage_repo_paths)
-        err = core.clip((add_res.stderr or add_res.stdout).strip(), 120)
-        return None, f"rollback forward commit skipped: git add failed ({err})"
-
-    staged_check = _run_git(git_bin, toplevel, ["diff", "--cached", "--name-only", "-z"], text=False)
-    if staged_check.returncode != 0 and not has_head:
-        staged_check = _run_git(git_bin, toplevel, ["ls-files", "--cached", "-z"], text=False)
-    if staged_check.returncode != 0:
-        _unstage(stage_repo_paths)
-        return None, "rollback forward commit aborted: could not verify staged paths"
-
-    staged_paths = [
-        tok.decode("utf-8", errors="surrogateescape")
-        for tok in staged_check.stdout.split(b"\x00")
-        if tok
-    ]
-    if not staged_paths:
-        return None, None
-
-    if thread_prefix != Path("."):
-        for sp in staged_paths:
-            sp_path = Path(sp)
-            outside = ".." in sp_path.parts or _rel_under_prefix(sp, thread_prefix) is None
-            if outside:
-                _unstage(list(dict.fromkeys([*stage_repo_paths, *staged_paths])))
-                return None, f"rollback forward commit aborted: staged path outside thread ({sp})"
-
-    commit_cmd = ["-c", "commit.gpgsign=false"]
-    if _run_git(git_bin, toplevel, ["config", "user.name"]).returncode != 0:
-        commit_cmd.extend(["-c", "user.name=Loom"])
-    if _run_git(git_bin, toplevel, ["config", "user.email"]).returncode != 0:
-        commit_cmd.extend(["-c", "user.email=loom@local"])
-    commit_cmd.extend([
-        "commit",
-        "--no-verify",
-        "-m",
-        f"loom: rollback to cycle {cycle_num} ({short_sha})",
-    ])
-    commit_res = _run_git(git_bin, toplevel, commit_cmd)
-    if commit_res.returncode != 0:
-        _unstage(list(dict.fromkeys([*stage_repo_paths, *staged_paths])))
-        err = core.clip((commit_res.stderr or commit_res.stdout).strip(), 140)
-        return None, f"rollback forward commit failed: {err}"
-
-    sha_res = _run_git(git_bin, toplevel, ["rev-parse", "--short", "HEAD"])
-    new_sha = sha_res.stdout.strip() if sha_res.returncode == 0 else None
-    return new_sha, None
+    return core._git_stage_and_commit(
+        git_bin, toplevel, thread_prefix, stage_repo_paths, has_head,
+        ["-m", f"loom: rollback to cycle {cycle_num} ({short_sha})"],
+        prefix="rollback forward commit",
+    )
 
 
 def cmd_rollback(args, core) -> int:
@@ -708,16 +569,16 @@ def cmd_rollback(args, core) -> int:
     if not git_bin:
         raise OpsError("git not found in PATH")
 
-    toplevel, _git_dir, common_dir, thread_prefix = _resolve_git_context(git_bin, thread)
+    toplevel, _git_dir, common_dir, thread_prefix = _resolve_git_context(git_bin, thread, core)
 
-    verify_res = _run_git(git_bin, toplevel, ["cat-file", "-e", f"{commit_sha}^{{commit}}"])
+    verify_res = _run_git(core, git_bin, toplevel, ["cat-file", "-e", f"{commit_sha}^{{commit}}"])
     if verify_res.returncode != 0:
         raise OpsError(f"commit {commit_sha} does not exist in git repository")
-    short_res = _run_git(git_bin, toplevel, ["rev-parse", "--short", f"{commit_sha}^{{commit}}"])
+    short_res = _run_git(core, git_bin, toplevel, ["rev-parse", "--short", f"{commit_sha}^{{commit}}"])
     short_sha = short_res.stdout.strip() if short_res.returncode == 0 else commit_sha[:7]
 
     if args.dry_run:
-        has_head = _check_clean_index(git_bin, toplevel)
+        has_head = _check_clean_index(git_bin, toplevel, core)
         plan = _compute_rollback_plan(
             git_bin, toplevel, thread_prefix, thread, config, commit_sha, short_sha, has_head, core,
         )
@@ -755,7 +616,7 @@ def cmd_rollback(args, core) -> int:
                 with core._open_lockfile(common_dir / "loom-commit.lock") as commit_handle:
                     fcntl.flock(commit_handle.fileno(), fcntl.LOCK_EX)
                     try:
-                        has_head = _check_clean_index(git_bin, toplevel)
+                        has_head = _check_clean_index(git_bin, toplevel, core)
 
                         # Re-read cycles under locks to prevent TOCTOU.
                         cycles = thread.cycles()
@@ -810,7 +671,7 @@ def cmd_rollback(args, core) -> int:
                                 link_target = data.decode("utf-8", errors="surrogateescape")
                                 _atomic_replace_symlink(dest, link_target)
                             else:
-                                _atomic_write_bytes(dest, data, executable=(mode == "100755"))
+                                _atomic_write_bytes(dest, data, executable=(mode == "100755"), core=core)
 
                         # 3. Optional forward commit when auto_commit is enabled and files changed.
                         new_commit_sha, commit_warn = None, None

@@ -1,6 +1,6 @@
 ---
 name: loom
-description: Loom keeps AI research agents on the goal, simple, within resources, isolated across parallel threads, and working unattended across any model, CLI, API, or app. Use this skill whenever you work in a research or experiment project that has a CHARTER.md, a STATE.md, a loom.toml, or a .loom folder; whenever you are asked to run long-horizon research agents unattended or continuously, run several research threads in parallel without interference (locks, GPU pinning), switch between Claude Code, Codex, Antigravity, Grok Build, DeepSeek Harness, or direct APIs, keep a project small and readable, stop an agent drifting from its goal or over-engineering, manage disk space, scratch files, or idle GPUs, or report where several agents' threads stand; and whenever the user mentions Loom, a charter, a cycle, a step back, a research thread, or asks "what are my agents doing".
+description: Loom keeps AI research agents on the goal, simple, within resources, isolated across parallel threads, and working unattended across any model, CLI, API, or app. Use this skill whenever you work in a project with CHARTER.md, STATE.md, loom.toml, or .loom/; whenever you run long-horizon or parallel research threads (locks, GPU pooling/pinning), switch between Claude Code, Codex, Antigravity, Grok Build, DeepSeek Harness, or direct APIs, prevent goal drift or over-engineering, manage disk, scratch files, or idle GPUs, or report thread status; and whenever the user mentions Loom, a charter, a cycle, a step back, a research thread, or asks "what are my agents doing".
 ---
 
 # Loom
@@ -118,7 +118,7 @@ loom run --agent codex           # Codex CLI (or o3@codex)
 loom run --agent agy             # Antigravity CLI (--mode accept-edits)
 loom run --agent grok            # Grok Build CLI
 loom run --agent dsh             # DeepSeek Harness CLI
-loom run --agent deepseek        # direct API with line-range read_file, edit_file, retries, reasoning max_completion_tokens & token/cache telemetry (also: xai, openai, gemini, anthropic, api)
+loom run --agent deepseek        # direct API with file & shell tools (also: xai, openai, gemini, anthropic, api)
 loom run --agent app             # copy-paste handoff for Claude Code App / Antigravity / Web
 loom run --dry-run --agent claude  # read-only pre-flight check without acquiring locks
 loom run -- claude -p --dangerously-skip-permissions   # any custom command
@@ -146,10 +146,9 @@ loom stop ~/research             # clean stop after current cycle (--force for S
 ```
 
 For interactive Claude Code, Codex, or Antigravity sessions, install native
-`PreToolUse` and `Stop` lifecycle hooks so strict thread-root containment,
-sealed files (including shell wrappers, in-place edits, `apply_patch`, and
-destructive `git` commands), and cycle-closure reminders are enforced via the
-same canonical `hooks.check_shell_command` guard shared with direct-API `run_shell`:
+`PreToolUse` and `Stop` hooks so workspace containment, sealed files (including
+shell, patch, and destructive `git` commands), and cycle-closure reminders are
+enforced live:
 
 ```bash
 loom hooks install                        # Claude Code (.claude/settings.json, or --scope user)
@@ -172,6 +171,6 @@ For operational recovery, unblocking waiting threads, metrics, and environment c
 loom answer "Use lr=1e-4"        # record decision in STATE.md and unblock waiting thread (--next STEP)
 loom history --last 20           # chronological cycle timeline (alias: loom log; --json)
 loom rollback 3 --dry-run        # preview or execute thread-scoped restore to cycle 3
-loom report ~/research --json    # portfolio metrics: cycles, GPU-s, total_tokens_in/out (--json / --csv)
-loom doctor                      # check Python, git, GPUs, CLIs/APIs, hook health/stale scripts, and thread seal/budget
+loom report ~/research --json    # portfolio metrics table, JSON, or CSV
+loom doctor                      # check Python, git, GPUs, agents, hooks, and thread health
 ```

@@ -14,7 +14,7 @@ The researcher runs:
   loom stop [FOLDER ...]         stop one or more running threads cleanly
   loom threads [FOLDER ...]      one short block per thread: live state, goal, asks
   loom status                    disk, GPU/pool, CPU, ready agents, cooldowns, folders
-  loom hooks [show|install]      Claude Code PreToolUse & Stop lifecycle hooks
+  loom hooks [show|install]      Claude Code, Codex & Antigravity lifecycle hooks
 
 An agent runs, every cycle:
   loom brief                     what this cycle must be, with the charter and the state
@@ -47,7 +47,7 @@ import time
 import tomllib
 from pathlib import Path
 
-__version__ = "1.2.0"
+__version__ = "1.2.1"
 
 STORE = ".loom"
 
@@ -71,8 +71,8 @@ def _load_sibling(name: str):
     return module
 
 
-_agents = _load_sibling("agents")
 _pool = _load_sibling("pool")
+_agents = _load_sibling("agents")
 _hooks = _load_sibling("hooks")
 _ops = _load_sibling("ops") if (Path(__file__).resolve().parent / "ops.py").is_file() else None
 
@@ -103,11 +103,7 @@ def _self_module():
 parse_gpu_spec = _pool.parse_gpu_spec
 _open_lockfile = _pool._open_lockfile
 _read_lock_json = _pool._read_json
-
-
-def now() -> str:
-    return os.environ.get("LOOM_NOW") or \
-        _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+now = _pool._now
 
 
 def flat(value) -> str:
@@ -119,26 +115,7 @@ def clip(value: str, limit: int = 240) -> str:
 
 
 def atomic_write(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0)
-    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}.{os.urandom(4).hex()}"
-    fd = os.open(str(tmp), flags, 0o666)
-    try:
-        os.set_inheritable(fd, False)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            fd = -1
-            handle.write(text)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp, path)
-    except BaseException:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        tmp.unlink(missing_ok=True)
-        raise
+    _pool._atomic_write_bytes(path, text.encode("utf-8"))
 
 
 def append_jsonl(path: Path, record: dict) -> None:
@@ -357,68 +334,68 @@ scratch = "scratch" # temporary files go here and may be deleted at any time
 # cleanup = "deepseek"
 """
 
-STEPBACK_TEXT = """Write no code and run no experiments in this cycle.
+STEPBACK_TEXT = """Forbidden: writing or editing any code file, editing CHARTER.md or loom.toml, or running experiments.
 
-1. Read the charter again, slowly.
-2. Look at the whole project: every file, and the last cycles listed below.
-3. Rewrite "Big picture" in STATE.md so that it answers three questions:
+1. Re-read the charter, inspect the project files, and review recent cycles below.
+2. Rewrite "## Big picture" in STATE.md answering:
    - What is the biggest unknown between here and "Done when"?
-   - Were the last cycles aimed at it? If not, say what to drop.
-   - What in this project can be deleted or merged?
-4. Set "Next" to the one step that attacks the biggest unknown.
+   - Were recent cycles aimed at it? If not, what should be dropped?
+   - What can be deleted or merged?
+3. Write a new "## Next" in STATE.md targeting that biggest unknown.
 
-Close the cycle with
+Close this cycle with:
     {loom} done stepback "<what changed in the plan>"
-If "Done when" is already met, close with
+If "Done when" is already met:
     {loom} done finished "<what shows it>\""""
 
-CLEANUP_TEXT = """Do nothing else until these are fixed. Delete and merge; do not add.
+CLEANUP_TEXT = """Fix every item below by deleting, merging, or freeing space before any other work:
 
 {problems}
 
-Close the cycle with
+Forbidden: adding new files, increasing code size, editing CHARTER.md or loom.toml, or moving files into `{scratch}/` or ignored folders to hide them.
+
+Close this cycle (with STATE.md valid and within budget) with:
     {loom} done cleanup "<what you removed>\""""
 
-WORK_TEXT = """Do the step under "Next" in STATE.md. One step, the smallest that moves toward
-"Done when".
+WAITING_TEXT = """This thread is paused on a question under "## Waiting on the researcher" below.
 
-Before you write anything, decide which kind of step it is:
-- principle: it changes the method or the experiment, or runs an experiment that
-  decides something.
-- detail: anything else that adds (options, logging, plots, polish, refactoring).
-If it is a detail, ask whether the goal needs it. Most of the time it does not.
+Forbidden: speculative code edits or experiments until the researcher answers.
+Researcher unblocks with `loom answer "<decision>"` (or by updating "## Next" in STATE.md)."""
 
-While you work:
-- Edit an existing file before you create a new one. One notebook or one script is
-  the right size for most projects.
-- Temporary files go in {scratch}/ and nowhere else.
-- If a GPU is idle and an experiment is ready, start it first.
-- If you need the researcher, write the question under "Waiting on the researcher"
-  in STATE.md and take the next step you can do without them. Do not stop to ask.
+FINISHED_TEXT = """This thread already met "Done when".
 
-When the step is done, rewrite STATE.md (the new "Next"; "Big picture" if it
-changed), then close the cycle with
+To continue, edit CHARTER.md and run `loom seal`, or write a new "## Next" in STATE.md."""
+
+WORK_TEXT = """Do the single smallest step under "## Next" in STATE.md toward "Done when".
+
+Rules:
+- Forbidden: editing CHARTER.md, loom.toml, or `.loom/`; putting temporary files outside `{scratch}/`.
+- Edit an existing file before creating a new one; keep the project small.
+- Start a ready experiment on an idle GPU before refactoring.
+- Need the researcher? Write the question under "## Waiting on the researcher" in STATE.md and keep going on what you can. Do not stop to ask.
+
+Step kinds:
+- principle: changes the method/experiment or runs an experiment that decides something.
+- detail: anything else that adds (options, logging, plots, polish, refactoring). Skip unless the goal needs it.
+
+Close this cycle by rewriting STATE.md with a new "## Next" (and "## Big picture" if changed), then run ONE of:
     {loom} done principle "<one sentence: how this moved toward the goal>"
-or  {loom} done detail "<the same>"
-If the charter's "Done when" is now met, close with
+    {loom} done detail "<one sentence: how this moved toward the goal>"
+When "Done when" is met:
     {loom} done finished "<what shows it>"
-Only if nothing at all can move until the researcher answers, write the question
-under "Waiting on the researcher" in STATE.md and close with
+Only if nothing at all can move until the researcher answers (write the question in STATE.md first):
     {loom} done waiting "<what you need>\""""
 
 RUN_PROMPT = (
-    "You are working on one research thread managed by Loom. In this folder, do the "
-    "single cycle described in the brief below, then stop. Close the cycle with "
-    "`{loom} done` as the brief describes. Nobody is watching, so do not ask questions; "
-    "the brief says what to do when you need the researcher. You may run `{loom} brief` "
-    "or `{loom} check` at any time."
+    "Loom unattended run. Do only the single cycle in the brief below, then stop. "
+    "Nobody is watching—do not ask interactive questions. "
+    "Run `{loom} check` anytime and close the cycle with the exact `done` command in the brief."
 )
 
 NUDGE_PREFIX = (
     "NOTE: The previous attempt ended without closing this cycle with `loom done`. "
-    "Inspect what is already done in this folder, finish the step, update STATE.md, "
-    "and close the cycle with `{loom} done ...` (or `{loom} done waiting \"...\"` if "
-    "nothing can move without the researcher).\n\n"
+    "Inspect what is already done here, finish the step, update STATE.md, and run "
+    "the closing `done` command in the brief below.\n\n"
 )
 
 
@@ -464,11 +441,10 @@ def human(size: float) -> str:
 def ago(stamp: str) -> str:
     if not isinstance(stamp, str) or not stamp:
         return str(stamp or "")
-    try:
-        then = _dt.datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ")
-        minutes = int((_dt.datetime.strptime(now(), "%Y-%m-%dT%H:%M:%SZ") - then).total_seconds() // 60)
-    except ValueError:
+    then, cur = _parse_utc(stamp), _parse_utc(now())
+    if then is None or cur is None:
         return stamp
+    minutes = int((cur - then).total_seconds() // 60)
     if minutes < 1:
         return "just now"
     if minutes < 90:
@@ -559,11 +535,14 @@ def filter_gpus(found: list[dict], gpu_spec: str) -> list[dict]:
     return [gpu for gpu in found if str(gpu["index"]) in allowed]
 
 
-def gpu_lines(found: list[dict]) -> list[str]:
+def gpu_lines(found: list[dict], *, encourage_start: bool = True) -> list[str]:
     lines = []
     for gpu in found:
         if gpu["busy"] < 10:
-            lines.append(f"GPU {gpu['index']}  idle. Start the next experiment on it.")
+            lines.append(
+                f"GPU {gpu['index']}  idle. Start the next experiment on it."
+                if encourage_start else f"GPU {gpu['index']}  idle"
+            )
         else:
             lines.append(f"GPU {gpu['index']}  {gpu['busy']}% busy, "
                          f"{human(gpu['used'])} of {human(gpu['total'])} memory")
@@ -788,24 +767,16 @@ def _validate_config(config: dict) -> None:
     _req_num("resources", "log_max_mb", resources.get("log_max_mb", 5), 0)
     if not isinstance(resources.get("auto_clean_scratch"), bool):
         raise LoomError(f"{CONFIG}: resources.auto_clean_scratch must be true or false")
-    gpu_val = resources.get("gpu", "")
-    if isinstance(gpu_val, bool) or not isinstance(gpu_val, (str, int, list)):
-        raise LoomError(f"{CONFIG}: resources.gpu must be a string, integer, or list of GPU IDs")
-    if isinstance(gpu_val, list) and any(isinstance(x, bool) or not isinstance(x, (str, int)) for x in gpu_val):
-        raise LoomError(f"{CONFIG}: resources.gpu entries must be strings or integers")
-    try:
-        parse_gpu_spec(gpu_val)
-    except _pool.PoolError as exc:
-        raise LoomError(f"{CONFIG}: resources.gpu: {exc}")
-    gpu_pool_val = resources.get("gpu_pool", "")
-    if isinstance(gpu_pool_val, bool) or not isinstance(gpu_pool_val, (str, int, list)):
-        raise LoomError(f"{CONFIG}: resources.gpu_pool must be a string, integer, or list of GPU IDs")
-    if isinstance(gpu_pool_val, list) and any(isinstance(x, bool) or not isinstance(x, (str, int)) for x in gpu_pool_val):
-        raise LoomError(f"{CONFIG}: resources.gpu_pool entries must be strings or integers")
-    try:
-        _pool.parse_gpu_pool_list(gpu_pool_val)
-    except _pool.PoolError as exc:
-        raise LoomError(f"{CONFIG}: resources.gpu_pool: {exc}")
+    for key, parser_fn in (("gpu", parse_gpu_spec), ("gpu_pool", _pool.parse_gpu_pool_list)):
+        val = resources.get(key, "")
+        if isinstance(val, bool) or not isinstance(val, (str, int, list)):
+            raise LoomError(f"{CONFIG}: resources.{key} must be a string, integer, or list of GPU IDs")
+        if isinstance(val, list) and any(isinstance(x, bool) or not isinstance(x, (str, int)) for x in val):
+            raise LoomError(f"{CONFIG}: resources.{key} entries must be strings or integers")
+        try:
+            parser_fn(val)
+        except _pool.PoolError as exc:
+            raise LoomError(f"{CONFIG}: resources.{key}: {exc}")
     scratch_raw = resources.get("scratch", "")
     scratch_rel = _validate_rel_subpath(scratch_raw) if isinstance(scratch_raw, str) else None
     if scratch_rel is None or scratch_rel.parts[0].lower() in _RESERVED_SCRATCH_ROOTS:
@@ -950,29 +921,7 @@ def _format_runner_info(info: dict) -> str:
 
 def running_info(thread: Thread) -> dict | None:
     """Return live runner metadata if a process currently holds this thread's lock."""
-    path = thread.store / "run.lock"
-    if path.is_symlink() or not _safe_is_file(path):
-        return None
-    read_flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(str(path), read_flags)
-        try:
-            os.set_inheritable(fd, False)
-            handle = os.fdopen(fd, "r", encoding="utf-8")
-        except BaseException:
-            os.close(fd)
-            raise
-    except OSError:
-        return None
-    try:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
-    except BlockingIOError:
-        handle.close()
-        return _read_lock_json(path) or {"pid": "?"}
-    else:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-        handle.close()
-        return None
+    return _pool._probe_lock(thread.store / "run.lock", {"pid": "?"})
 
 
 def load_last_run(thread: Thread) -> dict | None:
@@ -1424,23 +1373,17 @@ def _prune_snapshot_cache(thread: Thread, snap: dict) -> None:
     cache_dir = _safe_cache_dir(thread)
     if cache_dir is None:
         return
-    active_shas = {
-        meta.get("sha256")
-        for meta in snap.get("files", {}).values()
-        if isinstance(meta, dict) and isinstance(meta.get("sha256"), str)
-        and _SHA256_RE.fullmatch(meta["sha256"])
-    }
     try:
         base = load_cleanup_baseline(thread)
     except LoomError:
         base = None
-    if base is not None:
-        active_shas.update(
-            meta.get("sha256")
-            for meta in base.get("files", {}).values()
-            if isinstance(meta, dict) and isinstance(meta.get("sha256"), str)
-            and _SHA256_RE.fullmatch(meta["sha256"])
-        )
+    active_shas = {
+        meta["sha256"]
+        for source in (snap, base) if source is not None
+        for meta in source.get("files", {}).values()
+        if isinstance(meta, dict) and isinstance(meta.get("sha256"), str)
+        and _SHA256_RE.fullmatch(meta["sha256"])
+    }
     for cached in cache_dir.glob("*.txt"):
         if cached.stem not in active_shas and (cached.is_symlink() or not cached.is_dir()):
             cached.unlink(missing_ok=True)
@@ -1701,6 +1644,163 @@ def _path_is_excluded_for_commit(rel_path: str, thread: Thread, config: dict) ->
     return False
 
 
+_GIT_OP_MARKERS = (
+    "MERGE_HEAD",
+    "REBASE_HEAD",
+    "rebase-merge",
+    "rebase-apply",
+    "CHERRY_PICK_HEAD",
+    "BISECT_LOG",
+)
+
+
+def _run_git(git_bin: str, cwd: Path, git_args: list[str], *, text: bool = True) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [git_bin, "-C", str(cwd), *git_args],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=text,
+        timeout=30,
+        env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+    )
+
+
+def _resolve_git_repo(git_bin: str, thread: Thread) -> tuple[tuple[Path, Path, Path, Path] | None, str | None]:
+    probe = _run_git(git_bin, thread.root, ["rev-parse", "--show-toplevel", "--git-dir", "--git-common-dir"])
+    if probe.returncode != 0:
+        return None, "thread is not inside a git repository"
+    lines = probe.stdout.splitlines()
+    if len(lines) < 3:
+        return None, "could not resolve git repository directories"
+    toplevel = Path(lines[0]).resolve()
+    raw_git_dir, raw_common = Path(lines[1]), Path(lines[2])
+    git_dir = raw_git_dir if raw_git_dir.is_absolute() else (thread.root / raw_git_dir).resolve()
+    common_dir = raw_common if raw_common.is_absolute() else (thread.root / raw_common).resolve()
+    for marker in _GIT_OP_MARKERS:
+        if (git_dir / marker).exists():
+            return None, f"git operation in progress ({marker})"
+    try:
+        thread_prefix = thread.root.resolve().relative_to(toplevel)
+    except ValueError:
+        return None, "thread path is outside git worktree"
+    return (toplevel, git_dir, common_dir, thread_prefix), None
+
+
+def _git_check_clean_index(git_bin: str, toplevel: Path) -> tuple[bool, bool]:
+    """Return (has_head, is_clean) for the repository index."""
+    has_head = _run_git(git_bin, toplevel, ["rev-parse", "--verify", "HEAD"]).returncode == 0
+    probe = (
+        _run_git(git_bin, toplevel, ["diff", "--cached", "--name-only"])
+        if has_head else _run_git(git_bin, toplevel, ["ls-files", "--stage"])
+    )
+    return has_head, (probe.returncode == 0 and not probe.stdout.strip())
+
+
+def _git_status_entries(git_bin: str, root: Path) -> list[tuple[str, str, str]] | None:
+    status = _run_git(
+        git_bin, root, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--", "."], text=False,
+    )
+    if status.returncode != 0:
+        return None
+    entries: list[tuple[str, str, str]] = []
+    tokens = status.stdout.split(b"\x00")
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        idx += 1
+        if not tok:
+            continue
+        entry = tok.decode("utf-8", errors="surrogateescape")
+        if len(entry) < 4:
+            continue
+        x, y, repo_rel = entry[0], entry[1], entry[3:]
+        if x in ("R", "C") or y in ("R", "C"):
+            idx += 1
+        entries.append((x, y, repo_rel))
+    return entries
+
+
+def _git_stage_and_commit(
+    git_bin: str,
+    toplevel: Path,
+    thread_prefix: Path,
+    stage_repo_paths: list[str],
+    has_head: bool,
+    commit_msg_args: list[str],
+    *,
+    prefix: str,
+) -> tuple[str | None, str | None]:
+    """Stage literal paths, verify thread containment, and commit without hooks/GPG."""
+    staged = False
+
+    def _lit(paths: list[str]) -> list[str]:
+        return [f":(literal){p}" for p in paths]
+
+    def _unstage(paths: list[str]) -> None:
+        if not paths:
+            return
+        lit_paths = _lit(paths)
+        if has_head:
+            res = _run_git(git_bin, toplevel, ["reset", "-q", "--", *lit_paths])
+            if res.returncode != 0:
+                _run_git(git_bin, toplevel, ["reset", "-q"])
+        else:
+            res = _run_git(git_bin, toplevel, ["rm", "--cached", "-r", "--ignore-unmatch", "-q", "--", *lit_paths])
+            if res.returncode != 0:
+                _run_git(git_bin, toplevel, ["read-tree", "--empty"])
+
+    try:
+        add_res = _run_git(git_bin, toplevel, ["add", "--", *_lit(stage_repo_paths)])
+        if add_res.returncode != 0:
+            _unstage(stage_repo_paths)
+            err = clip((add_res.stderr or add_res.stdout).strip(), 120)
+            return None, f"{prefix} skipped: git add failed ({err})"
+        staged = True
+
+        staged_check = _run_git(git_bin, toplevel, ["diff", "--cached", "--name-only", "-z"], text=False)
+        if staged_check.returncode != 0 and not has_head:
+            staged_check = _run_git(git_bin, toplevel, ["ls-files", "--cached", "-z"], text=False)
+        if staged_check.returncode != 0:
+            _unstage(stage_repo_paths)
+            return None, f"{prefix} aborted: could not verify staged paths"
+        staged_paths = [
+            tok.decode("utf-8", errors="surrogateescape")
+            for tok in staged_check.stdout.split(b"\x00")
+            if tok
+        ]
+        if not staged_paths:
+            return None, None
+        if thread_prefix != Path("."):
+            for sp in staged_paths:
+                sp_path = Path(sp)
+                outside = ".." in sp_path.parts or not sp_path.is_relative_to(thread_prefix)
+                if outside:
+                    _unstage(list(dict.fromkeys([*stage_repo_paths, *staged_paths])))
+                    return None, f"{prefix} aborted: staged path outside thread ({sp})"
+
+        commit_cmd = ["-c", "commit.gpgsign=false"]
+        if _run_git(git_bin, toplevel, ["config", "user.name"]).returncode != 0:
+            commit_cmd.extend(["-c", "user.name=Loom"])
+        if _run_git(git_bin, toplevel, ["config", "user.email"]).returncode != 0:
+            commit_cmd.extend(["-c", "user.email=loom@local"])
+        commit_cmd.extend(["commit", "--no-verify", *commit_msg_args])
+        commit_res = _run_git(git_bin, toplevel, commit_cmd)
+        if commit_res.returncode != 0:
+            _unstage(list(dict.fromkeys([*stage_repo_paths, *staged_paths])))
+            err = clip((commit_res.stderr or commit_res.stdout).strip(), 140)
+            return None, f"{prefix} failed: {err}"
+
+        sha_res = _run_git(git_bin, toplevel, ["rev-parse", "--short", "HEAD"])
+        return (sha_res.stdout.strip() if sha_res.returncode == 0 else None), None
+    except (OSError, subprocess.SubprocessError) as exc:
+        if staged and stage_repo_paths:
+            try:
+                _unstage(stage_repo_paths)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        return None, f"{prefix} failed: {clip(str(exc), 140)}"
+
+
 def auto_commit_cycle(
     thread: Thread, config: dict, number: int, kind: str, note: str,
 ) -> tuple[str | None, str | None]:
@@ -1708,95 +1808,28 @@ def auto_commit_cycle(
     git = shutil.which("git")
     if not git:
         return None, "auto_commit skipped: git not found"
-
-    git_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
-
-    def _git(cwd: Path, args: list[str], *, text: bool = True) -> subprocess.CompletedProcess:
-        return subprocess.run(
-            [git, "-C", str(cwd), *args],
-            stdin=subprocess.DEVNULL,
-            capture_output=True, text=text, timeout=30, env=git_env,
-        )
-
     try:
-        probe = _git(thread.root, ["rev-parse", "--show-toplevel", "--git-dir", "--git-common-dir"])
+        ctx, ctx_err = _resolve_git_repo(git, thread)
     except (OSError, subprocess.SubprocessError) as exc:
         return None, f"auto_commit skipped: {exc}"
-    if probe.returncode != 0:
-        return None, "auto_commit skipped: thread is not inside a git repository"
-    lines = probe.stdout.splitlines()
-    if len(lines) < 3:
-        return None, "auto_commit skipped: could not determine git root"
-    toplevel = Path(lines[0]).resolve()
-    raw_git_dir = Path(lines[1])
-    git_dir = raw_git_dir if raw_git_dir.is_absolute() else (thread.root / raw_git_dir).resolve()
-    raw_common_dir = Path(lines[2])
-    common_dir = raw_common_dir if raw_common_dir.is_absolute() else (thread.root / raw_common_dir).resolve()
+    if ctx is None:
+        return None, f"auto_commit skipped: {ctx_err}"
+    toplevel, _git_dir, common_dir, thread_prefix = ctx
 
-    for marker in ("MERGE_HEAD", "REBASE_HEAD", "rebase-merge", "rebase-apply",
-                   "CHERRY_PICK_HEAD", "BISECT_LOG"):
-        if (git_dir / marker).exists():
-            return None, f"auto_commit skipped: git operation in progress ({marker})"
-
-    try:
-        thread_prefix = thread.root.resolve().relative_to(toplevel)
-    except ValueError:
-        return None, "auto_commit skipped: thread path is outside git worktree"
-
-    commit_lock = common_dir / "loom-commit.lock"
-    with _open_lockfile(commit_lock) as lock_handle:
+    with _open_lockfile(common_dir / "loom-commit.lock") as lock_handle:
         fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
-        staged = False
-        has_head = False
-        stage_repo_paths: list[str] = []
-
-        def _lit(paths: list[str]) -> list[str]:
-            return [f":(literal){p}" for p in paths]
-
-        def _unstage(paths: list[str]) -> None:
-            if not paths:
-                return
-            lit_paths = _lit(paths)
-            if has_head:
-                res = _git(toplevel, ["reset", "-q", "--", *lit_paths])
-                if res.returncode != 0:
-                    _git(toplevel, ["reset", "-q"])
-            else:
-                res = _git(toplevel, ["rm", "--cached", "-r", "--ignore-unmatch", "-q", "--", *lit_paths])
-                if res.returncode != 0:
-                    _git(toplevel, ["read-tree", "--empty"])
-
         try:
-            has_head = _git(toplevel, ["rev-parse", "--verify", "HEAD"]).returncode == 0
-            if has_head:
-                cached = _git(toplevel, ["diff", "--cached", "--name-only"])
-                if cached.returncode != 0 or cached.stdout.strip():
-                    return None, "auto_commit skipped: git index has pre-existing staged changes"
-            else:
-                staged_unborn = _git(toplevel, ["ls-files", "--stage"])
-                if staged_unborn.returncode != 0 or staged_unborn.stdout.strip():
-                    return None, "auto_commit skipped: git index has pre-existing staged changes"
-
-            status = _git(thread.root, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--", "."], text=False)
-            if status.returncode != 0:
+            has_head, clean = _git_check_clean_index(git, toplevel)
+            if not clean:
+                return None, "auto_commit skipped: git index has pre-existing staged changes"
+            entries = _git_status_entries(git, thread.root)
+            if entries is None:
                 return None, "auto_commit skipped: git status failed"
 
-            tokens = status.stdout.split(b"\x00")
-            i = 0
-            while i < len(tokens):
-                tok = tokens[i]
-                i += 1
-                if not tok:
-                    continue
-                entry = tok.decode("utf-8", errors="surrogateescape")
-                if len(entry) < 4:
-                    continue
-                x, y, repo_rel = entry[0], entry[1], entry[3:]
-                if x in ("R", "C") or y in ("R", "C"):
-                    i += 1
+            stage_repo_paths: list[str] = []
+            for x, _y, repo_rel in entries:
                 if x not in (" ", "?"):
                     return None, "auto_commit skipped: git index has pre-existing staged changes"
-                # Skip embedded git repositories / untracked submodule directories.
                 if repo_rel.endswith("/") or (toplevel / repo_rel / ".git").exists():
                     continue
                 if thread_prefix == Path("."):
@@ -1811,62 +1844,15 @@ def auto_commit_cycle(
 
             if not stage_repo_paths:
                 if has_head:
-                    head_res = _git(toplevel, ["rev-parse", "--short", "HEAD"])
+                    head_res = _run_git(git, toplevel, ["rev-parse", "--short", "HEAD"])
                     return (head_res.stdout.strip() if head_res.returncode == 0 else None), None
                 return None, None
-
-            add_res = _git(toplevel, ["add", "--", *_lit(stage_repo_paths)])
-            if add_res.returncode != 0:
-                _unstage(stage_repo_paths)
-                return None, f"auto_commit skipped: git add failed ({clip(add_res.stderr.strip(), 120)})"
-            staged = True
-
-            # Verify every staged path falls inside thread_prefix before committing.
-            staged_check = _git(toplevel, ["diff", "--cached", "--name-only", "-z"], text=False)
-            if staged_check.returncode != 0 and not has_head:
-                staged_check = _git(toplevel, ["ls-files", "--cached", "-z"], text=False)
-            if staged_check.returncode != 0:
-                _unstage(stage_repo_paths)
-                return None, "auto_commit aborted: could not verify staged paths"
-            staged_paths = [
-                tok.decode("utf-8", errors="surrogateescape")
-                for tok in staged_check.stdout.split(b"\x00")
-                if tok
-            ]
-            if thread_prefix != Path("."):
-                for sp in staged_paths:
-                    sp_path = Path(sp)
-                    outside = ".." in sp_path.parts
-                    if not outside:
-                        try:
-                            sp_path.relative_to(thread_prefix)
-                        except ValueError:
-                            outside = True
-                    if outside:
-                        _unstage(list(dict.fromkeys([*stage_repo_paths, *staged_paths])))
-                        return None, f"auto_commit aborted: staged path outside thread ({sp})"
-
-            commit_cmd = ["-c", "commit.gpgsign=false"]
-            if _git(toplevel, ["config", "user.name"]).returncode != 0:
-                commit_cmd.extend(["-c", "user.name=Loom"])
-            if _git(toplevel, ["config", "user.email"]).returncode != 0:
-                commit_cmd.extend(["-c", "user.email=loom@local"])
-            commit_cmd.extend(["commit", "--no-verify", "-m", f"loom: cycle {number} ({kind})", "-m", note])
-            commit_res = _git(toplevel, commit_cmd)
-            if commit_res.returncode != 0:
-                _unstage(stage_repo_paths)
-                err = clip((commit_res.stderr or commit_res.stdout).strip(), 140)
-                return None, f"auto_commit failed: {err}"
-
-            sha_res = _git(toplevel, ["rev-parse", "--short", "HEAD"])
-            sha = sha_res.stdout.strip() if sha_res.returncode == 0 else None
-            return sha, None
+            return _git_stage_and_commit(
+                git, toplevel, thread_prefix, stage_repo_paths, has_head,
+                ["-m", f"loom: cycle {number} ({kind})", "-m", note],
+                prefix="auto_commit",
+            )
         except (OSError, subprocess.SubprocessError) as exc:
-            if staged and stage_repo_paths:
-                try:
-                    _unstage(stage_repo_paths)
-                except (OSError, subprocess.SubprocessError):
-                    pass
             return None, f"auto_commit failed: {clip(str(exc), 140)}"
         finally:
             fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
@@ -2013,6 +1999,15 @@ def cycle_mode(thread: Thread, report: dict | None = None) -> str:
     return "work"
 
 
+def is_thread_finished(thread: Thread, report: dict, cycles: list[dict]) -> bool:
+    """Return True iff the thread closed as finished with no new `## Next` step."""
+    return bool(
+        report["finished"]
+        and cycles
+        and (report["next_problem"] or next_step(thread) == cycles[-1].get("next"))
+    )
+
+
 def render_brief(thread: Thread, gpu_override: str | None = None) -> str:
     report, cycles, due = inspect(thread), thread.cycles(), step_back_due(thread)
     config = thread.config()
@@ -2026,13 +2021,25 @@ def render_brief(thread: Thread, gpu_override: str | None = None) -> str:
         return "\n".join(out + ["## Stop", "", report["blocking"][0],
                                 "Do no work on this thread until that is done.", ""])
     problems = report["blocking"] + report["untidy"]
+    is_work = False
     if problems:
-        out += ["## This cycle: clean up", "",
-                CLEANUP_TEXT.format(loom=me(), problems="\n".join(f"- {p}" for p in problems))]
+        heading = (
+            "## This cycle: clean up (disk stop)"
+            if report["disk"] >= report["stop_at"] else "## This cycle: clean up"
+        )
+        out += [heading, "",
+                CLEANUP_TEXT.format(
+                    loom=me(), problems="\n".join(f"- {p}" for p in problems), scratch=scratch,
+                )]
+    elif is_thread_finished(thread, report, cycles):
+        out += ["## This cycle: finished", "", FINISHED_TEXT]
+    elif is_thread_waiting(thread, cycles):
+        out += ["## This cycle: waiting on the researcher", "", WAITING_TEXT]
     elif due:
         out += ["## This cycle: step back", "", f"A step back is due: {due}.", "",
                 STEPBACK_TEXT.format(loom=me())]
     else:
+        is_work = True
         out += ["## This cycle: one step of work", "", WORK_TEXT.format(loom=me(), scratch=scratch)]
     out += ["", "## Charter (fixed; you do not edit it)", ""]
     for name in CHARTER_SECTIONS:
@@ -2048,7 +2055,7 @@ def render_brief(thread: Thread, gpu_override: str | None = None) -> str:
     if verify_cmd:
         vc = verify_cmd if isinstance(verify_cmd, str) else " ".join(verify_cmd)
         out.append(f"- Finish gate: `{vc}`")
-    out += [f"- {line}" for line in gpu_lines(filter_gpus(gpus(), gpu_spec))]
+    out += [f"- {line}" for line in gpu_lines(filter_gpus(gpus(), gpu_spec), encourage_start=is_work)]
     for cycle in cycles[-5:]:
         via = f" [{cycle['agent']}]" if cycle.get("agent") else ""
         diff_str = format_diff(cycle.get("diff"))
@@ -2062,7 +2069,7 @@ def render_brief(thread: Thread, gpu_override: str | None = None) -> str:
 
 def build_run_prompt(thread: Thread, *, nudge: bool = False, gpu_override: str | None = None) -> str:
     loom_cmd = me()
-    prefix = NUDGE_PREFIX.format(loom=loom_cmd) if nudge else ""
+    prefix = NUDGE_PREFIX if nudge else ""
     return prefix + RUN_PROMPT.format(loom=loom_cmd) + "\n\n" + render_brief(thread, gpu_override)
 
 
@@ -3044,25 +3051,15 @@ def _cmd_run_dry_run(
         print(f"Agent    {role:<8} {chain}")
 
     pool_dir = _pool.default_pool_dir(thread.root)
-    if gpu_pool_obj is not None:
-        leases = _pool.pool_status(pool_dir, gpu_pool_obj.gpu_ids)
-        free_cnt = sum(1 for h in leases.values() if h is None)
-        lease_parts = [
-            f"{gid}:{(h.get('thread') or 'busy') if h else 'free'}"
-            for gid, h in leases.items()
-        ]
-        print(
-            f"GPU      {gpu_spec} from [{','.join(gpu_pool_obj.gpu_ids)}] "
-            f"({free_cnt}/{len(gpu_pool_obj.gpu_ids)} free; {', '.join(lease_parts)})"
-        )
-    elif is_static_gpu:
-        static_ids = _pool.parse_gpu_pool_list(gpu_spec)
-        leases = _pool.pool_status(pool_dir, static_ids)
-        lease_parts = [
-            f"{gid}:{(h.get('thread') or 'busy') if h else 'free'}"
-            for gid, h in leases.items()
-        ]
-        print(f"GPU      static {gpu_spec} ({', '.join(lease_parts)})")
+    if gpu_pool_obj is not None or is_static_gpu:
+        ids = gpu_pool_obj.gpu_ids if gpu_pool_obj is not None else _pool.parse_gpu_pool_list(gpu_spec)
+        leases = _pool.pool_status(pool_dir, ids)
+        lease_parts = [f"{gid}:{(h.get('thread') or 'busy') if h else 'free'}" for gid, h in leases.items()]
+        if gpu_pool_obj is not None:
+            free_cnt = sum(1 for h in leases.values() if h is None)
+            print(f"GPU      {gpu_spec} from [{','.join(ids)}] ({free_cnt}/{len(ids)} free; {', '.join(lease_parts)})")
+        else:
+            print(f"GPU      static {gpu_spec} ({', '.join(lease_parts)})")
     elif gpu_spec.lower() == "none":
         print("GPU      none (CPU only)")
     else:
@@ -3076,8 +3073,7 @@ def _cmd_run_dry_run(
     blockers: list[str] = []
     if report["sealed"] != "sealed":
         blockers.append(report["blocking"][0])
-    if report["finished"] and cycles \
-            and (report["next_problem"] or next_step(thread) == cycles[-1].get("next")):
+    if is_thread_finished(thread, report, cycles):
         blockers.append("thread is already finished (unchanged ## Next)")
     if report["disk"] >= report["stop_at"] and not config["resources"].get("auto_clean_scratch"):
         blockers.append(f"disk is {report['disk']}% full (stop mark {report['stop_at']}%)")
@@ -3156,11 +3152,21 @@ def cmd_run(args) -> int:
     except OSError:
         stale_stop_sig = None
     lock = ThreadLock(thread)
-    initial_lock_meta = {"pid": os.getpid(), "agent": initial_specs[0].label,
-                         "started": run_started, "state": "starting",
-                         "cycle": last_known_cycles_n + 1,
-                         "gpu": "" if pool_count > 0 else gpu_spec,
-                         "gpu_mode": "pool" if pool_count > 0 else ("static" if is_static_gpu else "")}
+    def _stop_msg(why: str) -> str:
+        return "stopped: .loom/STOP is present." if why == "stop" else f"stopped: {args.hours:g} hours are up."
+
+    def _lock_meta(state: str, agent: str, cycle_n: int, *, gpu: str, gpu_mode: str, **extra) -> dict:
+        return {
+            "pid": os.getpid(), "agent": agent, "started": run_started,
+            "state": state, "cycle": cycle_n, "gpu": gpu, "gpu_mode": gpu_mode, **extra,
+        }
+
+    default_gpu = "" if pool_count > 0 else gpu_spec
+    default_gpu_mode = "pool" if pool_count > 0 else ("static" if is_static_gpu else "")
+    initial_lock_meta = _lock_meta(
+        "starting", initial_specs[0].label, last_known_cycles_n + 1,
+        gpu=default_gpu, gpu_mode=default_gpu_mode,
+    )
     lock.acquire(initial_lock_meta)
 
     static_lease = None
@@ -3231,14 +3237,13 @@ def cmd_run(args) -> int:
                 return finish(1, "stopped: " + report["blocking"][0])
             cycles = thread.cycles()
             last_known_cycles_n = len(cycles)
-            if report["finished"] and cycles \
-                    and (report["next_problem"] or next_step(thread) == cycles[-1].get("next")):
+            if is_thread_finished(thread, report, cycles):
                 return finish(
                     0,
                     'stopped: the thread is already finished. Edit CHARTER.md and run `loom seal`, '
                     'or set a new "## Next" in STATE.md, to continue.',
                 )
-            if report["disk"] >= report["stop_at"]:
+            if report["disk"] >= report["stop_at"] or report["thread_quota_problem"]:
                 scratch_dir = _safe_scratch_dir(thread, config)
                 if config["resources"].get("auto_clean_scratch") and scratch_dir is not None:
                     freed = clean_scratch(thread)
@@ -3246,18 +3251,9 @@ def cmd_run(args) -> int:
                         say(f"auto-cleaned {config['resources']['scratch']}/ ({human(freed)} freed).")
                         report = inspect(thread)
                 if report["disk"] >= report["stop_at"]:
-                    extra = ""
-                    if scratch_dir is not None:
-                        sz = folder_size(scratch_dir)
-                        if sz:
-                            extra = f" ({config['resources']['scratch']}/ holds {human(sz)}.)"
+                    sz = folder_size(scratch_dir) if scratch_dir is not None else 0
+                    extra = f" ({config['resources']['scratch']}/ holds {human(sz)}.)" if sz else ""
                     return finish(1, f"stopped: the disk is {report['disk']}% full. Free space, then run again.{extra}")
-            if report["thread_quota_problem"] and config["resources"].get("auto_clean_scratch"):
-                if _safe_scratch_dir(thread, config) is not None:
-                    freed = clean_scratch(thread)
-                    if freed:
-                        say(f"auto-cleaned {config['resources']['scratch']}/ ({human(freed)} freed).")
-                        report = inspect(thread)
             if hours_deadline is not None and time.monotonic() >= hours_deadline:
                 return finish(0, f"stopped: {args.hours:g} hours are up.")
 
@@ -3273,17 +3269,12 @@ def cmd_run(args) -> int:
             def _wait_cooldown(soonest_spec, min_rem: float, label_prefix: str) -> str | None:
                 nonlocal last_agent_label
                 last_agent_label = soonest_spec.label
-                lock.update({
-                    "pid": os.getpid(),
-                    "agent": soonest_spec.label,
-                    "started": run_started,
-                    "state": "cooldown",
-                    "cooldown_provider": soonest_spec.label,
-                    "cooldown_until": round(time.time() + min_rem, 3),
-                    "cycle": before + 1,
-                    "gpu": "" if pool_count > 0 else gpu_spec,
-                    "gpu_mode": "pool" if pool_count > 0 else ("static" if is_static_gpu else ""),
-                })
+                lock.update(_lock_meta(
+                    "cooldown", soonest_spec.label, before + 1,
+                    gpu=default_gpu, gpu_mode=default_gpu_mode,
+                    cooldown_provider=soonest_spec.label,
+                    cooldown_until=round(time.time() + min_rem, 3),
+                ))
                 say(f"cycle {before + 1}: {label_prefix}; waiting "
                     f"{int(math.ceil(min_rem))}s for {soonest_spec.label}...")
                 jitter = random.uniform(0.05, min(2.0, max(0.1, min_rem * 0.1)))
@@ -3297,25 +3288,16 @@ def cmd_run(args) -> int:
                 if not (cooldown_checks and all(rem > 0 for _, rem, _ in cooldown_checks)):
                     break
                 soonest_spec, min_rem, _ = min(cooldown_checks, key=lambda item: item[1])
-                why_stop = _wait_cooldown(soonest_spec, min_rem, "all providers are in cooldown")
-                if why_stop == "stop":
-                    return finish(0, "stopped: .loom/STOP is present.")
-                if why_stop == "hours":
-                    return finish(0, f"stopped: {args.hours:g} hours are up.")
+                if why_stop := _wait_cooldown(soonest_spec, min_rem, "all providers are in cooldown"):
+                    return finish(0, _stop_msg(why_stop))
 
             lease = None
             if gpu_pool_obj is not None:
                 if mode == "work":
                     def _on_gpu_wait():
-                        lock.update({
-                            "pid": os.getpid(),
-                            "agent": specs[0].label,
-                            "started": run_started,
-                            "state": "wait_gpu",
-                            "cycle": before + 1,
-                            "gpu": "",
-                            "gpu_mode": "pool:waiting",
-                        })
+                        lock.update(_lock_meta(
+                            "wait_gpu", specs[0].label, before + 1, gpu="", gpu_mode="pool:waiting",
+                        ))
                         say(f"cycle {before + 1}: waiting for {pool_count} free GPU(s) from pool "
                             f"[{','.join(gpu_pool_obj.gpu_ids)}]...")
 
@@ -3330,9 +3312,7 @@ def cmd_run(args) -> int:
                         on_wait=_on_gpu_wait,
                     )
                     if lease is None:
-                        if stop_file.exists():
-                            return finish(0, "stopped: .loom/STOP is present.")
-                        return finish(0, f"stopped: {args.hours:g} hours are up.")
+                        return finish(0, _stop_msg("stop" if stop_file.exists() else "hours"))
                     cycle_gpu = lease.spec
                     gpu_mode = "pool"
                 else:
@@ -3392,16 +3372,10 @@ def cmd_run(args) -> int:
                     else:
                         env.pop("LOOM_CYCLE_GPU", None)
 
-                    lock.update({
-                        "pid": os.getpid(),
-                        "agent": spec.label,
-                        "started": run_started,
-                        "state": "running",
-                        "cycle_started": now(),
-                        "cycle": before + 1,
-                        "gpu": cycle_gpu,
-                        "gpu_mode": gpu_mode,
-                    })
+                    lock.update(_lock_meta(
+                        "running", spec.label, before + 1,
+                        gpu=cycle_gpu, gpu_mode=gpu_mode, cycle_started=now(),
+                    ))
                     gpu_tag = f", gpu {cycle_gpu} [pool]" if gpu_mode == "pool" else ""
                     say(f"cycle {before + 1}: starting {spec.label}"
                         + (f" ({mode})" if mode != "work" else "") + gpu_tag)
@@ -3477,11 +3451,8 @@ def cmd_run(args) -> int:
                 active_rem = [(s, r) for s, r in active_rem if r > 0]
                 if active_rem:
                     soonest_spec, min_rem = min(active_rem, key=lambda item: item[1])
-                    why_stop = _wait_cooldown(soonest_spec, min_rem, "all available providers are in cooldown")
-                    if why_stop == "stop":
-                        return finish(0, "stopped: .loom/STOP is present.")
-                    if why_stop == "hours":
-                        return finish(0, f"stopped: {args.hours:g} hours are up.")
+                    if why_stop := _wait_cooldown(soonest_spec, min_rem, "all available providers are in cooldown"):
+                        return finish(0, _stop_msg(why_stop))
                 continue
 
             attempts += 1
@@ -3496,11 +3467,8 @@ def cmd_run(args) -> int:
                         "Run `loom brief` yourself to see what it was asked to do.",
                     )
             if args.pause > 0:
-                why_stop = _sleep_interruptible(args.pause, stop_file, hours_deadline)
-                if why_stop == "stop":
-                    return finish(0, "stopped: .loom/STOP is present.")
-                if why_stop == "hours":
-                    return finish(0, f"stopped: {args.hours:g} hours are up.")
+                if why_stop := _sleep_interruptible(args.pause, stop_file, hours_deadline):
+                    return finish(0, _stop_msg(why_stop))
         if closed_in_run == 0:
             return finish(1, f"stopped: {args.max_cycles} attempt(s) ended without closing a cycle.")
         if unclosed > 0:
@@ -3600,8 +3568,7 @@ def cmd_up(args) -> int:
                 continue
             report = inspect(thread)
             cycles = thread.cycles()
-            if report["finished"] and cycles \
-                    and (report["next_problem"] or next_step(thread) == cycles[-1].get("next")):
+            if is_thread_finished(thread, report, cycles):
                 print(f"{thread.root.name}: skipped (already finished)")
                 skipped += 1
                 continue
@@ -3976,29 +3943,33 @@ def main(argv=None) -> int:
     command.add_argument("folders", nargs="*", help="threads, or folders that contain threads")
     command.set_defaults(func=cmd_stop)
 
-    command = sub.add_parser("run", parents=[home_parent],
-                             help="run cycle after cycle with any agent, API, or app")
-    command.add_argument("--agent", metavar="SPEC",
-                         help="preset, model@provider, alias, or comma-separated fallback list "
+    def _add_run_args(cmd, *, is_up: bool = False) -> None:
+        cmd.add_argument("--agent", metavar="SPEC",
+                         help="agent spec override for started threads" if is_up else
+                              "preset, model@provider, alias, or comma-separated fallback list "
                               "(claude, codex, agy, grok, dsh, deepseek, xai, openai, gemini, "
                               "anthropic, api, app)")
-    command.add_argument("--stepback-agent", metavar="SPEC",
-                         help="optional agent override used specifically for step-back cycles")
-    command.add_argument("--cleanup-agent", metavar="SPEC",
-                         help="optional agent override used specifically for clean-up cycles")
-    command.add_argument("--gpu", metavar="IDS",
-                         help="pin GPU(s) (0, 0,1, none) or lease dynamically from pool (pool, pool:2)")
-    command.add_argument("--gpu-pool", metavar="IDS",
+        cmd.add_argument("--stepback-agent", metavar="SPEC",
+                         help="agent override for step-back cycles")
+        cmd.add_argument("--cleanup-agent", metavar="SPEC",
+                         help="agent override for clean-up cycles")
+        cmd.add_argument("--gpu", metavar="IDS",
+                         help="pin GPU(s) (0, 0,1, none) or lease dynamically (auto, pool, pool:2)")
+        cmd.add_argument("--gpu-pool", metavar="IDS",
                          help="candidate GPU IDs for dynamic pool leasing (e.g. 0,1,2,3)")
-    command.add_argument("--gpu-wait", type=float, metavar="S",
-                         help="max seconds to wait for a free pooled GPU (0 = wait until free or stopped)")
-    command.add_argument("--max-cycles", type=int, default=20, metavar="N",
+        cmd.add_argument("--gpu-wait", type=float, metavar="S",
+                         help="max seconds to wait for a free pooled GPU (0 = wait)")
+        cmd.add_argument("--max-cycles", type=int, default=20, metavar="N",
                          help="stop after N cycles (default 20)")
-    command.add_argument("--hours", type=float, metavar="H", help="stop after H hours")
-    command.add_argument("--pause", type=float, default=5, metavar="S",
+        cmd.add_argument("--hours", type=float, metavar="H", help="stop after H hours")
+        cmd.add_argument("--pause", type=float, default=5, metavar="S",
                          help="seconds between cycles (default 5)")
-    command.add_argument("--timeout", type=float, metavar="S",
+        cmd.add_argument("--timeout", type=float, metavar="S",
                          help="max seconds per cycle attempt (default from loom.toml; 0 = unlimited)")
+
+    command = sub.add_parser("run", parents=[home_parent],
+                             help="run cycle after cycle with any agent, API, or app")
+    _add_run_args(command)
     command.add_argument("--bg", action="store_true",
                          help="run in the background and log output to .loom/run.log")
     command.add_argument("--dry-run", action="store_true",
@@ -4010,24 +3981,9 @@ def main(argv=None) -> int:
 
     command = sub.add_parser("up", parents=[home_parent],
                              help="start all runnable threads in the background")
-    command.add_argument("--agent", metavar="SPEC", help="agent spec override for started threads")
-    command.add_argument("--stepback-agent", metavar="SPEC", help="step-back agent override")
-    command.add_argument("--cleanup-agent", metavar="SPEC", help="clean-up agent override")
-    command.add_argument("--gpu", metavar="IDS",
-                         help="GPU spec for started threads (e.g. auto, pool, pool:2, none)")
-    command.add_argument("--gpu-pool", metavar="IDS",
-                         help="shared GPU pool IDs (e.g. 0,1,2,3; defaults unset thread GPUs to pool)")
-    command.add_argument("--gpu-wait", type=float, metavar="S",
-                         help="max seconds to wait for a free pooled GPU (0 = wait)")
+    _add_run_args(command, is_up=True)
     command.add_argument("--max-parallel", type=int, default=0, metavar="K",
                          help="max concurrently running threads across portfolio (0 = unlimited)")
-    command.add_argument("--max-cycles", type=int, default=20, metavar="N",
-                         help="stop each thread after N cycles (default 20)")
-    command.add_argument("--hours", type=float, metavar="H", help="stop after H hours")
-    command.add_argument("--pause", type=float, default=5, metavar="S",
-                         help="seconds between cycles (default 5)")
-    command.add_argument("--timeout", type=float, metavar="S",
-                         help="max seconds per cycle attempt")
     command.add_argument("--dry-run", action="store_true",
                          help="show which threads would start or be skipped without launching")
     command.add_argument("folders", nargs="*", help="threads, or folders that contain threads")

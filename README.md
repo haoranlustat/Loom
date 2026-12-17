@@ -119,7 +119,7 @@ loom run --agent codex           # Codex CLI (or o3@codex)
 loom run --agent agy             # Antigravity CLI (--mode accept-edits)
 loom run --agent grok            # Grok Build CLI
 loom run --agent dsh             # DeepSeek Harness CLI
-loom run --agent deepseek        # direct API with line-range read_file, edit_file, retries, reasoning max_completion_tokens & token/cache telemetry (also: xai, openai, gemini, anthropic, api)
+loom run --agent deepseek        # direct API with file & shell tools (also: xai, openai, gemini, anthropic, api)
 loom run --agent app             # interactive handoff for Claude Code App / Antigravity / Web
 loom run --dry-run --agent claude  # read-only pre-flight check (seal, budget, agents, GPUs)
 ```
@@ -132,12 +132,11 @@ loom run --agent sonnet@claude,codex,deepseek --stepback-agent opus@claude
 loom run -- claude -p --dangerously-skip-permissions   # custom headless command
 ```
 
-Each thread holds its own lock (`.loom/run.lock`), its own `scratch/`, and either
-a pinned GPU (`--gpu 0`) or a dynamic lease from a shared OS-`flock` GPU pool
-(`--gpu pool` / `--gpu-pool 0,1,2,3`), so ten threads can share four GPUs with
-zero OOM collisions and no scheduler daemon. Rate-limited providers enter a shared
-cooldown pool (`~/.loom/cooldown.json`) so sibling threads skip straight to the
-next fallback:
+Each thread holds its own lock, its own `scratch/`, and either a pinned GPU
+(`--gpu 0`) or a dynamic lease from a shared GPU pool (`--gpu pool` /
+`--gpu-pool 0,1,2,3`), so ten threads can share four GPUs without OOM collisions
+or a scheduler daemon. Rate-limited providers enter a shared cooldown so sibling
+threads skip straight to the next fallback:
 
 ```bash
 loom up ~/research --agent sonnet@claude,codex,deepseek --gpu-pool 0,1,2,3
@@ -145,14 +144,12 @@ loom watch ~/research            # live dashboard: threads, GPU leases, cooldown
 loom stop ~/research             # stop running or GPU-waiting threads cleanly
 ```
 
-Every cycle is diff-checked without requiring git: `loom.toml` is strictly validated
-against typos on `loom seal`, `stepback` rejects code edits, `cleanup` verifies
-measurable reduction, `loom.toml` accepts optional `verify_cmd` (finish gate) and
-`auto_commit = true` (per-cycle git checkpointing), strict thread-root containment
-blocks symlink/`..` escapes across `loom`, `install.sh`, and direct-API tools, and
-interactive Claude Code, Codex, or Antigravity sessions share the same canonical
-`hooks.check_shell_command` sealed-file, shell/git, and cycle guards via
-`loom hooks install` (or `--client codex` / `--client antigravity`).
+Every cycle is checked without requiring git: `loom seal` validates `loom.toml`
+before anything runs, `stepback` rejects code edits, `cleanup` requires measurable
+reduction, and optional `verify_cmd` and `auto_commit = true` add a finish gate and
+per-cycle git checkpoints. For interactive sessions, `loom hooks install` (plus
+`--client codex` or `--client antigravity`) enforces the same sealed-file, workspace,
+and cycle guards live.
 
 Every run stops by itself after 20 cycles (`--max-cycles`, `--hours`, `--timeout`),
 when the thread is finished or waiting on you, when the disk reaches its stop mark,
@@ -161,16 +158,16 @@ or when you run `loom stop`.
 **4. Look in** whenever you like.
 
 ```bash
-loom watch ~/research          # live portfolio view (or --once / --json)
-loom threads ~/research        # live status, goal, last cycle, next step, asks
-loom report ~/research         # portfolio metrics table: cycles, GPU-s, tokens (--json / --csv)
-loom answer "Use lr=1e-4"      # record researcher decision and unblock a waiting thread
+loom watch ~/research          # live portfolio view (--once / --json)
+loom threads ~/research        # status, goal, last cycle, next step, asks
+loom report ~/research         # portfolio metrics table (--json / --csv)
+loom answer "Use lr=1e-4"      # record a decision and unblock a waiting thread
 loom history                   # chronological cycle timeline (alias: loom log)
-loom rollback 3 --dry-run      # thread-scoped checkpoint restore from cycle 3
-loom doctor                    # check Python, git, GPUs, CLIs/APIs, Claude/Codex/Antigravity hooks, seal
-loom check --verify --json     # run sealed verify_cmd read-only (optional --json)
-loom status --json             # disk, GPUs, GPU pool leases, ready agents, cooldowns (--json)
-loom stop ~/research           # stop running threads cleanly after their current cycle
+loom rollback 3 --dry-run      # restore thread files to cycle 3
+loom doctor                    # check environment, GPUs, agents, hooks, and seal
+loom check --verify --json     # check seal, budget, disk, and finish gate
+loom status --json             # disk, GPUs, pool leases, ready agents, cooldowns
+loom stop ~/research           # stop running threads cleanly after this cycle
 ```
 
 To watch a whole thread run in one second, with a stand-in for the agent, try the

@@ -31,7 +31,6 @@ import shlex
 import stat
 import sys
 import tempfile
-import threading
 from pathlib import Path
 
 MAX_HOOK_SESSIONS = 16
@@ -2195,24 +2194,26 @@ def _workspace_paths(payload: dict) -> list[Path]:
 def _resolve_cwd_and_root(payload: dict) -> tuple[Path, Path | None]:
     raw_cwd = payload.get("cwd")
     ws_paths = _workspace_paths(payload)
-    if isinstance(raw_cwd, str) and raw_cwd.strip() and "\x00" not in raw_cwd:
-        if (cwd := _resolve_path(raw_cwd.strip(), Path.cwd())[0]) is not None:
-            if (root := _find_thread_root(cwd)) is not None:
-                return cwd, root
-            for ws in ws_paths:
-                try:
-                    if ws.exists() and (ws_root := _find_thread_root(ws)) is not None:
-                        return cwd, ws_root
-                except OSError:
-                    continue
-            return cwd, None
-    if ws_paths:
+
+    def _first_ws_root() -> tuple[Path, Path] | None:
         for ws in ws_paths:
             try:
                 if ws.exists() and (ws_root := _find_thread_root(ws)) is not None:
                     return ws, ws_root
             except OSError:
                 continue
+        return None
+
+    if isinstance(raw_cwd, str) and raw_cwd.strip() and "\x00" not in raw_cwd:
+        if (cwd := _resolve_path(raw_cwd.strip(), Path.cwd())[0]) is not None:
+            if (root := _find_thread_root(cwd)) is not None:
+                return cwd, root
+            if (found := _first_ws_root()) is not None:
+                return cwd, found[1]
+            return cwd, None
+    if ws_paths:
+        if (found := _first_ws_root()) is not None:
+            return found
         return next((ws for ws in ws_paths if ws.exists()), ws_paths[0]), None
     cwd = Path(os.getcwd()).expanduser().resolve()
     return cwd, _find_thread_root(cwd)
@@ -2356,29 +2357,29 @@ def _extract_shell_cwd(tool_input: dict, default_cwd: Path) -> tuple[Path, str |
     return default_cwd, None
 
 
-def _load_loom_module():
-    path = Path(__file__).resolve().parent / "loom.py"
-    if (existing := sys.modules.get("_loom_core_for_hooks")) is not None:
+def _load_sibling(name: str, cache_key: str):
+    if (existing := sys.modules.get(cache_key)) is not None:
         return existing
-    spec = importlib.util.spec_from_file_location("_loom_core_for_hooks", path)
+    path = Path(__file__).resolve().parent / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(cache_key, path)
     if spec is None or spec.loader is None:
-        raise HookError(f"missing loom.py beside hooks.py: {path}")
+        raise HookError(f"missing {name}.py beside hooks.py: {path}")
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
 
 
+def _load_loom_module():
+    return _load_sibling("loom", "_loom_core_for_hooks")
+
+
+def _load_pool_module():
+    return _load_sibling("pool", "_loom_pool")
+
+
 def _open_hook_lock(store: Path):
-    lock_path = store / "hook_session.lock"
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0), 0o666)
-    try:
-        os.set_inheritable(fd, False)
-        return os.fdopen(fd, "r+", encoding="utf-8")
-    except BaseException:
-        os.close(fd)
-        raise
+    return _load_pool_module()._open_lockfile(store / "hook_session.lock")
 
 
 def _load_hook_sessions(store: Path) -> dict:
@@ -2868,18 +2869,7 @@ def _read_settings(path: Path) -> dict:
 
 
 def _atomic_write_json(path: Path, data: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
-    try:
-        with tmp.open("w", encoding="utf-8") as handle:
-            json.dump(data, handle, indent=2, ensure_ascii=False)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp, path)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
+    _load_pool_module()._atomic_write_json(path, data)
 
 
 def _install_hooks_envelope(settings_path: Path, new_hooks: dict) -> Path:

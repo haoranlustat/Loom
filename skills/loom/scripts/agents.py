@@ -218,56 +218,32 @@ def _cooldown_lock_path(path: Path) -> Path:
     return lock_path
 
 
-def _open_lockfile(path: Path):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    flags = (
-        os.O_RDWR | os.O_CREAT
-        | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
-    )
-    fd = os.open(str(path), flags, 0o666)
-    try:
-        os.set_inheritable(fd, False)
-        return os.fdopen(fd, "r+", encoding="utf-8")
-    except BaseException:
-        os.close(fd)
-        raise
+def _load_sibling(name: str, *, required_attr: str = ""):
+    mod_name = f"_loom_{name}"
+    existing = sys.modules.get(mod_name)
+    if existing is not None and (not required_attr or hasattr(existing, required_attr)):
+        return existing
+    path = Path(__file__).resolve().parent / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(mod_name, path)
+    if spec is None or spec.loader is None:
+        raise AgentError(f"missing {name} module: {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
 
 
-def _atomic_write_bytes(path: Path, data: bytes, *, mode: int | None = None) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0)
-    tmp = path.parent / f".{path.name}.{os.getpid()}.{threading.get_ident()}.{os.urandom(4).hex()}.tmp"
-    fd = os.open(str(tmp), flags, 0o666)
-    try:
-        os.set_inheritable(fd, False)
-        with os.fdopen(fd, "wb") as handle:
-            fd = -1
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-        if mode is not None:
-            os.chmod(tmp, mode)
-        os.replace(tmp, path)
-    except BaseException:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        tmp.unlink(missing_ok=True)
-        raise
-
-
-def _atomic_write_json(path: Path, data: dict) -> None:
-    payload = (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
-    _atomic_write_bytes(path, payload)
+_pool = _load_sibling("pool", required_attr="_open_lockfile")
+_open_lockfile = _pool._open_lockfile
+_atomic_write_bytes = _pool._atomic_write_bytes
+_atomic_write_json = _pool._atomic_write_json
 
 
 def _read_cooldown_entries(path: Path) -> dict[str, dict]:
     if not path.is_file():
         return {}
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
         if not isinstance(raw, dict):
             return {}
         entries = raw.get("entries") if isinstance(raw.get("entries"), dict) else raw
@@ -1060,6 +1036,15 @@ def _run_subprocess_tee(
             except (OSError, ValueError):
                 pass
 
+    def _emit(text: str) -> None:
+        if text:
+            tail_buf[0] = (tail_buf[0] + text)[-MAX_CLI_TAIL_CHARS:]
+            try:
+                out_stream.write(text)
+                out_stream.flush()
+            except (OSError, ValueError):
+                pass
+
     def _drain_stdout() -> None:
         assert proc.stdout is not None
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
@@ -1072,22 +1057,8 @@ def _run_subprocess_tee(
                     break
                 if not chunk:
                     break
-                text = decoder.decode(chunk)
-                if text:
-                    tail_buf[0] = (tail_buf[0] + text)[-MAX_CLI_TAIL_CHARS:]
-                    try:
-                        out_stream.write(text)
-                        out_stream.flush()
-                    except (OSError, ValueError):
-                        pass
-            rest = decoder.decode(b"", final=True)
-            if rest:
-                tail_buf[0] = (tail_buf[0] + rest)[-MAX_CLI_TAIL_CHARS:]
-                try:
-                    out_stream.write(rest)
-                    out_stream.flush()
-                except (OSError, ValueError):
-                    pass
+                _emit(decoder.decode(chunk))
+            _emit(decoder.decode(b"", final=True))
         finally:
             try:
                 proc.stdout.close()
@@ -1278,19 +1249,7 @@ def _posix_shell() -> str:
 
 
 def _same_inode_as_protected(target: Path, root: Path) -> str | None:
-    try:
-        target_st = target.stat()
-    except OSError:
-        return None
-    target_key = (target_st.st_dev, target_st.st_ino)
-    for name in ("CHARTER.md", "loom.toml"):
-        try:
-            prot_st = (root / name).stat()
-        except OSError:
-            continue
-        if target_key == (prot_st.st_dev, prot_st.st_ino):
-            return name
-    return None
+    return _load_hooks_module()._same_inode_as_sealed(target, root)
 
 
 def _is_protected_rel(target: Path, root_resolved: Path) -> str | None:
@@ -1320,21 +1279,9 @@ _HOOKS_MOD = None
 def _load_hooks_module():
     """Lazily load sibling `hooks.py` (single source of truth for shell guards)."""
     global _HOOKS_MOD
-    if _HOOKS_MOD is not None:
-        return _HOOKS_MOD
-    existing = sys.modules.get("_loom_hooks")
-    if existing is not None and hasattr(existing, "check_shell_command"):
-        _HOOKS_MOD = existing
-        return _HOOKS_MOD
-    path = Path(__file__).resolve().parent / "hooks.py"
-    spec = importlib.util.spec_from_file_location("_loom_hooks", path)
-    if spec is None or spec.loader is None:
-        raise AgentError(f"missing hooks module: {path}")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    _HOOKS_MOD = module
-    return module
+    if _HOOKS_MOD is None:
+        _HOOKS_MOD = _load_sibling("hooks", required_attr="check_shell_command")
+    return _HOOKS_MOD
 
 
 def _safe_stepback_scratch(root_resolved: Path, env: dict[str, str]) -> Path | None:
@@ -1418,16 +1365,10 @@ def _exec_tool(name: str, args: dict, cwd: Path, env: dict[str, str],
                cmd_timeout: float, *, track_pgids: list[int] | None = None) -> str:
     try:
         if name == "read_file":
-            start_line = args.get("start_line")
-            end_line = args.get("end_line")
-            if start_line is not None and (
-                isinstance(start_line, bool) or not isinstance(start_line, int) or start_line <= 0
-            ):
-                return "error: start_line must be a positive integer"
-            if end_line is not None and (
-                isinstance(end_line, bool) or not isinstance(end_line, int) or end_line <= 0
-            ):
-                return "error: end_line must be a positive integer"
+            start_line, end_line = args.get("start_line"), args.get("end_line")
+            for arg_name, val in (("start_line", start_line), ("end_line", end_line)):
+                if val is not None and (isinstance(val, bool) or not isinstance(val, int) or val <= 0):
+                    return f"error: {arg_name} must be a positive integer"
             if start_line is not None and end_line is not None and end_line < start_line:
                 return "error: end_line must be >= start_line"
             target = _safe_path(cwd, args.get("path", ""))
@@ -1769,6 +1710,52 @@ def _uses_max_completion_tokens(spec: AgentSpec) -> bool:
     return bool(OPENAI_COMPLETION_TOKENS_MODEL_RE.match(model))
 
 
+def _init_api_tool_env(env: dict[str, str]) -> dict[str, str]:
+    tool_env = dict(env)
+    tool_env.pop("LOOM_CYCLE_TOKENS_IN", None)
+    tool_env.pop("LOOM_CYCLE_TOKENS_OUT", None)
+    return tool_env
+
+
+def _sync_token_env(tool_env: dict[str, str], totals: list[int | None]) -> None:
+    if totals[0] is not None:
+        tool_env["LOOM_CYCLE_TOKENS_IN"] = str(totals[0])
+    if totals[1] is not None:
+        tool_env["LOOM_CYCLE_TOKENS_OUT"] = str(totals[1])
+
+
+def _post_api_dict(
+    url: str,
+    payload: dict,
+    headers: dict[str, str],
+    timeout: float,
+    in_keys: str | tuple[str, ...],
+    out_key: str,
+    totals: list[int | None],
+) -> dict:
+    data = _http_post_json(url, payload, headers, timeout)
+    if not isinstance(data, dict):
+        raise AgentError(f"invalid API response: expected JSON object, got {type(data).__name__}")
+    if data.get("error"):
+        raise AgentError(str(data["error"])[:240])
+    _accumulate_usage(data.get("usage"), in_keys, out_key, totals)
+    return data
+
+
+def _api_error_result(spec: AgentSpec, exc: Exception, totals: list[int | None]) -> RunResult:
+    if isinstance(exc, RateLimitError):
+        return RunResult(
+            ok=False, reason=f"{spec.label}: {exc}",
+            rate_limited=True, retry_after=exc.retry_after,
+            tokens_in=totals[0], tokens_out=totals[1],
+        )
+    msg = f"{spec.label}: {exc}"
+    return RunResult(
+        ok=False, reason=msg, rate_limited=is_rate_limit_error(msg),
+        tokens_in=totals[0], tokens_out=totals[1],
+    )
+
+
 def _loop_openai(
     spec: AgentSpec,
     api_key: str,
@@ -1787,34 +1774,19 @@ def _loop_openai(
     tools = [{"type": "function", "function": t} for t in TOOL_DEFS]
     messages: list[dict] = [{"role": "user", "content": prompt}]
     totals: list[int | None] = [None, None]
-    tool_env = dict(env)
-    tool_env.pop("LOOM_CYCLE_TOKENS_IN", None)
-    tool_env.pop("LOOM_CYCLE_TOKENS_OUT", None)
+    tool_env = _init_api_tool_env(env)
 
     for turn_idx in range(spec.max_turns):
         if deadline is not None and time.monotonic() >= deadline:
-            return RunResult(
-                ok=False, reason=f"{spec.label} timed out",
-                tokens_in=totals[0], tokens_out=totals[1],
-            )
+            return RunResult(ok=False, reason=f"{spec.label} timed out", tokens_in=totals[0], tokens_out=totals[1])
         try:
             req_payload: dict = {"model": spec.api_model, "messages": messages, "tools": tools}
             if spec.max_tokens is not None:
                 tok_key = "max_completion_tokens" if _uses_max_completion_tokens(spec) else "max_tokens"
                 req_payload[tok_key] = spec.max_tokens
-            data = _http_post_json(
-                url,
-                req_payload,
-                headers,
-                min(180.0, remaining()),
+            data = _post_api_dict(
+                url, req_payload, headers, min(180.0, remaining()), "prompt_tokens", "completion_tokens", totals,
             )
-            if not isinstance(data, dict):
-                raise AgentError(
-                    f"invalid API response: expected JSON object, got {type(data).__name__}"
-                )
-            if data.get("error"):
-                raise AgentError(str(data["error"])[:240])
-            _accumulate_usage(data.get("usage"), "prompt_tokens", "completion_tokens", totals)
             choices = data.get("choices")
             if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
                 raise AgentError("invalid API response: missing choices[0]")
@@ -1825,23 +1797,10 @@ def _loop_openai(
             if raw_tool_calls is not None and not isinstance(raw_tool_calls, list):
                 raise AgentError("invalid API response: tool_calls must be a list")
             tool_calls = raw_tool_calls or []
-        except RateLimitError as exc:
-            return RunResult(
-                ok=False, reason=f"{spec.label}: {exc}",
-                rate_limited=True, retry_after=exc.retry_after,
-                tokens_in=totals[0], tokens_out=totals[1],
-            )
-        except (AgentError, KeyError, IndexError, TypeError) as exc:
-            msg = f"{spec.label}: {exc}"
-            return RunResult(
-                ok=False, reason=msg, rate_limited=is_rate_limit_error(msg),
-                tokens_in=totals[0], tokens_out=totals[1],
-            )
+        except (RateLimitError, AgentError, KeyError, IndexError, TypeError) as exc:
+            return _api_error_result(spec, exc, totals)
 
-        if totals[0] is not None:
-            tool_env["LOOM_CYCLE_TOKENS_IN"] = str(totals[0])
-        if totals[1] is not None:
-            tool_env["LOOM_CYCLE_TOKENS_OUT"] = str(totals[1])
+        _sync_token_env(tool_env, totals)
 
         assistant_entry: dict = {"role": "assistant", "content": msg.get("content") or ""}
         if tool_calls:
@@ -1858,10 +1817,7 @@ def _loop_openai(
         added_tool_msgs = 0
         for call in tool_calls:
             if deadline is not None and time.monotonic() >= deadline:
-                return RunResult(
-                    ok=False, reason=f"{spec.label} timed out",
-                    tokens_in=totals[0], tokens_out=totals[1],
-                )
+                return RunResult(ok=False, reason=f"{spec.label} timed out", tokens_in=totals[0], tokens_out=totals[1])
             if not isinstance(call, dict):
                 continue
             fn = call.get("function") if isinstance(call.get("function"), dict) else {}
@@ -1912,10 +1868,7 @@ def _loop_anthropic(
     spawned_pgids: list[int],
 ) -> RunResult:
     url = f"{spec.api_base.rstrip('/')}/messages"
-    headers = {
-        "Content-Type": "application/json",
-        "anthropic-version": "2023-06-01",
-    }
+    headers = {"Content-Type": "application/json", "anthropic-version": "2023-06-01"}
     if api_key:
         headers["x-api-key"] = api_key
     tools = [
@@ -1925,31 +1878,17 @@ def _loop_anthropic(
     messages: list[dict] = [{"role": "user", "content": prompt}]
     max_tokens = spec.max_tokens if spec.max_tokens is not None else DEFAULT_ANTHROPIC_MAX_TOKENS
     totals: list[int | None] = [None, None]
-    tool_env = dict(env)
-    tool_env.pop("LOOM_CYCLE_TOKENS_IN", None)
-    tool_env.pop("LOOM_CYCLE_TOKENS_OUT", None)
+    tool_env = _init_api_tool_env(env)
 
     for turn_idx in range(spec.max_turns):
         if deadline is not None and time.monotonic() >= deadline:
-            return RunResult(
-                ok=False, reason=f"{spec.label} timed out",
-                tokens_in=totals[0], tokens_out=totals[1],
-            )
+            return RunResult(ok=False, reason=f"{spec.label} timed out", tokens_in=totals[0], tokens_out=totals[1])
         try:
-            data = _http_post_json(
+            data = _post_api_dict(
                 url,
                 {"model": spec.api_model, "max_tokens": max_tokens, "messages": messages, "tools": tools},
                 headers,
                 min(180.0, remaining()),
-            )
-            if not isinstance(data, dict):
-                raise AgentError(
-                    f"invalid API response: expected JSON object, got {type(data).__name__}"
-                )
-            if data.get("error"):
-                raise AgentError(str(data["error"])[:240])
-            _accumulate_usage(
-                data.get("usage"),
                 ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"),
                 "output_tokens",
                 totals,
@@ -1957,23 +1896,10 @@ def _loop_anthropic(
             blocks = data.get("content") or []
             if not isinstance(blocks, list):
                 raise ValueError("missing content blocks")
-        except RateLimitError as exc:
-            return RunResult(
-                ok=False, reason=f"{spec.label}: {exc}",
-                rate_limited=True, retry_after=exc.retry_after,
-                tokens_in=totals[0], tokens_out=totals[1],
-            )
-        except (AgentError, ValueError, TypeError) as exc:
-            msg = f"{spec.label}: {exc}"
-            return RunResult(
-                ok=False, reason=msg, rate_limited=is_rate_limit_error(msg),
-                tokens_in=totals[0], tokens_out=totals[1],
-            )
+        except (RateLimitError, AgentError, ValueError, TypeError) as exc:
+            return _api_error_result(spec, exc, totals)
 
-        if totals[0] is not None:
-            tool_env["LOOM_CYCLE_TOKENS_IN"] = str(totals[0])
-        if totals[1] is not None:
-            tool_env["LOOM_CYCLE_TOKENS_OUT"] = str(totals[1])
+        _sync_token_env(tool_env, totals)
 
         messages.append({"role": "assistant", "content": blocks})
         uses = [b for b in blocks if isinstance(b, dict) and b.get("type") == "tool_use"]
@@ -1987,10 +1913,7 @@ def _loop_anthropic(
         results = []
         for block in uses:
             if deadline is not None and time.monotonic() >= deadline:
-                return RunResult(
-                    ok=False, reason=f"{spec.label} timed out",
-                    tokens_in=totals[0], tokens_out=totals[1],
-                )
+                return RunResult(ok=False, reason=f"{spec.label} timed out", tokens_in=totals[0], tokens_out=totals[1])
             args = block.get("input") if isinstance(block.get("input"), dict) else {}
             output = _exec_tool(
                 str(block.get("name", "")), args, cwd, tool_env,

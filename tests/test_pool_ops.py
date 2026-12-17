@@ -2353,7 +2353,6 @@ class TestV08ManifestAndDocs(LoomOpsTestBase):
         ):
             self.assertIn(fig, readme)
         self.assertIn("loom check --verify", readme)
-        self.assertIn("edit_file", readme)
 
         arch = (REPO_ROOT / "ARCHITECTURE.md").read_text(encoding="utf-8")
         self.assertIn("hooks_health", arch)
@@ -2362,7 +2361,6 @@ class TestV08ManifestAndDocs(LoomOpsTestBase):
 
         skill = (REPO_ROOT / "skills" / "loom" / "SKILL.md").read_text(encoding="utf-8")
         self.assertIn("loom check --verify", skill)
-        self.assertIn("edit_file", skill)
 
 
 class TestStatusJson(LoomTestBase):
@@ -2516,18 +2514,16 @@ class TestV09ManifestAndDocs(LoomOpsTestBase):
         self.assertIn("--client codex", readme)
         self.assertIn("loom check --verify --json", readme)
         self.assertIn("loom status --json", readme)
-        self.assertIn("line-range read_file", readme)
 
         arch = (REPO_ROOT / "ARCHITECTURE.md").read_text(encoding="utf-8")
         self.assertIn("Triple-Client", arch)
         self.assertIn("apply_patch", arch)
         self.assertIn("loom check --json", arch)
         self.assertIn("loom status --json", arch)
-        self.assertIn("line-range", arch)
+        self.assertIn("line-range `read_file`", arch)
 
         skill = (REPO_ROOT / "skills" / "loom" / "SKILL.md").read_text(encoding="utf-8")
         self.assertIn("--client codex", skill)
-        self.assertIn("line-range read_file", skill)
 
 
 class TestCiWorkflow(LoomTestBase):
@@ -2578,19 +2574,22 @@ class TestV10ManifestAndDocs(unittest.TestCase):
         ):
             self.assertIn(fig, readme)
             self.assertTrue((REPO_ROOT / fig).is_file(), f"missing figure asset: {fig}")
-        self.assertIn("strictly validated", readme)
-        self.assertIn("max_completion_tokens", readme)
+        self.assertIn("validates `loom.toml`", readme)
         self.assertIn("Linux or macOS", readme)
+        # Keep README principle-first and free of internal implementation jargon (documented in ARCHITECTURE.md).
+        for jargon in ("hooks.check_shell_command", "max_completion_tokens", "total_tokens_in", "line-range read_file"):
+            self.assertNotIn(jargon, readme)
 
     def test_architecture_and_skill_sync_v10(self):
         arch = (REPO_ROOT / "ARCHITECTURE.md").read_text(encoding="utf-8")
         self.assertIn("typo", arch)
         self.assertIn("max_completion_tokens", arch)
         self.assertIn("reset --hard", arch)
+        self.assertIn("hooks.check_shell_command", arch)
+        self.assertIn("total_tokens_in", arch)
 
         skill = (REPO_ROOT / "skills" / "loom" / "SKILL.md").read_text(encoding="utf-8")
         self.assertIn("typos", skill)
-        self.assertIn("max_completion_tokens", skill)
         self.assertIn("destructive `git`", skill)
 
 
