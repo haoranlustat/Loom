@@ -3355,15 +3355,15 @@ class TestFormatDiffAndLiteralAutoCommit(LoomTestBase):
 
 
 class TestVersionCurrent(LoomTestBase):
-    def test_version_is_1_2_1_in_cli_and_plugin_manifest(self):
-        self.assertEqual(loom.__version__, "1.2.1")
+    def test_version_is_1_2_2_in_cli_and_plugin_manifest(self):
+        self.assertEqual(loom.__version__, "1.2.2")
         res = subprocess.run(
             [sys.executable, str(LOOM_SCRIPT), "--version"],
             capture_output=True, text=True, check=True,
         )
-        self.assertEqual(res.stdout.strip(), "loom 1.2.1")
+        self.assertEqual(res.stdout.strip(), "loom 1.2.2")
         plugin = json.loads((REPO_ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
-        self.assertEqual(plugin["version"], "1.2.1")
+        self.assertEqual(plugin["version"], "1.2.2")
 
 
 class TestBriefErgonomicsAndSharedPrimitives(LoomTestBase):
@@ -3837,6 +3837,187 @@ class TestKernelCoreEdgeCases(LoomOpsTestBase):
                 self.assertIsInstance(loom.is_code_file(t_ok, Path("unreadable_dir/file.bin")), bool)
             finally:
                 os.chmod(secret_dir, 0o700)
+
+
+class TestTortureCoreAudit(LoomTestBase):
+
+    def test_cleanup_code_bytes_increase_guard_and_exact_equal_boundary(self):
+        t = self.make_thread(
+            "t_cb_guard",
+            config_text="[budget]\nfiles = 2\ndepth = 2\nstate_lines = 120\n"
+                        "[resources]\ndisk_clean_at = 101\ndisk_stop_at = 101\n",
+        )
+        (t / "m0.py").write_text("a = 12345\n", encoding="utf-8")  # 10 bytes
+        (t / "m1.py").write_text("b = 67890\n", encoding="utf-8")  # 10 bytes
+        (t / "STATE.md").write_text(
+            "# State\n\n## Big picture\nLine 1.\nLine 2.\nLine 3.\n\n"
+            "## Next\nBaseline step.\n\n## Waiting on the researcher\nNothing.\n",
+            encoding="utf-8",
+        )
+        self.ok("done", "--home", str(t), "principle", "Recorded 20-byte code baseline.")
+
+        # 1. Exact boundary code_bytes == base while shortening STATE.md is accepted (kills > -> >= mutant).
+        (t / "STATE.md").write_text(
+            "# State\n\n## Big picture\nShort.\n\n## Next\nAfter state trim.\n\n"
+            "## Waiting on the researcher\nNothing.\n",
+            encoding="utf-8",
+        )
+        self.ok("done", "--home", str(t), "cleanup", "Trimmed STATE.md with equal code bytes.")
+
+        # 2. Deleting m1.py (zero added files, file_count drops 2->1) while growing m0.py to 21 bytes
+        # (base + 1) MUST be refused by the `code_bytes > base` guard.
+        (t / "m1.py").unlink()
+        (t / "m0.py").write_text("a = '123456789012345'\n", encoding="utf-8")  # 22 > 20 bytes
+        code_grow, out_grow = self.run_loom(
+            "done", "--home", str(t), "cleanup", "Deleted m1.py while bloating m0.py.",
+        )
+        self.assertEqual(code_grow, 1, out_grow)
+        self.assertIn("Cleanup cannot increase code size", out_grow)
+
+        # 3. Trimming m0.py back to exact 20 bytes (== base) while keeping m1.py deleted succeeds.
+        (t / "m0.py").write_text("a = '1234567890123'\n", encoding="utf-8")  # 20 == 20 bytes
+        self.ok("done", "--home", str(t), "cleanup", "Merged m1.py into m0.py at equal size.")
+
+    def test_state_md_fences_crlf_bom_trailing_ws_empty_sections_and_120_line_boundary(self):
+        t = self.make_thread("t_state_edge")
+
+        # 1. Fenced code blocks (3-backtick, 4-backtick nested, tilde ~~~) + inline triple-backtick
+        #    + UTF-8 BOM + Windows CRLF + title containing `## ` + trailing whitespace + no EOF newline.
+        tricky = (
+            "\ufeff# State — notes ## draft\r\n\r\n"
+            "## Big picture   \t\r\n"
+            "Inline ```python -c 'x'``` stays inline.\r\n"
+            "````markdown\r\n"
+            "```text\r\n"
+            "## Next\r\n"
+            "FAKE NEXT INSIDE 4-BACKTICK\r\n"
+            "```\r\n"
+            "## Waiting on the researcher\r\n"
+            "FAKE ASK INSIDE 4-BACKTICK\r\n"
+            "````\r\n"
+            "Real summary after fence.\r\n\r\n"
+            "## Next  \t\r\n"
+            "Real next step.\r\n\r\n"
+            "## Waiting on the researcher   \r\n"
+            "Nothing.\r\n\r\n"
+            "## Notes\r\n"
+            "~~~markdown\r\n"
+            "## Next\r\n"
+            "HIJACKED TILDE NEXT\r\n"
+            "## Waiting on the researcher\r\n"
+            "HIJACKED TILDE ASK\r\n"
+            "~~~"
+        )
+        parsed = loom.sections(tricky)
+        self.assertIn("Real summary after fence.", parsed["big picture"])
+        self.assertEqual(parsed["next"], "Real next step.")
+        self.assertEqual(parsed["waiting on the researcher"], "Nothing.")
+
+        (t / "STATE.md").write_bytes(tricky.encode("utf-8"))
+        brief = self.ok("brief", "--home", str(t))
+        self.assertNotIn("\r", brief)
+        self.assertNotIn("### draft", brief)
+        self.assertIn("```text\n## Next\nFAKE NEXT INSIDE 4-BACKTICK", brief)
+        self.assertIn("~~~markdown\n## Next\nHIJACKED TILDE NEXT", brief)
+        self.assertIn("### Next\nReal next step.", brief)
+
+        ck_code, ck_out = self.run_loom("check", "--home", str(t), "--json")
+        self.assertEqual(ck_code, 0, ck_out)
+        self.assertTrue(json.loads(ck_out)["ok"])
+        self.ok("done", "--home", str(t), "principle", "Closed cycle with fenced STATE.md headings.")
+
+        # 1b. Inline triple backticks starting at col 0-3 must NOT open a fenced code block.
+        col0_inline = (
+            "# State\n\n## Big picture\n```python -c 'print(1)'```\n"
+            "  ```inline indented```\n\n## Next\nReal next after col-0 inline backticks.\n\n"
+            "## Waiting on the researcher\nNothing.\n"
+        )
+        col0_parsed = loom.sections(col0_inline)
+        self.assertEqual(col0_parsed.get("next"), "Real next after col-0 inline backticks.")
+
+        # 2. Empty sections are cleanly detected as blocking.
+        (t / "STATE.md").write_text(
+            "# State\n\n## Big picture\n\n## Next\n\n## Waiting on the researcher\n",
+            encoding="utf-8",
+        )
+        emp_code, emp_out = self.run_loom("check", "--home", str(t), "--json")
+        self.assertEqual(emp_code, 1, emp_out)
+        emp_blocking = json.loads(emp_out)["blocking"]
+        self.assertTrue(any("## Big picture" in msg for msg in emp_blocking))
+        self.assertTrue(any("## Next" in msg for msg in emp_blocking))
+
+        # 3. Exact 120-line budget boundary (LF, CRLF, no trailing newline pass; 121 fails).
+        base = ["# State", "## Big picture", "Ok.", "## Next", "Step.", "## Waiting on the researcher", "Nothing."]
+        for n_lines, sep, eof, expect_ok in (
+            (120, "\n", "\n", True),
+            (120, "\r\n", "\r\n", True),
+            (120, "\n", "", True),
+            (121, "\n", "\n", False),
+        ):
+            pad = [f"Line {i}" for i in range(n_lines - len(base))]
+            raw = sep.join(base[:3] + pad + base[3:]) + eof
+            (t / "STATE.md").write_bytes(raw.encode("utf-8"))
+            rc, out = self.run_loom("check", "--home", str(t), "--json")
+            data = json.loads(out)
+            self.assertEqual(data["state_lines"], n_lines)
+            self.assertEqual(rc == 0, expect_ok, f"n={n_lines} sep={sep!r} eof={eof!r}: {data}")
+
+    def test_subdir_invocations_and_malformed_cleanup_disk_resilience(self):
+        repo = self.root / "subdir_repo"
+        repo.mkdir()
+        for gargs in (
+            ("init", "-q"),
+            ("config", "user.name", "Tester"),
+            ("config", "user.email", "tester@local"),
+        ):
+            subprocess.run(["git", "-C", str(repo), *gargs], check=True, capture_output=True)
+
+        cfg = (
+            "[budget]\nfiles = 12\ndepth = 3\nstate_lines = 120\n"
+            "[cycle]\nauto_commit = true\n"
+            'verify_cmd = "python3 -c \'import pathlib; assert pathlib.Path(\\"CHARTER.md\\").is_file()\'"\n'
+            "[resources]\ndisk_clean_at = 101\ndisk_stop_at = 101\n"
+        )
+        t = self.make_thread(repo / "t_sub", config_text=cfg)
+        sub = t / "sub" / "deep"
+        sub.mkdir(parents=True)
+        (t / "base.py").write_text("x = 1\n", encoding="utf-8")
+        self.set_state(t, next_step="Run from nested subdirectory.")
+
+        env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+        r_brief_root = subprocess.run([sys.executable, str(LOOM_SCRIPT), "brief"], cwd=t, env=env, capture_output=True, text=True, check=True)
+        r_brief_sub = subprocess.run([sys.executable, str(LOOM_SCRIPT), "brief"], cwd=sub, env=env, capture_output=True, text=True, check=True)
+        self.assertEqual(r_brief_sub.stdout, r_brief_root.stdout)
+
+        r_chk_root = subprocess.run([sys.executable, str(LOOM_SCRIPT), "check", "--verify", "--json"], cwd=t, env=env, capture_output=True, text=True, check=True)
+        r_chk_sub = subprocess.run([sys.executable, str(LOOM_SCRIPT), "check", "--verify", "--json"], cwd=sub, env=env, capture_output=True, text=True, check=True)
+        self.assertEqual(r_chk_sub.stdout, r_chk_root.stdout)
+        self.assertTrue(json.loads(r_chk_sub.stdout)["verify"]["ok"])
+
+        r_stat_sub = subprocess.run([sys.executable, str(LOOM_SCRIPT), "status", "--json"], cwd=sub, env=env, capture_output=True, text=True, check=True)
+        self.assertEqual(Path(json.loads(r_stat_sub.stdout)["root"]).resolve(), t.resolve())
+
+        r_done_sub = subprocess.run(
+            [sys.executable, str(LOOM_SCRIPT), "done", "principle", "Committed cycle from nested subdir."],
+            cwd=sub, env=env, capture_output=True, text=True, check=True,
+        )
+        self.assertIn("[commit ", r_done_sub.stdout)
+        self.assertEqual(loom.Thread(str(t)).seal(), "sealed")
+
+        # Verify loom._run_git passes explicit cwd=str(cwd) so unlinked caller CWD never breaks git.
+        with mock.patch("subprocess.run") as run_spy:
+            loom._run_git("git", t, ["status"])
+        self.assertEqual(run_spy.call_args.kwargs.get("cwd"), str(t))
+
+        # Malformed cleanup `disk` types in cycles.jsonl must never trigger TypeError.
+        t_mal = self.make_thread("t_mal_disk")
+        loom.append_jsonl(t_mal / ".loom" / "cycles.jsonl", {"n": 1, "kind": "cleanup", "disk": "95", "note": None})
+        loom.append_jsonl(t_mal / ".loom" / "cycles.jsonl", {"n": 2, "kind": "cleanup", "disk": None, "note": 123})
+        self.ok("check", "--home", str(t_mal), "--json")
+        self.ok("brief", "--home", str(t_mal))
+        self.ok("threads", str(t_mal))
+        w_out = self.ok("watch", str(t_mal), "--once", "--json")
+        self.assertEqual(json.loads(w_out)["threads"][0]["summary"], "123")
 
 
 if __name__ == "__main__":

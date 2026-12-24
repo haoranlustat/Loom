@@ -164,9 +164,10 @@ def _run_git(
     git_args: list[str],
     *,
     text: bool = True,
+    input_data: bytes | str | None = None,
 ) -> subprocess.CompletedProcess:
     try:
-        return core._run_git(git_bin, cwd, git_args, text=text)
+        return core._run_git(git_bin, cwd, git_args, text=text, input_data=input_data)
     except (OSError, subprocess.SubprocessError) as exc:
         raise OpsError(f"git command failed: {exc}")
 
@@ -414,7 +415,7 @@ def _compute_rollback_plan(
     budget_files = {p.as_posix() for p in thread.files()}
     current_candidates = head_files | budget_files
 
-    remove_list: list[str] = []
+    remove_candidates: list[str] = []
     for rel in sorted(current_candidates - set(target_map)):
         if rel.lower() in sealed_files_lower or rel.lower() == state_lower:
             continue
@@ -426,7 +427,31 @@ def _compute_rollback_plan(
             continue
         dest = _verify_safe_thread_path(thread_root_resolved, rel, core)
         if dest.is_symlink() or dest.is_file():
-            remove_list.append(rel)
+            remove_candidates.append(rel)
+
+    untracked_remove = [rel for rel in remove_candidates if rel not in head_files]
+    git_ignored: set[str] = set()
+    if untracked_remove:
+        repo_rels = [
+            rel if thread_prefix == Path(".") else (thread_prefix / rel).as_posix()
+            for rel in untracked_remove
+        ]
+        ign_res = _run_git(
+            core,
+            git_bin,
+            toplevel,
+            ["check-ignore", "-z", "--stdin"],
+            text=False,
+            input_data=b"\x00".join(p.encode("utf-8", errors="surrogateescape") for p in repo_rels) + b"\x00",
+        )
+        if ign_res.returncode == 0 and ign_res.stdout:
+            for tok in ign_res.stdout.split(b"\x00"):
+                if not tok:
+                    continue
+                ign_rel = _rel_under_prefix(tok.decode("utf-8", errors="surrogateescape"), thread_prefix)
+                if ign_rel is not None:
+                    git_ignored.add(ign_rel)
+    remove_list = [rel for rel in remove_candidates if rel not in git_ignored]
 
     restore_list: list[tuple[str, str, str, bytes]] = []
     for rel, (repo_rel, mode) in sorted(target_map.items()):
@@ -736,13 +761,18 @@ def cmd_rollback(args, core) -> int:
 # loom answer [--home THREAD] [--next STEP] MESSAGE
 # ---------------------------------------------------------------------------
 
-def _parse_state_sections(text: str) -> tuple[list[str], list[tuple[str, list[str]]]]:
+def _parse_state_sections(text: str, core=None) -> tuple[list[str], list[tuple[str, list[str]]]]:
     """Split STATE.md into preamble lines and an ordered list of (heading, body_lines)."""
     preamble: list[str] = []
     ordered: list[tuple[str, list[str]]] = []
     current: list[str] | None = None
-    for line in text.lstrip("\ufeff").splitlines():
-        if line.startswith("## "):
+    lines_iter = (
+        core._iter_md_lines(text)
+        if core is not None and hasattr(core, "_iter_md_lines")
+        else ((ln, False) for ln in text.lstrip("\ufeff").splitlines())
+    )
+    for line, in_fence in lines_iter:
+        if not in_fence and line.startswith("## "):
             heading = line[3:].strip()
             body: list[str] = []
             ordered.append((heading, body))
@@ -835,7 +865,7 @@ def cmd_answer(args, core) -> int:
         last_cycle_next_hash = str(cycles[-1].get("next") or "") if cycles else ""
         forbidden_hashes = {h for h in (prev_next_hash, last_cycle_next_hash) if h}
 
-        preamble, raw_sections = _parse_state_sections(state_text)
+        preamble, raw_sections = _parse_state_sections(state_text, core)
         # Preserve original heading casing and all custom sections; deduplicate the 3
         # standard Loom headings by keeping their last occurrence (matching core.sections).
         standard_keys = ("big picture", "next", "waiting on the researcher")
@@ -1706,7 +1736,7 @@ def cmd_doctor(args, core) -> int:
                 "status": "ok",
                 "detail": f"{core.CONFIG} and cycles.jsonl valid",
             })
-        except core.LoomError as exc:
+        except (core.LoomError, OSError) as exc:
             checks.append({
                 "name": "thread_config",
                 "status": "fail",
@@ -1733,7 +1763,7 @@ def cmd_doctor(args, core) -> int:
                     "status": "fail",
                     "detail": f"{core.CHARTER} or {core.CONFIG} changed after sealing",
                 })
-        except core.LoomError as exc:
+        except (core.LoomError, OSError) as exc:
             checks.append({
                 "name": "thread_seal",
                 "status": "fail",
@@ -1762,7 +1792,7 @@ def cmd_doctor(args, core) -> int:
                         "status": "ok",
                         "detail": rep["facts"],
                     })
-            except core.LoomError as exc:
+            except (core.LoomError, OSError) as exc:
                 checks.append({
                     "name": "thread_budget",
                     "status": "fail",

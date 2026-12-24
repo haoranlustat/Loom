@@ -2947,14 +2947,402 @@ class TestInstallShContainment(LoomOpsTestBase):
         self.assertEqual(proc2.returncode, 0, proc2.stderr)
         self.assertEqual(list((self.fake_home / ".claude" / "skills" / "loom").rglob("__pycache__")), [])
 
-        # 2. Refuses self-destructive targets: ./skills (target == source), inside source, /, and empty HOME.
-        for bad_arg in (str(REPO_ROOT / "skills"), str(REPO_ROOT / "skills" / "loom" / "scripts"), "/"):
-            res = self._run_install(bad_arg)
-            self.assertNotEqual(res.returncode, 0, f"install.sh must refuse {bad_arg!r}")
-        res_bad_home = self._run_install("claude", env_override={"HOME": "/"})
-        self.assertNotEqual(res_bad_home.returncode, 0)
+        # 2. Refuses self-destructive targets with exact guard messages (HOME="", HOME="/",
+        #    symlink-to-/, skills == src_real, inside src_real, and ancestor of src_real).
+        for bad_home in ("", "/"):
+            res_bad_home = self._run_install("claude", env_override={"HOME": bad_home})
+            self.assertNotEqual(res_bad_home.returncode, 0)
+            self.assertIn("HOME must be set", res_bad_home.stderr)
+
+        root_link = self.env_dir / "link_to_root"
+        root_link.symlink_to("/")
+        res_root_link = self._run_install(str(root_link))
+        self.assertNotEqual(res_root_link.returncode, 0)
+        self.assertIn("directly under /", res_root_link.stderr)
+
+        res_slash = self._run_install("/")
+        self.assertNotEqual(res_slash.returncode, 0)
+        self.assertIn("unsafe install directory", res_slash.stderr)
+
+        res_same = self._run_install(str(REPO_ROOT / "skills"))
+        self.assertNotEqual(res_same.returncode, 0)
+        self.assertIn("unsafe install target", res_same.stderr)
+
+        res_inside = self._run_install(str(REPO_ROOT / "skills" / "loom" / "scripts"))
+        self.assertNotEqual(res_inside.returncode, 0)
+        self.assertIn("inside source directory", res_inside.stderr)
+
+        # Ancestor check: temp repo rooted at `<env_dir>/loom` so `<env_dir>/loom` is an ancestor of `src_real`.
+        anc_parent = self.env_dir / "anc_test"
+        anc_repo = anc_parent / "loom"
+        (anc_repo / "skills" / "loom" / "scripts").mkdir(parents=True)
+        shutil.copy2(INSTALL_SH, anc_repo / "install.sh")
+        (anc_repo / "skills" / "loom" / "scripts" / "loom.py").write_text("# stub\n", encoding="utf-8")
+        res_anc = subprocess.run(
+            ["bash", str(anc_repo / "install.sh"), str(anc_parent)],
+            cwd=str(anc_parent), env={**os.environ, "HOME": str(self.fake_home)},
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(res_anc.returncode, 0)
+        self.assertIn("overwrite ancestor", res_anc.stderr)
+
         # Source files remain 100% intact!
         self.assertTrue((REPO_ROOT / "skills" / "loom" / "scripts" / "loom.py").is_file())
+
+
+class TestRealWorldTorturePortfolioAndGitOps(LoomOpsTestBase):
+    def _run_sub(self, *args: str, cwd: Path, env_extra: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+        env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+        if env_extra:
+            env.update(env_extra)
+        return subprocess.run(
+            [sys.executable, str(LOOM_SCRIPT), *args],
+            cwd=str(cwd), env=env, capture_output=True, text=True,
+        )
+
+    def _git(self, cwd: Path, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True)
+
+    def test_subdir_history_answer_and_rollback_deleting_cwd(self):
+        repo = self.root / "sub_ops_repo"
+        repo.mkdir()
+        for gargs in (("init", "-q"), ("config", "user.name", "T"), ("config", "user.email", "t@local")):
+            self.assertEqual(self._git(repo, *gargs).returncode, 0)
+        t = self.make_thread(
+            "t_sub_ops",
+            parent=repo,
+            config_text="[budget]\nfiles = 12\ndepth = 3\nstate_lines = 120\n"
+                        "[cycle]\nauto_commit = true\n"
+                        "[resources]\ndisk_clean_at = 101\ndisk_stop_at = 101\n",
+        )
+        (t / "base.py").write_text("v = 1\n", encoding="utf-8")
+        self.set_state(t, next_step="Cycle 1 step.")
+        self.assertEqual(self._run_sub("done", "principle", "Base commit before subdir exists.", cwd=t).returncode, 0)
+
+        sub = t / "sub" / "deep"
+        sub.mkdir(parents=True)
+        (sub / "leaf.py").write_text("leaf = 1\n", encoding="utf-8")
+        (t / "STATE.md").write_text(
+            "# State\n\n## Big picture\nWaiting.\n\n## Next\nWait on decision.\n\n"
+            "## Waiting on the researcher\nApprove leaf?\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(self._run_sub("done", "waiting", "Paused on leaf question from subdir.", cwd=sub).returncode, 0)
+
+        # history & answer from nested sub/deep
+        h_root = self._run_sub("history", "--json", cwd=t)
+        h_sub = self._run_sub("history", "--json", cwd=sub)
+        self.assertEqual(h_sub.returncode, 0, h_sub.stderr)
+        self.assertEqual(h_sub.stdout, h_root.stdout)
+
+        r_ans = self._run_sub("answer", "Approved from subdir.", cwd=sub)
+        self.assertEqual(r_ans.returncode, 0, r_ans.stderr)
+        self.assertIn("Approved from subdir.", (t / "STATE.md").read_text(encoding="utf-8"))
+
+        # Rollback to cycle 1 WHILE cwd is sub/deep (which gets deleted by rollback + forward-committed!).
+        r_rb = self._run_sub("rollback", "1", cwd=sub)
+        self.assertEqual(r_rb.returncode, 0, r_rb.stderr)
+        self.assertFalse(sub.exists())
+        self.assertIn("Rolled back t_sub_ops to cycle 1", r_rb.stdout)
+
+    def test_answer_preserves_fenced_headings_under_crlf_bom_and_no_eof_newline(self):
+        t = self.make_thread("t_ans_fence")
+        raw = (
+            "\ufeff# State\r\n\r\n"
+            "## Big picture   \r\n"
+            "Summary before.\r\n"
+            "```markdown\r\n"
+            "## Next\r\n"
+            "FAKE NEXT\r\n"
+            "## Waiting on the researcher\r\n"
+            "FAKE ASK\r\n"
+            "```\r\n"
+            "Summary after.\r\n\r\n"
+            "## Next  \r\n"
+            "Real step.\r\n\r\n"
+            "## Waiting on the researcher  \r\n"
+            "Which lr?\r\n\r\n"
+            "## Notes\r\n"
+            "~~~markdown\r\n"
+            "## Next\r\n"
+            "TILDE FAKE\r\n"
+            "~~~"
+        )
+        (t / "STATE.md").write_bytes(raw.encode("utf-8"))
+        rc, out, err = self.run_loom("answer", "--home", str(t), "Use lr=3e-4.")
+        self.assertEqual(rc, 0, err)
+        rewritten = (t / "STATE.md").read_text(encoding="utf-8")
+        sec = loom.sections(rewritten)
+        self.assertIn("Summary after.", sec["big picture"])
+        self.assertIn("Use lr=3e-4.", sec["big picture"])
+        self.assertIn("Real step.", sec["next"])
+        self.assertIn("Use lr=3e-4.", sec["next"])
+        self.assertEqual(sec["waiting on the researcher"], "Nothing.")
+        self.assertIn("```markdown\n## Next\nFAKE NEXT\n## Waiting on the researcher\nFAKE ASK\n```", rewritten)
+        self.assertIn("~~~markdown\n## Next\nTILDE FAKE\n~~~", rewritten)
+
+    def test_monorepo_unborn_detached_staged_dirty_sibling_special_names_and_gitignore(self):
+        repo = self.root / "mono_torture"
+        repo.mkdir()
+        for gargs in (("init", "-q"), ("config", "user.name", "T"), ("config", "user.email", "t@local")):
+            self.assertEqual(self._git(repo, *gargs).returncode, 0)
+        (repo / ".gitignore").write_text("build/\n*.cache\n", encoding="utf-8")
+
+        cfg = "[budget]\nfiles = 12\ndepth = 3\nstate_lines = 120\n[cycle]\nauto_commit = true\n[resources]\ndisk_clean_at = 101\ndisk_stop_at = 101\n"
+        ta = self.make_thread("thread [a]", parent=repo, config_text=cfg)
+        tb = self.make_thread("thread a", parent=repo, config_text=cfg)
+
+        # 1. 0-commit repo (unborn HEAD) with pre-existing staged sibling -> skips auto_commit, preserves index!
+        (tb / "sib_staged.py").write_text("s = 1\n", encoding="utf-8")
+        self.assertEqual(self._git(repo, "add", "thread a/sib_staged.py").returncode, 0)
+        (ta / "init.py").write_text("i = 0\n", encoding="utf-8")
+        self.set_state(ta, next_step="Unborn staged skip.")
+        rc0, out0, _ = self.run_loom("done", "--home", str(ta), "principle", "Unborn HEAD with sibling staged.")
+        self.assertEqual(rc0, 0, out0)
+        self.assertIn("auto_commit skipped", out0)
+        self.assertIn("thread a/sib_staged.py", self._git(repo, "ls-files", "--stage").stdout)
+        self.assertEqual(self._git(repo, "rm", "--cached", "-q", "thread a/sib_staged.py").returncode, 0)
+
+        # 2. 0-commit repo clean auto_commit with dirty sibling, special filenames, and .gitignore'd files.
+        special_files = (
+            "-leading-dash.py",
+            "has [brackets] and spaces.py",
+            'has "double" and \'single\'.py',
+            "has:colon.py",
+        )
+        for name in special_files:
+            (ta / name).write_text(f"# {name}\n", encoding="utf-8")
+        (ta / "build").mkdir()
+        (ta / "build" / "art.o").write_text("keep-ignored-dir\n", encoding="utf-8")
+        (ta / "temp.cache").write_text("keep-ignored-pattern\n", encoding="utf-8")
+        self.set_state(ta, next_step="Cycle 2 step.")
+        self.ok("done", "--home", str(ta), "principle", "Committed special filenames on unborn HEAD.")
+        committed = self._git(repo, "show", "--name-only", "--format=", "HEAD").stdout
+        self.assertNotIn("thread a/", committed)
+        self.assertNotIn("art.o", committed)
+        self.assertNotIn("temp.cache", committed)
+
+        # 3. Detached HEAD: modify/delete special files, add untracked file, rollback to cycle 2.
+        self.assertEqual(self._git(repo, "checkout", "--detach", "-q", "HEAD").returncode, 0)
+        (ta / "-leading-dash.py").unlink()
+        (ta / "has:colon.py").write_text("# modified\n", encoding="utf-8")
+        (ta / "extra_c3.py").write_text("e = 3\n", encoding="utf-8")
+        self.set_state(ta, next_step="Cycle 3 detached.")
+        self.ok("done", "--home", str(ta), "principle", "Committed cycle 3 on detached HEAD.")
+        (ta / "untracked_rogue.py").write_text("r = 1\n", encoding="utf-8")
+
+        # Pre-existing staged sibling blocks rollback cleanly without modifying sibling index!
+        self.assertEqual(self._git(repo, "add", "thread a/sib_staged.py").returncode, 0)
+        rc_blk, _, err_blk = self.run_loom("rollback", "--home", str(ta), "2")
+        self.assertEqual(rc_blk, 2, err_blk)
+        self.assertIn("pre-existing staged changes", err_blk)
+        self.assertEqual(self._git(repo, "diff", "--cached", "--name-only").stdout.strip(), "thread a/sib_staged.py")
+        self.assertEqual(self._git(repo, "reset", "-q").returncode, 0)
+
+        # Now rollback succeeds on detached HEAD: special files restored, rogue/c3 removed,
+        # .gitignore'd files AND dirty sibling thread completely preserved!
+        self.ok("rollback", "--home", str(ta), "2")
+        self.assertTrue((ta / "-leading-dash.py").is_file())
+        self.assertEqual((ta / "has:colon.py").read_text(encoding="utf-8"), "# has:colon.py\n")
+        self.assertFalse((ta / "extra_c3.py").exists())
+        self.assertFalse((ta / "untracked_rogue.py").exists())
+        self.assertTrue((ta / "build" / "art.o").is_file())
+        self.assertTrue((ta / "temp.cache").is_file())
+        self.assertEqual((tb / "sib_staged.py").read_text(encoding="utf-8"), "s = 1\n")
+
+    def test_ten_thread_mixed_healthy_and_corrupt_portfolio_resilience(self):
+        pf = self.root / "pf10"
+        pf.mkdir()
+
+        # 1. finished
+        t1 = self.make_thread("01_finished", parent=pf)
+        self.set_state(t1, next_step="None.")
+        self.ok("done", "--home", str(t1), "finished", "All goals met and finished.")
+
+        # 2. waiting-with-ask
+        t2 = self.make_thread("02_waiting", parent=pf)
+        (t2 / "STATE.md").write_text(
+            "# State\n\n## Big picture\nBlocked.\n\n## Next\nNeed decision.\n\n"
+            "## Waiting on the researcher\nUse split A or B?\n",
+            encoding="utf-8",
+        )
+        self.ok("done", "--home", str(t2), "waiting", "Waiting on researcher split choice.")
+
+        # 3. active-running & 4. GPU-waiting (live OS flock holders)
+        t3 = self.make_thread("03_running", parent=pf)
+        t4 = self.make_thread("04_gpu_wait", parent=pf)
+
+        # 5. over-file-budget
+        t5 = self.make_thread(
+            "05_over_files", parent=pf,
+            config_text="[budget]\nfiles = 1\ndepth = 2\nstate_lines = 120\n[resources]\ndisk_clean_at = 101\ndisk_stop_at = 101\n",
+        )
+        (t5 / "a.py").write_text("a=1\n", encoding="utf-8")
+        (t5 / "b.py").write_text("b=2\n", encoding="utf-8")
+
+        # 6. over-depth-budget
+        t6 = self.make_thread(
+            "06_over_depth", parent=pf,
+            config_text="[budget]\nfiles = 12\ndepth = 1\nstate_lines = 120\n[resources]\ndisk_clean_at = 101\ndisk_stop_at = 101\n",
+        )
+        (t6 / "x" / "y").mkdir(parents=True)
+        (t6 / "x" / "y" / "deep.py").write_text("d=1\n", encoding="utf-8")
+
+        # 7. broken-seal
+        t7 = self.make_thread("07_broken_seal", parent=pf)
+        (t7 / "CHARTER.md").write_text((t7 / "CHARTER.md").read_text(encoding="utf-8") + "\nTampered.\n", encoding="utf-8")
+
+        # 8. stale-dead-PID-lock (unlocked file with dead PID)
+        t8 = self.make_thread("08_stale_lock", parent=pf)
+        (t8 / ".loom" / "run.lock").write_text(json.dumps({"pid": 999999, "agent": "claude", "state": "running"}) + "\n", encoding="utf-8")
+
+        # 9. corrupt-loom.toml
+        t9 = self.make_thread("09_corrupt_toml", parent=pf)
+        (t9 / "loom.toml").write_text("[budget\nbad = ===\n", encoding="utf-8")
+
+        # 10. corrupt-cycles.jsonl
+        t10 = self.make_thread("10_corrupt_cycles", parent=pf)
+        (t10 / ".loom" / "cycles.jsonl").write_text('{"n": 1, "kind": "principle"}\n{BROKEN\n', encoding="utf-8")
+
+        holder = (
+            "import fcntl, json, os, sys, time\n"
+            "p, m = sys.argv[1], json.loads(sys.argv[2])\n"
+            "m['pid'] = os.getpid()\n"
+            "f = open(p, 'w')\n"
+            "fcntl.flock(f.fileno(), fcntl.LOCK_EX)\n"
+            "f.write(json.dumps(m) + '\\n'); f.flush()\n"
+            "print('READY', flush=True)\n"
+            "time.sleep(30)\n"
+        )
+        p_run = subprocess.Popen(
+            [sys.executable, "-c", holder, str(t3 / ".loom" / "run.lock"),
+             json.dumps({"agent": "claude", "state": "running", "cycle": 1, "gpu": "0", "gpu_mode": "pool"})],
+            stdout=subprocess.PIPE, text=True,
+        )
+        p_gpu = subprocess.Popen(
+            [sys.executable, "-c", holder, str(t4 / ".loom" / "run.lock"),
+             json.dumps({"agent": "codex", "state": "wait_gpu", "cycle": 1, "gpu": "", "gpu_mode": "pool:waiting"})],
+            stdout=subprocess.PIPE, text=True,
+        )
+        try:
+            self.assertEqual(p_run.stdout.readline().strip(), "READY")
+            self.assertEqual(p_gpu.stdout.readline().strip(), "READY")
+
+            r_thr = self._run_sub("threads", str(pf), cwd=pf)
+            self.assertEqual(r_thr.returncode, 1)
+            self.assertNotIn("Traceback", r_thr.stderr)
+            self.assertIn("03_running: RUNNING", r_thr.stdout)
+            self.assertIn("04_gpu_wait: WAIT-GPU", r_thr.stdout)
+            self.assertIn("09_corrupt_toml: ERROR", r_thr.stdout)
+            self.assertIn("10_corrupt_cycles: ERROR", r_thr.stdout)
+
+            r_stat = self._run_sub("status", "--json", cwd=pf)
+            self.assertEqual(r_stat.returncode, 0, r_stat.stderr)
+            self.assertEqual(Path(json.loads(r_stat.stdout)["root"]).resolve(), pf.resolve())
+
+            r_watch = self._run_sub("watch", str(pf), "--once", "--json", cwd=pf)
+            self.assertEqual(r_watch.returncode, 0, r_watch.stderr)
+            w = json.loads(r_watch.stdout)
+            w_states = {item["name"]: item["state"] for item in w["threads"]}
+            self.assertEqual(len(w_states), 10)
+            self.assertEqual(w_states["01_finished"], "FINISHED")
+            self.assertEqual(w_states["02_waiting"], "WAITING")
+            self.assertEqual(w_states["03_running"], "RUNNING")
+            self.assertEqual(w_states["04_gpu_wait"], "WAIT-GPU")
+            self.assertEqual(w_states["08_stale_lock"], "IDLE")
+            self.assertEqual(w_states["09_corrupt_toml"], "ERROR")
+            self.assertEqual(w_states["10_corrupt_cycles"], "ERROR")
+
+            r_rep_j = self._run_sub("report", str(pf), "--json", cwd=pf)
+            self.assertEqual(r_rep_j.returncode, 1)
+            self.assertNotIn("Traceback", r_rep_j.stderr)
+            rep_j = json.loads(r_rep_j.stdout)
+            self.assertEqual(len(rep_j["threads"]), 10)
+            self.assertEqual(rep_j["summary"]["threads_error"], 2)
+
+            r_rep_c = self._run_sub("report", str(pf), "--csv", cwd=pf)
+            self.assertEqual(r_rep_c.returncode, 1)
+            self.assertNotIn("Traceback", r_rep_c.stderr)
+            csv_rows = list(csv.DictReader(io.StringIO(r_rep_c.stdout)))
+            self.assertEqual(len(csv_rows), 10)
+
+            for doc_args, exp_ok in (
+                (["doctor", "--json"], True),
+                (["doctor", str(t9), "--json"], False),
+                (["doctor", str(t10), "--json"], False),
+                (["doctor", str(t7), "--json"], False),
+                (["doctor", str(t8), "--json"], True),
+            ):
+                r_doc = self._run_sub(*doc_args, cwd=pf)
+                self.assertNotIn("Traceback", r_doc.stderr)
+                doc_data = json.loads(r_doc.stdout)
+                self.assertEqual(doc_data["ok"], exp_ok, doc_data)
+
+            r_stop = self._run_sub("stop", str(pf), cwd=pf)
+            self.assertEqual(r_stop.returncode, 0, r_stop.stderr)
+            self.assertNotIn("Traceback", r_stop.stderr)
+            for td in (t1, t2, t3, t4, t5, t6, t7, t8, t9, t10):
+                self.assertTrue((td / ".loom" / "STOP").is_file(), f"missing STOP in {td.name}")
+        finally:
+            p_run.terminate()
+            p_gpu.terminate()
+            p_run.wait(timeout=5)
+            p_gpu.wait(timeout=5)
+            if p_run.stdout is not None:
+                p_run.stdout.close()
+            if p_gpu.stdout is not None:
+                p_gpu.stdout.close()
+
+    def test_ops_and_pool_mutation_guards(self):
+        # 1. ops._remove_empty_dir_tree skips a symlinked directory without deleting inside its target.
+        t_sym = self.make_thread("t_rm_sym")
+        ext_dir = self.env_dir / "ext_empty_dir"
+        ext_child = ext_dir / "inner_empty"
+        ext_child.mkdir(parents=True)
+        link_dir = t_sym / "linked_dir"
+        link_dir.symlink_to(ext_dir)
+        ops = loom._ops
+        ops._remove_empty_dir_tree(link_dir, t_sym.resolve())
+        self.assertTrue(link_dir.is_symlink())
+        self.assertTrue(ext_child.is_dir())
+
+        # 2. ops._compute_rollback_plan raises OpsError cleanly when `git ls-tree` returns non-zero.
+        fake_fail = subprocess.CompletedProcess(["git"], 128, b"", b"fatal: bad tree object")
+        with mock.patch.object(ops, "_run_git", return_value=fake_fail):
+            with self.assertRaisesRegex(ops.OpsError, "failed to inspect commit"):
+                ops._compute_rollback_plan(
+                    "git", t_sym.resolve(), Path("."), loom.Thread(str(t_sym)),
+                    loom.Thread(str(t_sym)).config(), "deadbeef", "deadbee", True, loom,
+                )
+
+        # 3. cmd_answer refuses unsealed thread & symlinked STATE.md BEFORE acquiring ThreadLock.
+        t_unsealed = self.make_thread("t_ans_u", seal=False)
+        with loom.ThreadLock(loom.Thread(str(t_unsealed))) as lk_u:
+            lk_u.acquire({"pid": os.getpid(), "agent": "test"})
+            rc_u, _, err_u = self.run_loom("answer", "--home", str(t_unsealed), "Decision.")
+        self.assertEqual(rc_u, 2, err_u)
+        self.assertIn("CHARTER.md is unsealed", err_u)
+
+        t_link_st = self.make_thread("t_ans_sym_state")
+        ext_state = self.env_dir / "ext_state.md"
+        ext_state.write_text("# State\n\n## Big picture\nX.\n\n## Next\nY.\n", encoding="utf-8")
+        (t_link_st / "STATE.md").unlink()
+        (t_link_st / "STATE.md").symlink_to(ext_state)
+        with loom.ThreadLock(loom.Thread(str(t_link_st))) as lk_s:
+            lk_s.acquire({"pid": os.getpid(), "agent": "test"})
+            rc_s, _, err_s = self.run_loom("answer", "--home", str(t_link_st), "Decision.")
+        self.assertEqual(rc_s, 2, err_s)
+        self.assertIn("not a symlink", err_s)
+
+        # 4. pool._acquire_gpu_locks rolls back partial GPU lock allocation when fewer than `count` are free.
+        pdir = self.env_dir / "partial_pool"
+        lease1 = pool_mod.acquire_static(["1"], pdir, {"thread": "busy", "pid": os.getpid()})
+        try:
+            ids, handles = pool_mod._acquire_gpu_locks(pdir, ["0", "1"], 2, fail_on_busy=False)
+            self.assertEqual((ids, handles), ([], []))
+            self.assertIsNone(pool_mod.pool_status(pdir, ["0", "1"])["0"])
+        finally:
+            lease1.release()
 
 
 if __name__ == "__main__":

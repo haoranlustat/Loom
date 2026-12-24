@@ -2696,5 +2696,113 @@ class TestTripleClientInstallUninstallHealthIdempotency(HooksTestBase):
             (t / "ext_dir_link").unlink(missing_ok=True)
 
 
+class TestSubdirAndMonorepoGitTopHooks(HooksTestBase):
+    def test_subdir_pre_tool_use_and_monorepo_git_top_pathspec_containment(self):
+        repo = self.env_dir / "mono_hooks"
+        repo.mkdir()
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True, capture_output=True)
+        ta = self.make_thread(
+            "thread_a",
+            parent=repo,
+            config_text="[budget]\nfiles = 12\ndepth = 3\nstate_lines = 120\n"
+                        "[cycle]\nstep_back_every = 2\n"
+                        "[resources]\ndisk_clean_at = 101\ndisk_stop_at = 101\n",
+        )
+        tb = self.make_thread("thread_b", parent=repo)
+        (ta / "ok.py").write_text("x = 1\n", encoding="utf-8")
+        (tb / "code.py").write_text("y = 2\n", encoding="utf-8")
+        sub = ta / "sub" / "deep"
+        sub.mkdir(parents=True)
+
+        # 1. Subdirectory Write/Bash/apply_patch/Antigravity targeting sealed files or parent escape -> denied.
+        for payload in (
+            {"cwd": str(sub), "tool_name": "Write", "tool_input": {"file_path": "../../CHARTER.md", "content": "x"}},
+            {"cwd": str(sub), "tool_name": "Write", "tool_input": {"file_path": "../../../escape.py", "content": "x"}},
+            {"cwd": str(sub), "tool_name": "Bash", "tool_input": {"command": "echo x > ../../loom.toml"}},
+            {"cwd": str(sub), "tool_name": "Bash", "tool_input": {"command": "rm -rf ../.."}},
+            {"cwd": str(sub), "tool_name": "apply_patch", "tool_input": "*** Begin Patch\n*** Update File: ../../CHARTER.md\n@@\n-a\n+b\n*** End Patch\n"},
+            {"conversationId": "ag1", "workspacePaths": [str(ta)], "cwd": str(sub), "toolCall": {"name": "write_to_file", "args": {"TargetFile": "../../loom.toml", "CodeContent": ""}}},
+        ):
+            _, out = hooks_mod.handle_pre_tool_use(payload)
+            self.assertIn("deny", out, f"expected deny for {payload!r}, got {out!r}")
+
+        # 2. Monorepo `:(top)` / `:/` git commands from BOTH thread root and sub/deep MUST be blocked
+        #    for sealed files, sibling threads, repo root, and explicit --work-tree / GIT_WORK_TREE escapes.
+        outside_wt = self.env_dir / "outside_wt"
+        outside_wt.mkdir()
+        for cwd in (ta, sub):
+            for bad_git in (
+                "git restore :(top)thread_a/loom.toml",
+                "git restore :/thread_a/loom.toml",
+                "git checkout HEAD -- :/thread_a/loom.toml",
+                "git rm :/thread_a/loom.toml",
+                "git restore :/thread_b/code.py",
+                "git restore :/",
+                f"GIT_WORK_TREE={outside_wt} git restore :/thread_a/ok.py",
+                f"git --work-tree={tb} --git-dir={repo / '.git'} restore :/thread_a/ok.py",
+            ):
+                with self.subTest(cwd=cwd.name, bad_git=bad_git):
+                    _, out = hooks_mod.handle_pre_tool_use({
+                        "cwd": str(cwd),
+                        "tool_name": "Bash",
+                        "tool_input": {"command": bad_git},
+                    })
+                    self.assertIn("deny", out, f"expected deny for {bad_git!r} from {cwd}, got {out!r}")
+
+        # 3. Legitimate in-thread `:/thread_a/ok.py` and `local.py` are allowed in work mode...
+        _, out_ok = hooks_mod.handle_pre_tool_use({
+            "cwd": str(sub), "tool_name": "Bash", "tool_input": {"command": "git restore :/thread_a/ok.py"},
+        })
+        self.assertEqual(out_ok, "")
+        _, out_local = hooks_mod.handle_pre_tool_use({
+            "cwd": str(sub), "tool_name": "Write", "tool_input": {"file_path": "local.py", "content": "z = 3\n"},
+        })
+        self.assertEqual(out_local, "")
+
+        # 4. ...and blocked in stepback mode (while `../../STATE.md` stays allowed)!
+        self.set_state(ta, next_step="Trigger stepback.")
+        self.ok("done", "--home", str(ta), "principle", "Completed cycle 1 to enter stepback.")
+        for sb_payload in (
+            {"cwd": str(sub), "tool_name": "Write", "tool_input": {"file_path": "local.py", "content": "z = 4\n"}},
+            {"cwd": str(sub), "tool_name": "Bash", "tool_input": {"command": "git restore :/thread_a/ok.py"}},
+        ):
+            _, out_sb = hooks_mod.handle_pre_tool_use(sb_payload)
+            self.assertIn("deny", out_sb, f"expected stepback deny for {sb_payload!r}")
+        _, out_state = hooks_mod.handle_pre_tool_use({
+            "cwd": str(sub), "tool_name": "Write", "tool_input": {"file_path": "../../STATE.md", "content": "# State\n"},
+        })
+        self.assertEqual(out_state, "")
+
+    def test_handle_stop_blocks_untidy_only_and_blank_next_only_individually(self):
+        # 1. Untidy-only (over file budget, valid ## Next, zero unclosed code edits vs session).
+        t_u = self.make_thread(
+            "t_stop_untidy",
+            config_text="[budget]\nfiles = 1\ndepth = 2\nstate_lines = 120\n"
+                        "[resources]\ndisk_clean_at = 101\ndisk_stop_at = 101\n",
+        )
+        (t_u / "a.py").write_text("a = 1\n", encoding="utf-8")
+        (t_u / "b.py").write_text("b = 2\n", encoding="utf-8")
+        self.set_state(t_u, next_step="Valid next step.")
+        hooks_mod.handle_session_start({"cwd": str(t_u), "session_id": "s_untidy"})
+        _, out_u = hooks_mod.handle_stop({"cwd": str(t_u), "session_id": "s_untidy"})
+        self.assertTrue(out_u, "expected handle_stop to block on untidy-only thread")
+        data_u = json.loads(out_u)
+        self.assertEqual(data_u["decision"], "block")
+        self.assertIn("2 files; the budget is 1", data_u["reason"])
+
+        # 2. Blank-`## Next`-only (within budget, zero unclosed code edits, not finished).
+        t_n = self.make_thread("t_stop_blank_next")
+        (t_n / "STATE.md").write_text(
+            "# State\n\n## Big picture\nSummary present.\n\n## Next\n\n## Waiting on the researcher\nNothing.\n",
+            encoding="utf-8",
+        )
+        hooks_mod.handle_session_start({"cwd": str(t_n), "session_id": "s_blank"})
+        _, out_n = hooks_mod.handle_stop({"cwd": str(t_n), "session_id": "s_blank"})
+        self.assertTrue(out_n, "expected handle_stop to block on blank-Next-only thread")
+        data_n = json.loads(out_n)
+        self.assertEqual(data_n["decision"], "block")
+        self.assertIn('## Next', data_n["reason"])
+
+
 if __name__ == "__main__":
     unittest.main()

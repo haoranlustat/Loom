@@ -2272,5 +2272,163 @@ class TestApiAgentContainment(LoomOpsTestBase):
         self.assertFalse((t / "ext_link").is_symlink())
 
 
+class TestRealWorldRateLimitDetectionAndNoFalsePositives(LoomTestBase):
+    def test_rate_limit_regex_real_cli_and_api_patterns_without_false_positives(self):
+        real_errors = (
+            "HTTP 429 Too Many Requests",
+            "HTTP/2 429",
+            "HTTP/1.1 529",
+            "529 Overloaded",
+            '{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}',
+            '{"type":"error","error":{"type":"rate_limit_error","message":"Please slow down"}}',
+            '{"status": 429, "message": "try again"}',
+            '{"error": {"code": 429, "message": "slow down"}}',
+            '{"statusCode": 529}',
+            "Claude AI usage limit reached|1735000000",
+            "You've hit your limit · resets 3pm",
+            "You have reached your 5-hour limit",
+            "Rate limit reached for gpt-4o",
+            "quota exceeded",
+            "Error: insufficient_quota",
+            '{"error": {"code": 429, "status": "RESOURCE_EXHAUSTED"}}',
+            "gRPC status: RESOURCE_EXHAUSTED",
+            '{"reason": "rateLimitExceeded"}',
+            'HTTP 402: {"error":{"message":"Insufficient Balance"}}',
+        )
+        for sample in real_errors:
+            with self.subTest(real=sample):
+                self.assertTrue(agents_mod.is_rate_limit_error(sample), f"missed: {sample!r}")
+
+        benign_outputs = (
+            "Processed 429 records in 1.2s",
+            "line 529: AssertionError",
+            "Listening on 127.0.0.1:5030",
+            "429 passed in 3.21s",
+            "FAILED tests/test_net.py::test_rate_limit_parser",
+            "exit code 0: 429 items",
+        )
+        for sample in benign_outputs:
+            with self.subTest(benign=sample):
+                self.assertFalse(agents_mod.is_rate_limit_error(sample), f"false positive: {sample!r}")
+
+    def test_cli_rc0_benign_stderr_never_cools_down_while_real_cli_and_api_limits_do(self):
+        t = self.make_thread("t_rl_e2e")
+        bin_dir = self.root / "fake_cli_bin"
+        bin_dir.mkdir()
+
+        def _make_stub(name: str, body: str) -> None:
+            p = bin_dir / name
+            p.write_text(f"#!{sys.executable}\n{body}\n", encoding="utf-8")
+            p.chmod(0o755)
+
+        # 1. `claude` exits 0 printing "429" / "rate limit" to stderr/stdout -> MUST NOT trip cooldown.
+        _make_stub(
+            "claude",
+            "import sys\n"
+            "print('pytest: 429 tests passed')\n"
+            "print('HTTP 429 rate limit test fixture ok', file=sys.stderr)\n"
+            "sys.exit(0)\n",
+        )
+        # 2. `codex` exits 1 with benign non-rate-limit error printing "429" -> MUST NOT trip cooldown.
+        _make_stub(
+            "codex",
+            "import sys\n"
+            "print('AssertionError on line 529: expected 429 got 428', file=sys.stderr)\n"
+            "sys.exit(1)\n",
+        )
+        # 3. `agy` exits 1 with real Gemini RESOURCE_EXHAUSTED -> MUST trip cooldown.
+        _make_stub(
+            "agy",
+            "import sys\n"
+            "print('gRPC status: RESOURCE_EXHAUSTED', file=sys.stderr)\n"
+            "sys.exit(1)\n",
+        )
+        # 4. `grok` closes the cycle cleanly (fallback target after `agy` / `claude`).
+        _make_stub(
+            "grok",
+            "import os, pathlib, subprocess, sys\n"
+            "root = pathlib.Path(os.environ['LOOM_ROOT'])\n"
+            "(root / 'STATE.md').write_text("
+            "'# State\\n\\n## Big picture\\nFallback ok.\\n\\n## Next\\nAfter fallback.\\n\\n"
+            "## Waiting on the researcher\\nNothing.\\n', encoding='utf-8')\n"
+            f"subprocess.run([{sys.executable!r}, {str(LOOM_SCRIPT)!r}, 'done', 'principle', "
+            "'Closed cycle via grok fallback after rate limit.'], cwd=root, check=True)\n",
+        )
+        # 5. `dsh` exits 1 with DeepSeek Insufficient Balance -> MUST trip cooldown.
+        _make_stub(
+            "dsh",
+            "import sys\n"
+            "print('HTTP 402: {\"error\":{\"message\":\"Insufficient Balance\"}}', file=sys.stderr)\n"
+            "sys.exit(1)\n",
+        )
+
+        old_path = os.environ.get("PATH", "")
+        with mock.patch.dict(os.environ, {"PATH": f"{bin_dir}{os.pathsep}{old_path}", "LOOM_COOLDOWN_SECONDS": "60"}):
+            with contextlib.redirect_stdout(io.StringIO()):
+                # Direct invoke checks for rc == 0 and benign rc == 1.
+                specs_ok = agents_mod.resolve_specs("claude")
+                res_rc0 = agents_mod.invoke(specs_ok[0], "brief", t, dict(os.environ))
+                self.assertTrue(res_rc0.ok)
+                self.assertFalse(res_rc0.rate_limited)
+                self.assertEqual(agents_mod.active_cooldowns(), {})
+
+                specs_benign = agents_mod.resolve_specs("codex")
+                res_benign = agents_mod.invoke(specs_benign[0], "brief", t, dict(os.environ))
+                self.assertFalse(res_benign.ok)
+                self.assertFalse(res_benign.rate_limited)
+
+                # Real `dsh` quota error trips rate_limited=True.
+                res_dsh = agents_mod.invoke(agents_mod.resolve_specs("dsh")[0], "brief", t, dict(os.environ))
+                self.assertTrue(res_dsh.rate_limited)
+
+            # End-to-end `loom run --agent agy,grok`: agy hits RESOURCE_EXHAUSTED, cools down `agy`,
+            # and falls back cleanly to `grok` which closes cycle 1!
+            code, out = self.run_loom("run", "--home", str(t), "--agent", "agy,grok", "--max-cycles", "1", "--pause", "0")
+            self.assertEqual(code, 0, out)
+            self.assertIn("cooling down provider 'agy'", out)
+            self.assertIn("agy", agents_mod.active_cooldowns())
+            self.assertEqual(len(loom.Thread(str(t)).cycles()), 1)
+
+            # Overwrite `claude` with Anthropic `rate_limit_error` and verify it cools down too.
+            _make_stub(
+                "claude",
+                "import sys\n"
+                "print('{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"slow down\"}}', file=sys.stderr)\n"
+                "sys.exit(1)\n",
+            )
+            with contextlib.redirect_stdout(io.StringIO()):
+                res_cl = agents_mod.invoke(agents_mod.resolve_specs("claude")[0], "brief", t, dict(os.environ))
+            self.assertTrue(res_cl.rate_limited)
+
+        # Direct API: HTTP 200 error envelope with `rate_limit_error` + HTTP 529 `overloaded_error`.
+        spec_api = agents_mod.resolve_specs("anthropic")[0]
+        with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "sk-test"}):
+            with mock.patch.object(
+                agents_mod, "_http_post_json",
+                return_value={"error": {"type": "rate_limit_error", "code": 429}},
+            ):
+                res_200_rl = agents_mod.invoke(spec_api, "prompt", t, dict(os.environ))
+            self.assertTrue(res_200_rl.rate_limited, res_200_rl.reason)
+
+            with mock.patch.object(
+                agents_mod, "_http_post_json",
+                side_effect=agents_mod.RateLimitError("HTTP 529: overloaded_error", retry_after=15.0),
+            ):
+                res_529 = agents_mod.invoke(spec_api, "prompt", t, dict(os.environ))
+            self.assertTrue(res_529.rate_limited)
+            self.assertEqual(res_529.retry_after, 15.0)
+
+        # Interactive `app` provider and empty provider never record or report cooldowns.
+        cd_file = Path(os.environ["LOOM_COOLDOWN_FILE"])
+        cd_file.unlink(missing_ok=True)
+        self.assertEqual(agents_mod.record_cooldown("app", seconds=60.0, reason="ignored"), 0.0)
+        self.assertEqual(agents_mod.record_cooldown("", seconds=60.0, reason="ignored"), 0.0)
+        self.assertFalse(cd_file.exists())
+        self.assertNotIn("app", agents_mod.active_cooldowns())
+        cd_file.parent.mkdir(parents=True, exist_ok=True)
+        cd_file.write_text(json.dumps({"version": 1, "entries": {"app": {"until": time.time() + 120, "hits": 1, "reason": "x"}}}), encoding="utf-8")
+        self.assertEqual(agents_mod.cooldown_remaining("app"), (0.0, ""))
+
+
 if __name__ == "__main__":
     unittest.main()

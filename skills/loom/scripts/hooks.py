@@ -203,6 +203,20 @@ def _find_thread_root(start: Path) -> Path | None:
     return None
 
 
+def _find_git_toplevel(start: Path) -> Path | None:
+    try:
+        here = start.expanduser().resolve()
+    except (OSError, ValueError, RuntimeError):
+        return None
+    for folder in (here, *here.parents):
+        try:
+            if (folder / ".git").exists():
+                return folder
+        except OSError:
+            continue
+    return None
+
+
 def _find_thread_root_for_target(target: Path) -> Path | None:
     try:
         probe = target if target.is_dir() else target.parent
@@ -1211,6 +1225,7 @@ def _git_path_protected_reason(
     mutating_out: list[tuple[Path, bool, bool]] | None = None,
     creating: bool = False,
     deleting: bool = False,
+    work_trees: set[Path] | None = None,
 ) -> str | None:
     if "\x00" in raw_path:
         return "Loom guard: NUL byte is not allowed in path or command."
@@ -1221,12 +1236,25 @@ def _git_path_protected_reason(
         clean_path = "."
     resolve_bases = list(bases)
     if is_top:
-        for base in list(bases):
-            b_root = _find_thread_root(base)
-            if b_root is not None and b_root not in resolve_bases:
-                resolve_bases.append(b_root)
-        if root is not None and root not in resolve_bases:
-            resolve_bases.append(root)
+        top_bases: list[Path] = []
+        wt_set = work_trees or set()
+        found_git_top = False
+        for base in bases:
+            if base in wt_set:
+                cands = [base]
+            else:
+                git_top = _find_git_toplevel(base)
+                if git_top is not None:
+                    found_git_top = True
+                    cands = [git_top]
+                else:
+                    cands = [base, _find_thread_root(base)]
+            for cand in cands:
+                if cand is not None and cand not in top_bases:
+                    top_bases.append(cand)
+        if not found_git_top and root is not None and root not in top_bases:
+            top_bases.append(root)
+        resolve_bases = top_bases
     for base in resolve_bases:
         b_root = _find_thread_root(base)
         active_root = root if root is not None else b_root
@@ -1288,9 +1316,11 @@ def _git_protected_reason(
     subcmd = rest[0][0].lower()
     sub_args = [x for x, _ in rest[1:]]
     check_bases = [git_cwd]
+    wt_bases: set[Path] = set()
     for raw_wt, seen_cwd in raw_work_trees:
         for base in (seen_cwd, git_cwd):
             wt_path = _resolve_dir(raw_wt, base)
+            wt_bases.add(wt_path)
             if wt_path not in check_bases:
                 check_bases.append(wt_path)
 
@@ -1312,7 +1342,7 @@ def _git_protected_reason(
         for p, _ in spos:
             reason = _git_path_protected_reason(
                 p, check_bases, root, is_sealed,
-                mutating_out=mutating_out, creating=(subcmd == "mv"), deleting=True,
+                mutating_out=mutating_out, creating=(subcmd == "mv"), deleting=True, work_trees=wt_bases,
             )
             if reason:
                 return reason
@@ -1338,7 +1368,7 @@ def _git_protected_reason(
         for p in path_tokens:
             reason = _git_path_protected_reason(
                 p, check_bases, root, is_sealed,
-                mutating_out=mutating_out if has_dash else None, creating=has_dash,
+                mutating_out=mutating_out if has_dash else None, creating=has_dash, work_trees=wt_bases,
             )
             if reason:
                 return reason
@@ -1356,7 +1386,7 @@ def _git_protected_reason(
         for p, _ in spos:
             reason = _git_path_protected_reason(
                 p, check_bases, root, is_sealed,
-                mutating_out=None if staged_only else mutating_out, creating=not staged_only,
+                mutating_out=None if staged_only else mutating_out, creating=not staged_only, work_trees=wt_bases,
             )
             if reason:
                 return reason
@@ -1368,7 +1398,7 @@ def _git_protected_reason(
             return None
         for p in ([p for p, _ in spos] or ["."]):
             reason = _git_path_protected_reason(
-                p, check_bases, root, is_sealed, mutating_out=mutating_out, deleting=True,
+                p, check_bases, root, is_sealed, mutating_out=mutating_out, deleting=True, work_trees=wt_bases,
             )
             if reason:
                 return reason

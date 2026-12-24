@@ -47,7 +47,7 @@ import time
 import tomllib
 from pathlib import Path
 
-__version__ = "1.2.1"
+__version__ = "1.2.2"
 
 STORE = ".loom"
 
@@ -404,10 +404,51 @@ def me() -> str:
     return f"{shlex.quote(sys.executable)} {shlex.quote(str(Path(__file__).resolve()))}"
 
 
+_MD_FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+
+
+def _iter_md_lines(text: str):
+    """Yield `(line, in_fence)` across Markdown lines, tracking CommonMark ```/~~~ fences."""
+    fence_char, fence_len = "", 0
+    for line in text.lstrip("\ufeff").splitlines():
+        if fence_char:
+            stripped = line.lstrip(" ")
+            if (
+                len(line) - len(stripped) <= 3
+                and stripped.startswith(fence_char * fence_len)
+                and not stripped.lstrip(fence_char).strip(" \t")
+            ):
+                fence_char, fence_len = "", 0
+            yield line, True
+            continue
+        match = _MD_FENCE_OPEN_RE.match(line)
+        if match:
+            marker, rest = match.group(1), match.group(2)
+            if marker[0] != "`" or "`" not in rest:
+                fence_char, fence_len = marker[0], len(marker)
+                yield line, True
+                continue
+        yield line, False
+
+
+def _render_state_for_brief(text: str) -> str:
+    """Drop STATE.md title preamble and demote real (non-fenced) `## ` headings to `### `."""
+    lines = list(_iter_md_lines(text))
+    first_h2 = next(
+        (idx for idx, (line, in_fence) in enumerate(lines) if not in_fence and line.startswith("## ")),
+        None,
+    )
+    chosen = lines[first_h2:] if first_h2 is not None else lines
+    return "\n".join(
+        ("### " + line[3:].strip()) if (not in_fence and line.startswith("## ")) else line
+        for line, in_fence in chosen
+    ).strip()
+
+
 def sections(text: str) -> dict[str, str]:
     found, name = {}, None
-    for line in text.lstrip("\ufeff").splitlines():
-        if line.startswith("## "):
+    for line, in_fence in _iter_md_lines(text):
+        if not in_fence and line.startswith("## "):
             name = line[3:].strip().lower()
             found[name] = []
         elif name is not None:
@@ -1654,15 +1695,26 @@ _GIT_OP_MARKERS = (
 )
 
 
-def _run_git(git_bin: str, cwd: Path, git_args: list[str], *, text: bool = True) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        [git_bin, "-C", str(cwd), *git_args],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=text,
-        timeout=30,
-        env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
-    )
+def _run_git(
+    git_bin: str,
+    cwd: Path,
+    git_args: list[str],
+    *,
+    text: bool = True,
+    input_data: bytes | str | None = None,
+) -> subprocess.CompletedProcess:
+    kwargs: dict = {
+        "cwd": str(cwd),
+        "capture_output": True,
+        "text": text,
+        "timeout": 30,
+        "env": {**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+    }
+    if input_data is not None:
+        kwargs["input"] = input_data
+    else:
+        kwargs["stdin"] = subprocess.DEVNULL
+    return subprocess.run([git_bin, "-C", str(cwd), *git_args], **kwargs)
 
 
 def _resolve_git_repo(git_bin: str, thread: Thread) -> tuple[tuple[Path, Path, Path, Path] | None, str | None]:
@@ -1907,7 +1959,7 @@ def inspect(thread: Thread) -> dict:
         budget_problems.append(f"{STATE} is {lines} lines; the limit is {budget['state_lines']}. "
                                "Rewrite it shorter: keep what the next cycle needs, drop the history.")
     used, free = disk(thread.root)
-    cleaned_at = max((c.get("disk", 0) for c in cycles if c.get("kind") == "cleanup"),
+    cleaned_at = max((_safe_int(c.get("disk"), 0) for c in cycles if c.get("kind") == "cleanup"),
                      default=-1)  # a clean-up is asked for again only once the disk is fuller
     if used >= config["resources"]["disk_stop_at"]:
         disk_problems.append(f"The disk is {used}% full. Stop writing. Free space now, starting "
@@ -2044,9 +2096,7 @@ def render_brief(thread: Thread, gpu_override: str | None = None) -> str:
     out += ["", "## Charter (fixed; you do not edit it)", ""]
     for name in CHARTER_SECTIONS:
         out += [f"**{name.capitalize()}.** {flat(sections(thread.text(CHARTER)).get(name, ''))}", ""]
-    state = thread.text(STATE)
-    state = state[state.find("## "):] if "## " in state else state  # drop the file's own title
-    out += ["## State", "", state.strip().replace("\n## ", "\n### ").replace("## ", "### ", 1),
+    out += ["## State", "", _render_state_for_brief(thread.text(STATE)),
             "", "## Where things stand", "",
             f"- {report['facts']}"]
     if gpu_spec:
@@ -2646,7 +2696,7 @@ def describe(thread: Thread, live: dict | None = None) -> list[str]:
     out = [head, f"  goal  {first_line(charter.get('goal'))}"]
     if last:
         via = f" [{last['agent']}]" if last.get("agent") else ""
-        out.append(f"  last  {clip(str(last.get('note', '')), 110)}{via}")
+        out.append(f"  last  {clip(str(last.get('note') or ''), 110)}{via}")
     next_line = first_line(state.get("next"))
     if next_line or not report["finished"]:
         out.append(f"  next  {next_line}")
@@ -2674,7 +2724,7 @@ def cmd_threads(args) -> int:
             live = running_info(thread)
             _record_live_gpu_owners(live, thread.root.name, gpu_owners)
             print("\n".join(describe(thread, live)) + "\n")
-        except LoomError as exc:
+        except (LoomError, OSError) as exc:
             had_error = True
             print(f"{root.name}: ERROR ({exc})\n")
     for idx, owners in sorted(gpu_owners.items()):
@@ -3718,7 +3768,7 @@ def watch_snapshot(roots: list[Path]) -> dict:
                 agent_col = str((last or {}).get("agent") or (last_run or {}).get("agent") or "-")
                 gpu_col = "-"
                 cyc_col = f"c{last.get('n', '?')}({last.get('kind', '?')})" if last else "c0"
-            note = str(last.get("note", "")) if last else first_line(sections(thread.text(CHARTER)).get("goal"))
+            note = str(last.get("note") or "") if last else first_line(sections(thread.text(CHARTER)).get("goal"))
             asks = state.get("waiting on the researcher")
             ask_items = []
             if not blank(asks):
