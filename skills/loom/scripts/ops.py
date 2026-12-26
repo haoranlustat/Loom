@@ -1474,10 +1474,7 @@ def _sanitize_alias_error(path: Path, exc: Exception) -> str:
     return msg
 
 
-def cmd_doctor(args, core) -> int:
-    checks: list[dict] = []
-
-    # Locate optional thread target cleanly without failing outside threads.
+def _doctor_resolve_target(args, core) -> tuple[Path, bool, object | None, str | None, bool, str]:
     explicit = args.folder or args.home
     target_dir = Path(explicit).expanduser().resolve() if explicit else Path.cwd().resolve()
     thread = None
@@ -1496,8 +1493,16 @@ def cmd_doctor(args, core) -> int:
             thread = core.Thread(None)
         except (core.LoomError, OSError):
             thread = None
+    try:
+        target_is_dir = target_dir.is_dir()
+    except OSError:
+        target_is_dir = False
+    return target_dir, target_is_dir, thread, explicit, explicit_missing, explicit_error
 
-    # 1. python
+
+def _doctor_env_checks(target_dir: Path, target_is_dir: bool, thread, core) -> list[dict]:
+    checks: list[dict] = []
+
     ver = sys.version_info
     checks.append({
         "name": "python",
@@ -1505,7 +1510,6 @@ def cmd_doctor(args, core) -> int:
         "detail": f"Python {ver.major}.{ver.minor}.{ver.micro}",
     })
 
-    # 2. git
     git_bin = shutil.which("git")
     checks.append({
         "name": "git",
@@ -1513,124 +1517,81 @@ def cmd_doctor(args, core) -> int:
         "detail": git_bin if git_bin else "git not found in PATH (auto_commit and rollback unavailable)",
     })
 
-    # 3. gpus & pool_dir writability
     found_gpus = core.gpus()
-    try:
-        target_is_dir = target_dir.is_dir()
-    except OSError:
-        target_is_dir = False
     pool_base = thread.root if thread is not None else (target_dir if target_is_dir else Path.cwd())
     pool_dir = core._pool.default_pool_dir(pool_base)
     pool_ok, pool_err = _check_dir_writable(pool_dir)
-    leases = core._pool.pool_status(pool_dir) if pool_dir.is_dir() else {}
+    leases: dict = {}
+    if pool_ok:
+        try:
+            if pool_dir.is_dir():
+                leases = core._pool.pool_status(pool_dir)
+        except OSError:
+            leases = {}
     active_leases = sum(1 for holder in leases.values() if holder is not None)
     if not pool_ok:
-        gpu_status = "fail"
-        gpu_detail = pool_err
+        gpu_status, gpu_detail = "fail", pool_err
     elif found_gpus:
         gpu_status = "ok"
-        gpu_detail = (
-            f"{len(found_gpus)} GPU(s) detected; pool_dir={pool_dir} "
-            f"({active_leases} active lease(s))"
-        )
+        gpu_detail = f"{len(found_gpus)} GPU(s) detected; pool_dir={pool_dir} ({active_leases} active lease(s))"
     else:
         gpu_status = "warn"
         gpu_detail = f"no GPUs detected (CPU-only); pool_dir={pool_dir} ({active_leases} active lease(s))"
     checks.append({
-        "name": "gpus",
-        "status": gpu_status,
-        "detail": gpu_detail,
-        "count": len(found_gpus),
-        "active_leases": active_leases,
+        "name": "gpus", "status": gpu_status, "detail": gpu_detail,
+        "count": len(found_gpus), "active_leases": active_leases,
     })
 
-    # 4. cooldowns
     cds = core._agents.active_cooldowns()
     if cds:
-        cd_parts = [
-            f"{prov} ({int(math.ceil(info['remaining']))}s)"
-            for prov, info in sorted(cds.items())
-        ]
-        checks.append({
-            "name": "cooldowns",
-            "status": "warn",
-            "detail": ", ".join(cd_parts),
-            "active": sorted(cds),
-        })
+        cd_parts = [f"{prov} ({int(math.ceil(info['remaining']))}s)" for prov, info in sorted(cds.items())]
+        checks.append({"name": "cooldowns", "status": "warn", "detail": ", ".join(cd_parts), "active": sorted(cds)})
     else:
-        checks.append({
-            "name": "cooldowns",
-            "status": "ok",
-            "detail": "none active",
-            "active": [],
-        })
+        checks.append({"name": "cooldowns", "status": "ok", "detail": "none active", "active": []})
 
-    # 5. clis (shutil.which ONLY — never invoke external CLIs)
-    cli_found: dict[str, bool] = {}
-    for name in CLI_NAMES:
-        binary = core._agents.CLI_PRESETS[name][0]
-        cli_found[name] = bool(shutil.which(binary))
+    cli_found = {name: bool(shutil.which(core._agents.CLI_PRESETS[name][0])) for name in CLI_NAMES}
     ready_clis = [name for name in CLI_NAMES if cli_found[name]]
     checks.append({
         "name": "clis",
         "status": "ok" if ready_clis else "warn",
         "detail": (
             "found: " + ", ".join(ready_clis)
-            if ready_clis
-            else "none found (checked: " + ", ".join(CLI_NAMES) + ")"
+            if ready_clis else "none found (checked: " + ", ".join(CLI_NAMES) + ")"
         ),
         "found": cli_found,
     })
 
-    # 6. apis (env var NAMES + booleans ONLY — NEVER expose secret values or prefixes!)
-    api_env_set: dict[str, bool] = {
-        env_key: bool(os.environ.get(env_key, "").strip())
-        for env_key in API_ENV_NAMES
-    }
+    # Env var NAMES + booleans ONLY — NEVER expose secret values or prefixes.
+    api_env_set = {env_key: bool(os.environ.get(env_key, "").strip()) for env_key in API_ENV_NAMES}
     set_env_names = [env_key for env_key in API_ENV_NAMES if api_env_set[env_key]]
     raw_api_base = os.environ.get("LOOM_API_BASE", "").strip()
     local_api = bool(raw_api_base and core._agents._is_local_url(raw_api_base))
-    api_ready = bool(set_env_names or local_api)
-    if api_ready:
-        names = list(set_env_names)
-        if local_api:
-            names.append("LOOM_API_BASE (local)")
-        api_status = "ok"
-        api_detail = "set: " + ", ".join(names)
+    if set_env_names or local_api:
+        names = [*set_env_names, *(["LOOM_API_BASE (local)"] if local_api else [])]
+        api_status, api_detail = "ok", "set: " + ", ".join(names)
     elif ready_clis:
-        api_status = "ok"
-        api_detail = "none set (CLI agents available)"
+        api_status, api_detail = "ok", "none set (CLI agents available)"
     else:
-        api_status = "warn"
-        api_detail = "none set (and no CLI agents found)"
+        api_status, api_detail = "warn", "none set (and no CLI agents found)"
     checks.append({
-        "name": "apis",
-        "status": api_status,
-        "detail": api_detail,
-        "env": api_env_set,
-        "local_api": local_api,
+        "name": "apis", "status": api_status, "detail": api_detail,
+        "env": api_env_set, "local_api": local_api,
     })
 
-    # 7. user_aliases (~/.loom/agents.toml or $LOOM_AGENTS_FILE)
     raw_agents_file = os.environ.get("LOOM_AGENTS_FILE")
     agents_path = Path(raw_agents_file).expanduser() if raw_agents_file else Path.home() / ".loom" / "agents.toml"
     try:
         has_agents_file = agents_path.is_file()
     except OSError as exc:
-        has_agents_file = False
         checks.append({
-            "name": "user_aliases",
-            "status": "fail",
-            "detail": f"{agents_path} could not be accessed: {exc}",
-            "aliases": [],
+            "name": "user_aliases", "status": "fail",
+            "detail": f"{agents_path} could not be accessed: {exc}", "aliases": [],
         })
     else:
         if not has_agents_file:
             checks.append({
-                "name": "user_aliases",
-                "status": "ok",
-                "detail": f"{agents_path} not present (using built-ins)",
-                "aliases": [],
+                "name": "user_aliases", "status": "ok",
+                "detail": f"{agents_path} not present (using built-ins)", "aliases": [],
             })
         else:
             try:
@@ -1638,190 +1599,136 @@ def cmd_doctor(args, core) -> int:
                 alias_names = sorted(str(k) for k in aliases)
                 sample = (", ".join(alias_names)) if alias_names else "none"
                 checks.append({
-                    "name": "user_aliases",
-                    "status": "ok",
+                    "name": "user_aliases", "status": "ok",
                     "detail": f"{agents_path} valid ({len(alias_names)} alias(es): {sample})",
                     "aliases": alias_names,
                 })
             except (core._agents.AgentError, OSError) as exc:
                 checks.append({
-                    "name": "user_aliases",
-                    "status": "fail",
-                    "detail": _sanitize_alias_error(agents_path, exc),
-                    "aliases": [],
+                    "name": "user_aliases", "status": "fail",
+                    "detail": _sanitize_alias_error(agents_path, exc), "aliases": [],
                 })
+    return checks
 
-    # 8. claude_hooks, codex_hooks & antigravity_hooks (with stale script path detection)
-    hook_home = str(thread.root) if thread is not None else (str(target_dir) if target_is_dir else None)
 
-    def _build_hook_check(check_name: str, client: str, reinstall_cmd: str, label: str) -> dict:
-        try:
-            proj_path = core._hooks.resolve_settings_path("project", None, hook_home, client=client)
-            user_path = core._hooks.resolve_settings_path("user", None, hook_home, client=client)
-            proj_info = core._hooks.hooks_health(proj_path, client)
-            user_info = core._hooks.hooks_health(user_path, client)
-        except (core._hooks.HookError, OSError) as exc:
-            return {
-                "name": check_name,
-                "status": "warn",
-                "detail": f"could not inspect hooks ({exc})",
-                "project": [],
-                "user": [],
-                "stale": [],
-            }
-        proj_events = list(proj_info.get("events") or [])
-        user_events = list(user_info.get("events") or [])
-        stale = sorted(set(proj_info.get("missing_scripts") or []) | set(user_info.get("missing_scripts") or []))
-
-        ready = ("PreToolUse" in proj_events and "Stop" in proj_events) or (
-            "PreToolUse" in user_events and "Stop" in user_events
-        )
-        if stale:
-            status = "warn"
-            detail = (
-                f"stale hook script missing on disk ({', '.join(stale)}); "
-                f"re-run `{reinstall_cmd}`"
-            )
-        elif ready:
-            where = []
-            if proj_events:
-                where.append(f"project ({', '.join(proj_events)})")
-            if user_events:
-                where.append(f"user ({', '.join(user_events)})")
-            status = "ok"
-            detail = "installed: " + "; ".join(where)
-        else:
-            status = "warn"
-            detail = f"not installed (optional: run `{reinstall_cmd}` for {label})"
+def _doctor_hook_check(
+    check_name: str,
+    client: str,
+    reinstall_cmd: str,
+    label: str,
+    hook_home: str | None,
+    core,
+) -> dict:
+    try:
+        proj_path = core._hooks.resolve_settings_path("project", None, hook_home, client=client)
+        user_path = core._hooks.resolve_settings_path("user", None, hook_home, client=client)
+        proj_info = core._hooks.hooks_health(proj_path, client)
+        user_info = core._hooks.hooks_health(user_path, client)
+    except (core._hooks.HookError, OSError) as exc:
         return {
-            "name": check_name,
-            "status": status,
-            "detail": detail,
-            "project": proj_events,
-            "user": user_events,
-            "stale": stale,
+            "name": check_name, "status": "warn",
+            "detail": f"could not inspect hooks ({exc})",
+            "project": [], "user": [], "stale": [],
         }
+    proj_events = list(proj_info.get("events") or [])
+    user_events = list(user_info.get("events") or [])
+    stale = sorted(set(proj_info.get("missing_scripts") or []) | set(user_info.get("missing_scripts") or []))
+    ready = ("PreToolUse" in proj_events and "Stop" in proj_events) or (
+        "PreToolUse" in user_events and "Stop" in user_events
+    )
+    if stale:
+        status = "warn"
+        detail = f"stale hook script missing on disk ({', '.join(stale)}); re-run `{reinstall_cmd}`"
+    elif ready:
+        where = [
+            *([] if not proj_events else [f"project ({', '.join(proj_events)})"]),
+            *([] if not user_events else [f"user ({', '.join(user_events)})"]),
+        ]
+        status, detail = "ok", "installed: " + "; ".join(where)
+    else:
+        status, detail = "warn", f"not installed (optional: run `{reinstall_cmd}` for {label})"
+    return {
+        "name": check_name, "status": status, "detail": detail,
+        "project": proj_events, "user": user_events, "stale": stale,
+    }
 
-    checks.append(_build_hook_check(
-        "claude_hooks", "claude", "loom hooks install", "interactive Claude Code",
-    ))
-    checks.append(_build_hook_check(
-        "codex_hooks", "codex", "loom hooks install --client codex", "OpenAI Codex CLI",
-    ))
-    checks.append(_build_hook_check(
-        "antigravity_hooks", "antigravity", "loom hooks install --client antigravity", "Antigravity",
-    ))
 
-    # 9. thread_* checks (only if pointing at / inside a thread, or explicit path missing/invalid)
+def _doctor_thread_checks(
+    thread,
+    explicit: str | None,
+    explicit_missing: bool,
+    explicit_error: str,
+    core,
+) -> list[dict]:
     if explicit_missing:
-        checks.append({
-            "name": "thread_config",
-            "status": "fail",
-            "detail": f"folder not found: {explicit}",
-        })
-    elif explicit_error:
-        checks.append({
-            "name": "thread_config",
-            "status": "fail",
-            "detail": explicit_error,
-        })
-    elif thread is not None:
-        config_ok = False
-        try:
-            thread.config()
-            thread.cycles()
-            config_ok = True
-            checks.append({
-                "name": "thread_config",
-                "status": "ok",
-                "detail": f"{core.CONFIG} and cycles.jsonl valid",
-            })
-        except (core.LoomError, OSError) as exc:
-            checks.append({
-                "name": "thread_config",
-                "status": "fail",
-                "detail": str(exc),
-            })
+        return [{"name": "thread_config", "status": "fail", "detail": f"folder not found: {explicit}"}]
+    if explicit_error:
+        return [{"name": "thread_config", "status": "fail", "detail": explicit_error}]
+    if thread is None:
+        return []
 
-        try:
-            sealed = thread.seal()
-            if sealed == "sealed":
-                checks.append({
-                    "name": "thread_seal",
-                    "status": "ok",
-                    "detail": f"{core.CHARTER} and {core.CONFIG} sealed",
-                })
-            elif sealed == "unsealed":
-                checks.append({
-                    "name": "thread_seal",
-                    "status": "warn",
-                    "detail": "not sealed yet (run `loom seal`)",
-                })
-            else:
-                checks.append({
-                    "name": "thread_seal",
-                    "status": "fail",
-                    "detail": f"{core.CHARTER} or {core.CONFIG} changed after sealing",
-                })
-        except (core.LoomError, OSError) as exc:
-            checks.append({
-                "name": "thread_seal",
-                "status": "fail",
-                "detail": str(exc),
-            })
+    checks: list[dict] = []
+    config_ok = False
+    try:
+        thread.config()
+        thread.cycles()
+        config_ok = True
+        checks.append({"name": "thread_config", "status": "ok", "detail": f"{core.CONFIG} and cycles.jsonl valid"})
+    except (core.LoomError, OSError) as exc:
+        checks.append({"name": "thread_config", "status": "fail", "detail": str(exc)})
 
-        if config_ok:
-            try:
-                rep = core.inspect(thread)
-                if rep["disk"] >= rep["stop_at"]:
-                    checks.append({
-                        "name": "thread_budget",
-                        "status": "fail",
-                        "detail": f"disk {rep['disk']}% >= stop_at {rep['stop_at']}%",
-                    })
-                elif rep["budget_problems"] or rep["disk_problems"]:
-                    probs = rep["budget_problems"] + rep["disk_problems"]
-                    checks.append({
-                        "name": "thread_budget",
-                        "status": "warn",
-                        "detail": "; ".join(probs),
-                    })
-                else:
-                    checks.append({
-                        "name": "thread_budget",
-                        "status": "ok",
-                        "detail": rep["facts"],
-                    })
-            except (core.LoomError, OSError) as exc:
-                checks.append({
-                    "name": "thread_budget",
-                    "status": "fail",
-                    "detail": str(exc),
-                })
-
-        live = core.running_info(thread)
-        try:
-            stop_present = (thread.store / "STOP").exists()
-        except OSError:
-            stop_present = False
-        if live is not None:
-            checks.append({
-                "name": "thread_lock",
-                "status": "ok",
-                "detail": f"active runner ({core._format_runner_info(live)})",
-            })
-        elif stop_present:
-            checks.append({
-                "name": "thread_lock",
-                "status": "warn",
-                "detail": ".loom/STOP present (cleared on next `loom run`)",
-            })
+    try:
+        sealed = thread.seal()
+        if sealed == "sealed":
+            checks.append({"name": "thread_seal", "status": "ok", "detail": f"{core.CHARTER} and {core.CONFIG} sealed"})
+        elif sealed == "unsealed":
+            checks.append({"name": "thread_seal", "status": "warn", "detail": "not sealed yet (run `loom seal`)"})
         else:
-            checks.append({
-                "name": "thread_lock",
-                "status": "ok",
-                "detail": "idle (no active runner lock)",
-            })
+            checks.append({"name": "thread_seal", "status": "fail", "detail": f"{core.CHARTER} or {core.CONFIG} changed after sealing"})
+    except (core.LoomError, OSError) as exc:
+        checks.append({"name": "thread_seal", "status": "fail", "detail": str(exc)})
+
+    if config_ok:
+        try:
+            rep = core.inspect(thread)
+            if rep["disk"] >= rep["stop_at"]:
+                checks.append({
+                    "name": "thread_budget", "status": "fail",
+                    "detail": f"disk {rep['disk']}% >= stop_at {rep['stop_at']}%",
+                })
+            elif rep["budget_problems"] or rep["disk_problems"]:
+                probs = rep["budget_problems"] + rep["disk_problems"]
+                checks.append({"name": "thread_budget", "status": "warn", "detail": "; ".join(probs)})
+            else:
+                checks.append({"name": "thread_budget", "status": "ok", "detail": rep["facts"]})
+        except (core.LoomError, OSError) as exc:
+            checks.append({"name": "thread_budget", "status": "fail", "detail": str(exc)})
+
+    live = core.running_info(thread)
+    try:
+        stop_present = (thread.store / "STOP").exists()
+    except OSError:
+        stop_present = False
+    if live is not None:
+        checks.append({"name": "thread_lock", "status": "ok", "detail": f"active runner ({core._format_runner_info(live)})"})
+    elif stop_present:
+        checks.append({"name": "thread_lock", "status": "warn", "detail": ".loom/STOP present (cleared on next `loom run`)"})
+    else:
+        checks.append({"name": "thread_lock", "status": "ok", "detail": "idle (no active runner lock)"})
+    return checks
+
+
+def cmd_doctor(args, core) -> int:
+    target_dir, target_is_dir, thread, explicit, explicit_missing, explicit_error = _doctor_resolve_target(args, core)
+    checks = _doctor_env_checks(target_dir, target_is_dir, thread, core)
+    hook_home = str(thread.root) if thread is not None else (str(target_dir) if target_is_dir else None)
+    for name, client, cmd, label in (
+        ("claude_hooks", "claude", "loom hooks install", "interactive Claude Code"),
+        ("codex_hooks", "codex", "loom hooks install --client codex", "OpenAI Codex CLI"),
+        ("antigravity_hooks", "antigravity", "loom hooks install --client antigravity", "Antigravity"),
+    ):
+        checks.append(_doctor_hook_check(name, client, cmd, label, hook_home, core))
+    checks.extend(_doctor_thread_checks(thread, explicit, explicit_missing, explicit_error, core))
 
     has_fail = any(c["status"] == "fail" for c in checks)
     if args.json:
@@ -1836,13 +1743,11 @@ def cmd_doctor(args, core) -> int:
         hdr = f"Loom doctor · {thread.root}" if thread is not None else "Loom doctor (no thread)"
         print(hdr)
         for c in checks:
-            tag = c["status"].upper()
-            print(f"  [{tag:<4}] {c['name']:<18} {c['detail']}")
+            print(f"  [{c['status'].upper():<4}] {c['name']:<18} {c['detail']}")
         ok_n = sum(1 for c in checks if c["status"] == "ok")
         warn_n = sum(1 for c in checks if c["status"] == "warn")
         fail_n = sum(1 for c in checks if c["status"] == "fail")
         print(f"Summary: {ok_n} ok, {warn_n} warn, {fail_n} fail.")
-
     return 1 if has_fail else 0
 
 

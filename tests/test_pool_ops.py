@@ -3344,6 +3344,23 @@ class TestRealWorldTorturePortfolioAndGitOps(LoomOpsTestBase):
         finally:
             lease1.release()
 
+        # 5. report --json counts stepback cycles with code_changed > 0 in stepback_code_edits.
+        t_sb_rep = self.make_thread("t_rep_sb_code")
+        loom.append_jsonl(t_sb_rep / ".loom" / "cycles.jsonl", {
+            "n": 1, "ts": "2026-12-12T00:01:00Z", "kind": "stepback",
+            "note": "Stepback with recorded code edit.", "disk": 40, "next": "abc123",
+            "diff": {"added": 0, "removed": 0, "modified": 1, "code_changed": 2,
+                     "loc_delta": 3, "lines_added": 3, "lines_deleted": 0, "bytes_delta": 20, "state_delta": 0},
+        })
+        rep_sb = json.loads(self.ok("report", str(t_sb_rep), "--json"))
+        self.assertEqual(rep_sb["threads"][0]["stepback_code_edits"], 1)
+        self.assertEqual(rep_sb["summary"]["stepback_code_edits_total"], 1)
+
+        # 6. pool_request_count rejects zero/non-numeric pool:N specs cleanly.
+        for bad_pool in ("pool:0", "pool:abc"):
+            with self.assertRaises(pool_mod.PoolError):
+                pool_mod.pool_request_count(bad_pool)
+
 
 if __name__ == "__main__":
     unittest.main()

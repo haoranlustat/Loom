@@ -47,7 +47,7 @@ import time
 import tomllib
 from pathlib import Path
 
-__version__ = "1.2.2"
+__version__ = "1.2.3"
 
 STORE = ".loom"
 
@@ -3149,6 +3149,361 @@ def _validate_run_args(args) -> None:
         raise LoomError("--gpu-wait must be >= 0")
 
 
+def _add_nonneg_int(acc: int | None, val) -> int | None:
+    if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+        return (acc or 0) + val
+    return acc
+
+
+def _effective_attempt_timeout(
+    timeout: float,
+    stop_file: Path,
+    hours_deadline: float | None,
+) -> tuple[float | None, str | None]:
+    """Return `(effective_timeout, stop_reason)` clamped strictly to `hours_deadline`."""
+    if stop_file.exists():
+        return None, "stop"
+    eff: float | None = timeout if timeout > 0 else None
+    if hours_deadline is not None:
+        remaining = hours_deadline - time.monotonic()
+        if remaining <= 0:
+            return None, "hours"
+        eff = remaining if eff is None else min(eff, remaining)
+    return eff, None
+
+
+def _launch_bg_run(thread: Thread, args, gpu_spec: str, is_static_gpu: bool) -> int:
+    info = running_info(thread)
+    if info is not None:
+        raise LoomError(f"thread {thread.root.name} is already running ({_format_runner_info(info)})")
+    if is_static_gpu:
+        static_ids = _pool.parse_gpu_pool_list(gpu_spec)
+        cur_leases = _pool.pool_status(_pool.default_pool_dir(thread.root), static_ids)
+        for gid in static_ids:
+            holder = cur_leases.get(gid)
+            if holder:
+                who = holder.get("thread") or f"pid {holder.get('pid', '?')}"
+                raise _pool.PoolError(f"GPU {gid} is already leased by {who}")
+    return _spawn_background(thread, args)
+
+
+def _check_cycle_preflight(
+    thread: Thread,
+    config: dict,
+    args,
+    stop_file: Path,
+    hours_deadline: float | None,
+    log_max_bytes: int,
+    say,
+) -> tuple[dict | None, list[dict] | None, tuple[int, str] | None]:
+    """Run between-cycle stop, seal, completion, disk/quota, and wall-clock gates."""
+    _rotate_run_log(thread, log_max_bytes, in_process=True)
+    report = inspect(thread)
+    if stop_file.exists():
+        return None, None, (0, "stopped: .loom/STOP is present.")
+    if report["sealed"] != "sealed":
+        return None, None, (1, "stopped: " + report["blocking"][0])
+    cycles = thread.cycles()
+    if is_thread_finished(thread, report, cycles):
+        return None, cycles, (
+            0,
+            'stopped: the thread is already finished. Edit CHARTER.md and run `loom seal`, '
+            'or set a new "## Next" in STATE.md, to continue.',
+        )
+    if report["disk"] >= report["stop_at"] or report["thread_quota_problem"]:
+        scratch_dir = _safe_scratch_dir(thread, config)
+        if config["resources"].get("auto_clean_scratch") and scratch_dir is not None:
+            freed = clean_scratch(thread)
+            if freed:
+                say(f"auto-cleaned {config['resources']['scratch']}/ ({human(freed)} freed).")
+                report = inspect(thread)
+        if report["disk"] >= report["stop_at"]:
+            sz = folder_size(scratch_dir) if scratch_dir is not None else 0
+            extra = f" ({config['resources']['scratch']}/ holds {human(sz)}.)" if sz else ""
+            return None, cycles, (
+                1,
+                f"stopped: the disk is {report['disk']}% full. Free space, then run again.{extra}",
+            )
+    if hours_deadline is not None and time.monotonic() >= hours_deadline:
+        return None, cycles, (0, f"stopped: {args.hours:g} hours are up.")
+    return report, cycles, None
+
+
+def _build_cycle_env(
+    thread: Thread,
+    config: dict,
+    spec,
+    mode: str,
+    cycle_gpu: str,
+    cycle_tokens_in: int | None,
+    cycle_tokens_out: int | None,
+) -> dict[str, str]:
+    env = dict(os.environ)
+    env["LOOM_THREAD"] = thread.root.name
+    env["LOOM_ROOT"] = str(thread.root)
+    env["LOOM_SCRATCH"] = str(thread.root / config["resources"]["scratch"])
+    env["LOOM_CYCLE_AGENT"] = spec.label
+    env["LOOM_CYCLE_MODE"] = mode
+    env["LOOM_CYCLE_STARTED"] = f"{time.time():.3f}"
+    env.pop("LOOM_CYCLE_TOKENS_IN", None)
+    env.pop("LOOM_CYCLE_TOKENS_OUT", None)
+    if cycle_tokens_in is not None:
+        env["LOOM_CYCLE_TOKENS_IN"] = str(cycle_tokens_in)
+    if cycle_tokens_out is not None:
+        env["LOOM_CYCLE_TOKENS_OUT"] = str(cycle_tokens_out)
+    if cycle_gpu:
+        if cycle_gpu.lower() == "none":
+            env.pop("LOOM_GPU", None)
+            env["CUDA_VISIBLE_DEVICES"] = ""
+        else:
+            env["LOOM_GPU"] = cycle_gpu
+            env["CUDA_VISIBLE_DEVICES"] = cycle_gpu
+    if mode == "work" and cycle_gpu and cycle_gpu.lower() != "none" \
+            and _pool.pool_request_count(cycle_gpu) == 0:
+        env["LOOM_CYCLE_GPU"] = cycle_gpu
+    else:
+        env.pop("LOOM_CYCLE_GPU", None)
+    return env
+
+
+def _acquire_cycle_gpu(
+    thread: Thread,
+    mode: str,
+    specs: list,
+    before: int,
+    gpu_spec: str,
+    pool_count: int,
+    gpu_pool_obj,
+    gpu_wait: float,
+    is_static_gpu: bool,
+    stop_file: Path,
+    hours_deadline: float | None,
+    lock: ThreadLock,
+    lock_meta_fn,
+    say,
+) -> tuple[object | None, str, str, str | None]:
+    if gpu_pool_obj is None:
+        return None, gpu_spec, ("static" if is_static_gpu else ""), None
+    if mode != "work":
+        return None, "none", "pool:idle", None
+
+    def _on_gpu_wait():
+        lock.update(lock_meta_fn("wait_gpu", specs[0].label, before + 1, gpu="", gpu_mode="pool:waiting"))
+        say(f"cycle {before + 1}: waiting for {pool_count} free GPU(s) from pool "
+            f"[{','.join(gpu_pool_obj.gpu_ids)}]...")
+
+    lease = gpu_pool_obj.acquire(
+        pool_count,
+        meta={"thread": thread.root.name, "root": str(thread.root), "pid": os.getpid(), "cycle": before + 1},
+        gpus_info_fn=gpus,
+        stop_check=stop_file.exists,
+        deadline=hours_deadline,
+        wait_timeout=gpu_wait,
+        on_wait=_on_gpu_wait,
+    )
+    if lease is None:
+        return None, "", "pool", ("stop" if stop_file.exists() else "hours")
+    return lease, lease.spec, "pool", None
+
+
+def _run_exhaustion_summary(closed_in_run: int, unclosed: int, max_cycles: int) -> tuple[int, str]:
+    if closed_in_run == 0:
+        return 1, f"stopped: {max_cycles} attempt(s) ended without closing a cycle."
+    if unclosed > 0:
+        return (
+            1,
+            f"stopped: {closed_in_run} cycle(s) closed across {max_cycles} attempts (last attempt unclosed).",
+        )
+    if closed_in_run < max_cycles:
+        return (
+            0,
+            f"stopped: {closed_in_run} cycle(s) closed across {max_cycles} attempts. Run again to continue.",
+        )
+    return 0, f"stopped: {closed_in_run} cycles run. Run again to continue."
+
+
+def _clear_stale_stop(stop_file: Path, stale_stop_sig: tuple[int, int, int] | None) -> None:
+    """Clear only a pre-existing STOP marker (same inode/mtime) so concurrent `loom stop` survives."""
+    if stale_stop_sig is None:
+        return
+    try:
+        st_after = stop_file.stat()
+        if (st_after.st_dev, st_after.st_ino, st_after.st_mtime_ns) == stale_stop_sig:
+            stop_file.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _record_last_run(
+    thread: Thread,
+    exit_code: int,
+    stop_reason: str,
+    closed_in_run: int,
+    attempts: int,
+    last_known_cycles_n: int,
+    last_agent_label: str,
+    started: float,
+    run_tokens_in: int | None,
+    run_tokens_out: int | None,
+) -> None:
+    try:
+        final_cycles_n = len(thread.cycles())
+    except LoomError:
+        final_cycles_n = last_known_cycles_n
+    record: dict = {
+        "ts": now(),
+        "exit_code": exit_code,
+        "reason": clip(flat(stop_reason), 240),
+        "cycles_closed": closed_in_run,
+        "attempts": attempts,
+        "last_cycle_n": final_cycles_n,
+        "agent": last_agent_label,
+        "elapsed_seconds": round(max(0.0, time.monotonic() - started), 3),
+    }
+    if run_tokens_in is not None:
+        record["tokens_in"] = run_tokens_in
+    if run_tokens_out is not None:
+        record["tokens_out"] = run_tokens_out
+    _save_last_run(thread, record)
+
+
+def _attempt_cycle_specs(
+    thread: Thread,
+    config: dict,
+    specs: list,
+    mode: str,
+    before: int,
+    cycle_gpu: str,
+    gpu_mode: str,
+    unclosed: int,
+    timeout: float,
+    stop_file: Path,
+    hours_deadline: float | None,
+    lock: ThreadLock,
+    lock_meta_fn,
+    stop_msg_fn,
+    say,
+    state: dict,
+) -> dict:
+    """Try ordered fallback specs for one cycle, respecting deadlines, stops, and cooldowns."""
+    outcome = {
+        "closed": False,
+        "all_unavailable": True,
+        "skipped_cooldown": False,
+        "non_rl_unclosed": False,
+        "last_unavailable": "",
+        "cooled_specs": [],
+        "stop": None,
+    }
+    attempted_in_cycle = False
+
+    for attempt_idx, spec in enumerate(specs):
+        _, stop_why = _effective_attempt_timeout(timeout, stop_file, hours_deadline)
+        if stop_why is not None:
+            outcome["stop"] = (0, stop_msg_fn(stop_why))
+            return outcome
+
+        cd_rem, cd_reason = _agents.cooldown_remaining(spec.provider)
+        if cd_rem > 0:
+            outcome["skipped_cooldown"] = True
+            outcome["all_unavailable"] = False
+            outcome["cooled_specs"].append(spec)
+            detail = f": {cd_reason}" if cd_reason else ""
+            say(f"cycle {before + 1}: skipping {spec.label} "
+                f"(in cooldown for {int(math.ceil(cd_rem))}s{detail})")
+            continue
+
+        state["last_agent_label"] = spec.label
+        prompt = build_run_prompt(thread, nudge=(unclosed > 0 or attempted_in_cycle), gpu_override=cycle_gpu)
+        env = _build_cycle_env(
+            thread, config, spec, mode, cycle_gpu,
+            state["cycle_tokens_in"], state["cycle_tokens_out"],
+        )
+        eff_timeout, stop_why = _effective_attempt_timeout(timeout, stop_file, hours_deadline)
+        if stop_why is not None:
+            outcome["stop"] = (0, stop_msg_fn(stop_why))
+            return outcome
+
+        lock.update(lock_meta_fn(
+            "running", spec.label, before + 1,
+            gpu=cycle_gpu, gpu_mode=gpu_mode, cycle_started=now(),
+        ))
+        gpu_tag = f", gpu {cycle_gpu} [pool]" if gpu_mode == "pool" else ""
+        say(f"cycle {before + 1}: starting {spec.label}"
+            + (f" ({mode})" if mode != "work" else "") + gpu_tag)
+        t0 = time.monotonic()
+        result = _agents.invoke(
+            spec, prompt, thread.root, env,
+            timeout=eff_timeout,
+            cycle_closed=lambda: len(thread.cycles()) > before,
+        )
+        elapsed = int(round(time.monotonic() - t0))
+        state["run_tokens_in"] = _add_nonneg_int(state["run_tokens_in"], result.tokens_in)
+        state["run_tokens_out"] = _add_nonneg_int(state["run_tokens_out"], result.tokens_out)
+        state["cycle_tokens_in"] = _add_nonneg_int(state["cycle_tokens_in"], result.tokens_in)
+        state["cycle_tokens_out"] = _add_nonneg_int(state["cycle_tokens_out"], result.tokens_out)
+
+        if result.stopped:
+            outcome["stop"] = (0, f"stopped: {result.reason or 'stopped by you'}.")
+            return outcome
+
+        if not result.unavailable:
+            outcome["all_unavailable"] = False
+            attempted_in_cycle = True
+        else:
+            outcome["last_unavailable"] = result.reason
+
+        cycles = thread.cycles()
+        state["last_known_cycles_n"] = len(cycles)
+        if len(cycles) > before:
+            _agents.clear_cooldown(spec.provider)
+            outcome["closed"] = True
+            state["cycle_tokens_in"] = None
+            state["cycle_tokens_out"] = None
+            last = cycles[-1]
+            diff_str = format_diff(last.get("diff"))
+            diff_part = f", {diff_str}" if diff_str else ""
+            last_kind = last.get("kind", "")
+            say(f"cycle {last.get('n', '?')} closed ({last_kind}) [{spec.label}, {elapsed}s{diff_part}]: "
+                f"{last.get('note', '')}")
+            if last_kind == "finished":
+                outcome["stop"] = (0, 'stopped: the thread reports the charter\'s "Done when" is met.')
+            elif last_kind == "waiting":
+                outcome["stop"] = (0, f"stopped: the thread is waiting on you. See {STATE}.")
+            return outcome
+
+        if result.rate_limited:
+            dur = _agents.record_cooldown(
+                spec.provider,
+                seconds=result.retry_after,
+                reason=result.reason,
+                by=thread.root.name,
+            )
+            if dur > 0:
+                outcome["cooled_specs"].append(spec)
+                say(f"cycle {before + 1}: {spec.label} rate-limited; cooling down "
+                    f"provider '{spec.provider}' for {int(round(dur))}s")
+            else:
+                outcome["non_rl_unclosed"] = True
+        elif not result.unavailable:
+            outcome["non_rl_unclosed"] = True
+
+        if stop_file.exists():
+            outcome["stop"] = (0, stop_msg_fn("stop"))
+            return outcome
+        if hours_deadline is not None and time.monotonic() >= hours_deadline:
+            outcome["stop"] = (0, stop_msg_fn("hours"))
+            return outcome
+
+        why = f" ({result.reason})" if result.reason else ""
+        if attempt_idx + 1 < len(specs):
+            nxt = specs[attempt_idx + 1].label
+            say(f"cycle {before + 1}: {spec.label} did not close the cycle{why}; trying {nxt}")
+        elif why:
+            say(f"cycle {before + 1}: {spec.label} did not close the cycle{why}.")
+    return outcome
+
+
 def cmd_run(args) -> int:
     _validate_run_args(args)
 
@@ -3171,20 +3526,8 @@ def cmd_run(args) -> int:
         return _cmd_run_dry_run(thread, config, args, role_specs, gpu_spec, pool_count, gpu_pool_obj)
 
     is_static_gpu = bool(gpu_spec and gpu_spec.lower() != "none" and pool_count == 0)
-
     if args.bg:
-        info = running_info(thread)
-        if info is not None:
-            raise LoomError(f"thread {thread.root.name} is already running ({_format_runner_info(info)})")
-        if is_static_gpu:
-            static_ids = _pool.parse_gpu_pool_list(gpu_spec)
-            cur_leases = _pool.pool_status(_pool.default_pool_dir(thread.root), static_ids)
-            for gid in static_ids:
-                holder = cur_leases.get(gid)
-                if holder:
-                    who = holder.get("thread") or f"pid {holder.get('pid', '?')}"
-                    raise _pool.PoolError(f"GPU {gid} is already leased by {who}")
-        return _spawn_background(thread, args)
+        return _launch_bg_run(thread, args, gpu_spec, is_static_gpu)
 
     timeout = float(config["cycle"]["timeout_seconds"]) if args.timeout is None else float(args.timeout)
     log_max_bytes = _log_max_bytes(config)
@@ -3195,28 +3538,36 @@ def cmd_run(args) -> int:
         print(f"[loom] {text}", flush=True)
 
     run_started = now()
-    last_known_cycles_n = len(thread.cycles())
+    state: dict = {
+        "last_known_cycles_n": len(thread.cycles()),
+        "last_agent_label": initial_specs[0].label,
+        "run_tokens_in": None,
+        "run_tokens_out": None,
+        "cycle_tokens_in": None,
+        "cycle_tokens_out": None,
+    }
     try:
         st_before = stop_file.stat()
         stale_stop_sig: tuple[int, int, int] | None = (st_before.st_dev, st_before.st_ino, st_before.st_mtime_ns)
     except OSError:
         stale_stop_sig = None
-    lock = ThreadLock(thread)
+
     def _stop_msg(why: str) -> str:
         return "stopped: .loom/STOP is present." if why == "stop" else f"stopped: {args.hours:g} hours are up."
 
-    def _lock_meta(state: str, agent: str, cycle_n: int, *, gpu: str, gpu_mode: str, **extra) -> dict:
+    def _lock_meta(state_tag: str, agent: str, cycle_n: int, *, gpu: str, gpu_mode: str, **extra) -> dict:
         return {
             "pid": os.getpid(), "agent": agent, "started": run_started,
-            "state": state, "cycle": cycle_n, "gpu": gpu, "gpu_mode": gpu_mode, **extra,
+            "state": state_tag, "cycle": cycle_n, "gpu": gpu, "gpu_mode": gpu_mode, **extra,
         }
 
     default_gpu = "" if pool_count > 0 else gpu_spec
     default_gpu_mode = "pool" if pool_count > 0 else ("static" if is_static_gpu else "")
     initial_lock_meta = _lock_meta(
-        "starting", initial_specs[0].label, last_known_cycles_n + 1,
+        "starting", initial_specs[0].label, state["last_known_cycles_n"] + 1,
         gpu=default_gpu, gpu_mode=default_gpu_mode,
     )
+    lock = ThreadLock(thread)
     lock.acquire(initial_lock_meta)
 
     static_lease = None
@@ -3225,12 +3576,10 @@ def cmd_run(args) -> int:
     in_main_thread = threading.current_thread() is threading.main_thread()
     stopping = False
     attempts = 0
-    last_agent_label = initial_specs[0].label
     run_exit_code = 1
     run_stop_reason = ""
     write_last_run = False
-    run_tokens_in: int | None = None
-    run_tokens_out: int | None = None
+    snap_taken_for_cycle: int | None = None
 
     def finish(code: int, message: str) -> int:
         nonlocal run_exit_code, run_stop_reason
@@ -3239,36 +3588,19 @@ def cmd_run(args) -> int:
         say(message)
         return code
 
+    def _wait_cooldown(soonest_spec, min_rem: float, label_prefix: str, cycle_n: int) -> str | None:
+        state["last_agent_label"] = soonest_spec.label
+        lock.update(_lock_meta(
+            "cooldown", soonest_spec.label, cycle_n,
+            gpu=default_gpu, gpu_mode=default_gpu_mode,
+            cooldown_provider=soonest_spec.label,
+            cooldown_until=round(time.time() + min_rem, 3),
+        ))
+        say(f"cycle {cycle_n}: {label_prefix}; waiting {int(math.ceil(min_rem))}s for {soonest_spec.label}...")
+        jitter = random.uniform(0.05, min(2.0, max(0.1, min_rem * 0.1)))
+        return _sleep_interruptible(min_rem + jitter, stop_file, hours_deadline)
+
     try:
-        if is_static_gpu:
-            static_ids = _pool.parse_gpu_pool_list(gpu_spec)
-            static_meta = {
-                "thread": thread.root.name,
-                "root": str(thread.root),
-                "pid": os.getpid(),
-                "cycle": last_known_cycles_n + 1,
-                "mode": "static",
-                "acquired": now(),
-            }
-            static_lease = _pool.acquire_static(
-                static_ids,
-                _pool.default_pool_dir(thread.root),
-                meta=static_meta,
-            )
-
-        # Clear only a pre-existing stale STOP marker (same inode/mtime as before lock.acquire)
-        # so a concurrent `loom stop` issued right after startup is never swallowed.
-        if stale_stop_sig is not None:
-            try:
-                st_after = stop_file.stat()
-                if (st_after.st_dev, st_after.st_ino, st_after.st_mtime_ns) == stale_stop_sig:
-                    stop_file.unlink(missing_ok=True)
-            except OSError:
-                pass
-        clear_last_run(thread)
-        write_last_run = True
-        lock.update({**initial_lock_meta, "state": "running"})
-
         if in_main_thread:
             def _on_sigterm(_signum, _frame):
                 nonlocal stopping
@@ -3278,57 +3610,39 @@ def cmd_run(args) -> int:
             prev_sigterm = signal.getsignal(signal.SIGTERM)
             signal.signal(signal.SIGTERM, _on_sigterm)
 
+        if is_static_gpu:
+            static_ids = _pool.parse_gpu_pool_list(gpu_spec)
+            static_meta = {
+                "thread": thread.root.name, "root": str(thread.root), "pid": os.getpid(),
+                "cycle": state["last_known_cycles_n"] + 1, "mode": "static", "acquired": now(),
+            }
+            static_lease = _pool.acquire_static(
+                static_ids, _pool.default_pool_dir(thread.root), meta=static_meta,
+            )
+
+        _clear_stale_stop(stop_file, stale_stop_sig)
+        clear_last_run(thread)
+        write_last_run = True
+        lock.update({**initial_lock_meta, "state": "running"})
+
         while attempts < args.max_cycles:
-            _rotate_run_log(thread, log_max_bytes, in_process=True)
-            report = inspect(thread)
-            if stop_file.exists():
-                return finish(0, "stopped: .loom/STOP is present.")
-            if report["sealed"] != "sealed":
-                return finish(1, "stopped: " + report["blocking"][0])
-            cycles = thread.cycles()
-            last_known_cycles_n = len(cycles)
-            if is_thread_finished(thread, report, cycles):
-                return finish(
-                    0,
-                    'stopped: the thread is already finished. Edit CHARTER.md and run `loom seal`, '
-                    'or set a new "## Next" in STATE.md, to continue.',
-                )
-            if report["disk"] >= report["stop_at"] or report["thread_quota_problem"]:
-                scratch_dir = _safe_scratch_dir(thread, config)
-                if config["resources"].get("auto_clean_scratch") and scratch_dir is not None:
-                    freed = clean_scratch(thread)
-                    if freed:
-                        say(f"auto-cleaned {config['resources']['scratch']}/ ({human(freed)} freed).")
-                        report = inspect(thread)
-                if report["disk"] >= report["stop_at"]:
-                    sz = folder_size(scratch_dir) if scratch_dir is not None else 0
-                    extra = f" ({config['resources']['scratch']}/ holds {human(sz)}.)" if sz else ""
-                    return finish(1, f"stopped: the disk is {report['disk']}% full. Free space, then run again.{extra}")
-            if hours_deadline is not None and time.monotonic() >= hours_deadline:
-                return finish(0, f"stopped: {args.hours:g} hours are up.")
+            report, cycles, preflight_stop = _check_cycle_preflight(
+                thread, config, args, stop_file, hours_deadline, log_max_bytes, say,
+            )
+            if cycles is not None:
+                state["last_known_cycles_n"] = len(cycles)
+            if preflight_stop is not None:
+                return finish(*preflight_stop)
+            assert report is not None
 
             before = len(thread.cycles())
-            last_known_cycles_n = before
+            state["last_known_cycles_n"] = before
             if static_lease is not None and static_meta.get("cycle") != before + 1:
                 static_meta["cycle"] = before + 1
                 static_lease.update(static_meta)
             mode = cycle_mode(thread, report)
             specs = _resolve_cycle_agents(args, config, mode)
-            last_agent_label = specs[0].label
-
-            def _wait_cooldown(soonest_spec, min_rem: float, label_prefix: str) -> str | None:
-                nonlocal last_agent_label
-                last_agent_label = soonest_spec.label
-                lock.update(_lock_meta(
-                    "cooldown", soonest_spec.label, before + 1,
-                    gpu=default_gpu, gpu_mode=default_gpu_mode,
-                    cooldown_provider=soonest_spec.label,
-                    cooldown_until=round(time.time() + min_rem, 3),
-                ))
-                say(f"cycle {before + 1}: {label_prefix}; waiting "
-                    f"{int(math.ceil(min_rem))}s for {soonest_spec.label}...")
-                jitter = random.uniform(0.05, min(2.0, max(0.1, min_rem * 0.1)))
-                return _sleep_interruptible(min_rem + jitter, stop_file, hours_deadline)
+            state["last_agent_label"] = specs[0].label
 
             # Wait for provider cooldowns BEFORE acquiring a pooled GPU lease so GPUs stay busy.
             while True:
@@ -3338,177 +3652,60 @@ def cmd_run(args) -> int:
                 if not (cooldown_checks and all(rem > 0 for _, rem, _ in cooldown_checks)):
                     break
                 soonest_spec, min_rem, _ = min(cooldown_checks, key=lambda item: item[1])
-                if why_stop := _wait_cooldown(soonest_spec, min_rem, "all providers are in cooldown"):
+                if why_stop := _wait_cooldown(soonest_spec, min_rem, "all providers are in cooldown", before + 1):
                     return finish(0, _stop_msg(why_stop))
 
             lease = None
-            if gpu_pool_obj is not None:
-                if mode == "work":
-                    def _on_gpu_wait():
-                        lock.update(_lock_meta(
-                            "wait_gpu", specs[0].label, before + 1, gpu="", gpu_mode="pool:waiting",
-                        ))
-                        say(f"cycle {before + 1}: waiting for {pool_count} free GPU(s) from pool "
-                            f"[{','.join(gpu_pool_obj.gpu_ids)}]...")
-
-                    lease = gpu_pool_obj.acquire(
-                        pool_count,
-                        meta={"thread": thread.root.name, "root": str(thread.root),
-                              "pid": os.getpid(), "cycle": before + 1},
-                        gpus_info_fn=gpus,
-                        stop_check=stop_file.exists,
-                        deadline=hours_deadline,
-                        wait_timeout=gpu_wait,
-                        on_wait=_on_gpu_wait,
-                    )
-                    if lease is None:
-                        return finish(0, _stop_msg("stop" if stop_file.exists() else "hours"))
-                    cycle_gpu = lease.spec
-                    gpu_mode = "pool"
-                else:
-                    cycle_gpu = "none"
-                    gpu_mode = "pool:idle"
-            else:
-                cycle_gpu = gpu_spec
-                gpu_mode = "static" if is_static_gpu else ""
-
-            cycle_closed = False
-            all_unavailable = True
-            skipped_cooldown = False
-            attempted_in_cycle = False
-            last_unavailable = ""
-            cooled_specs: list = []
-
             try:
-                if unclosed == 0:
+                lease, cycle_gpu, gpu_mode, gpu_stop = _acquire_cycle_gpu(
+                    thread, mode, specs, before, gpu_spec, pool_count, gpu_pool_obj, gpu_wait,
+                    is_static_gpu, stop_file, hours_deadline, lock, _lock_meta, say,
+                )
+                if gpu_stop is not None:
+                    return finish(0, _stop_msg(gpu_stop))
+
+                if unclosed == 0 and snap_taken_for_cycle != before:
                     snap = take_snapshot(thread, report=report, cache_text=True)
                     save_snapshot(thread, snap)
+                    snap_taken_for_cycle = before
                     if mode == "cleanup":
                         ensure_cleanup_baseline(thread, snap)
 
-                for attempt_idx, spec in enumerate(specs):
-                    cd_rem, cd_reason = _agents.cooldown_remaining(spec.provider)
-                    if cd_rem > 0:
-                        skipped_cooldown = True
-                        all_unavailable = False
-                        cooled_specs.append(spec)
-                        detail = f": {cd_reason}" if cd_reason else ""
-                        say(f"cycle {before + 1}: skipping {spec.label} "
-                            f"(in cooldown for {int(math.ceil(cd_rem))}s{detail})")
-                        continue
-
-                    last_agent_label = spec.label
-                    nudge = unclosed > 0 or attempted_in_cycle
-                    prompt = build_run_prompt(thread, nudge=nudge, gpu_override=cycle_gpu)
-                    env = dict(os.environ)
-                    env["LOOM_THREAD"] = thread.root.name
-                    env["LOOM_ROOT"] = str(thread.root)
-                    env["LOOM_SCRATCH"] = str(thread.root / config["resources"]["scratch"])
-                    env["LOOM_CYCLE_AGENT"] = spec.label
-                    env["LOOM_CYCLE_MODE"] = mode
-                    env["LOOM_CYCLE_STARTED"] = f"{time.time():.3f}"
-                    env.pop("LOOM_CYCLE_TOKENS_IN", None)
-                    env.pop("LOOM_CYCLE_TOKENS_OUT", None)
-                    if cycle_gpu:
-                        if cycle_gpu.lower() == "none":
-                            env.pop("LOOM_GPU", None)
-                            env["CUDA_VISIBLE_DEVICES"] = ""
-                        else:
-                            env["LOOM_GPU"] = cycle_gpu
-                            env["CUDA_VISIBLE_DEVICES"] = cycle_gpu
-                    if mode == "work" and cycle_gpu and cycle_gpu.lower() != "none" \
-                            and _pool.pool_request_count(cycle_gpu) == 0:
-                        env["LOOM_CYCLE_GPU"] = cycle_gpu
-                    else:
-                        env.pop("LOOM_CYCLE_GPU", None)
-
-                    lock.update(_lock_meta(
-                        "running", spec.label, before + 1,
-                        gpu=cycle_gpu, gpu_mode=gpu_mode, cycle_started=now(),
-                    ))
-                    gpu_tag = f", gpu {cycle_gpu} [pool]" if gpu_mode == "pool" else ""
-                    say(f"cycle {before + 1}: starting {spec.label}"
-                        + (f" ({mode})" if mode != "work" else "") + gpu_tag)
-                    t0 = time.monotonic()
-                    result = _agents.invoke(
-                        spec, prompt, thread.root, env,
-                        timeout=timeout if timeout > 0 else None,
-                        cycle_closed=lambda: len(thread.cycles()) > before,
-                    )
-                    elapsed = int(round(time.monotonic() - t0))
-                    if isinstance(result.tokens_in, int) and not isinstance(result.tokens_in, bool) \
-                            and result.tokens_in >= 0:
-                        run_tokens_in = (run_tokens_in or 0) + result.tokens_in
-                    if isinstance(result.tokens_out, int) and not isinstance(result.tokens_out, bool) \
-                            and result.tokens_out >= 0:
-                        run_tokens_out = (run_tokens_out or 0) + result.tokens_out
-
-                    if result.stopped:
-                        return finish(0, f"stopped: {result.reason or 'stopped by you'}.")
-
-                    if not result.unavailable:
-                        all_unavailable = False
-                        attempted_in_cycle = True
-                    else:
-                        last_unavailable = result.reason
-
-                    cycles = thread.cycles()
-                    last_known_cycles_n = len(cycles)
-                    if len(cycles) > before:
-                        _agents.clear_cooldown(spec.provider)
-                        cycle_closed = True
-                        unclosed = 0
-                        closed_in_run += 1
-                        last = cycles[-1]
-                        diff_str = format_diff(last.get("diff"))
-                        diff_part = f", {diff_str}" if diff_str else ""
-                        last_kind = last.get("kind", "")
-                        say(f"cycle {last.get('n', '?')} closed ({last_kind}) [{spec.label}, {elapsed}s{diff_part}]: "
-                            f"{last.get('note', '')}")
-                        if last_kind == "finished":
-                            return finish(0, 'stopped: the thread reports the charter\'s "Done when" is met.')
-                        if last_kind == "waiting":
-                            return finish(0, f"stopped: the thread is waiting on you. See {STATE}.")
-                        break
-
-                    if result.rate_limited:
-                        dur = _agents.record_cooldown(
-                            spec.provider,
-                            seconds=result.retry_after,
-                            reason=result.reason,
-                            by=thread.root.name,
-                        )
-                        if dur > 0:
-                            say(f"cycle {before + 1}: {spec.label} rate-limited; cooling down "
-                                f"provider '{spec.provider}' for {int(round(dur))}s")
-
-                    why = f" ({result.reason})" if result.reason else ""
-                    if attempt_idx + 1 < len(specs):
-                        nxt = specs[attempt_idx + 1].label
-                        say(f"cycle {before + 1}: {spec.label} did not close the cycle{why}; trying {nxt}")
-                    elif why:
-                        say(f"cycle {before + 1}: {spec.label} did not close the cycle{why}.")
+                outcome = _attempt_cycle_specs(
+                    thread, config, specs, mode, before, cycle_gpu, gpu_mode, unclosed,
+                    timeout, stop_file, hours_deadline, lock, _lock_meta, _stop_msg, say, state,
+                )
             finally:
                 if lease is not None:
                     lease.release()
 
-            if not cycle_closed and skipped_cooldown and not attempted_in_cycle:
-                # Every available provider was in cooldown (remaining fallbacks were unavailable
-                # or cooled while waiting for GPU). Wait without holding a GPU or burning an attempt.
+            if outcome["closed"]:
+                unclosed = 0
+                closed_in_run += 1
+            if outcome["stop"] is not None:
+                return finish(*outcome["stop"])
+
+            if not outcome["closed"] and not outcome["non_rl_unclosed"] and outcome["cooled_specs"]:
+                # Every available provider was in cooldown or rate-limited (remaining fallbacks were
+                # unavailable). Wait without holding a GPU or burning attempts/unclosed strikes.
                 active_rem = [
-                    (s, _agents.cooldown_remaining(s.provider)[0]) for s in cooled_specs
+                    (s, _agents.cooldown_remaining(s.provider)[0]) for s in outcome["cooled_specs"]
                 ]
                 active_rem = [(s, r) for s, r in active_rem if r > 0]
                 if active_rem:
                     soonest_spec, min_rem = min(active_rem, key=lambda item: item[1])
-                    if why_stop := _wait_cooldown(soonest_spec, min_rem, "all available providers are in cooldown"):
+                    if why_stop := _wait_cooldown(
+                        soonest_spec, min_rem, "all available providers are in cooldown", before + 1,
+                    ):
                         return finish(0, _stop_msg(why_stop))
+                elif why_stop := _sleep_interruptible(0.05, stop_file, hours_deadline):
+                    return finish(0, _stop_msg(why_stop))
                 continue
 
             attempts += 1
-            if not cycle_closed:
-                if all_unavailable and not skipped_cooldown:
-                    raise LoomError(last_unavailable or "no configured agent is available")
+            if not outcome["closed"]:
+                if outcome["all_unavailable"] and not outcome["skipped_cooldown"]:
+                    raise LoomError(outcome["last_unavailable"] or "no configured agent is available")
                 unclosed += 1
                 if unclosed >= 3:
                     return finish(
@@ -3519,21 +3716,7 @@ def cmd_run(args) -> int:
             if args.pause > 0:
                 if why_stop := _sleep_interruptible(args.pause, stop_file, hours_deadline):
                     return finish(0, _stop_msg(why_stop))
-        if closed_in_run == 0:
-            return finish(1, f"stopped: {args.max_cycles} attempt(s) ended without closing a cycle.")
-        if unclosed > 0:
-            return finish(
-                1,
-                f"stopped: {closed_in_run} cycle(s) closed across {args.max_cycles} attempts "
-                "(last attempt unclosed).",
-            )
-        if closed_in_run < args.max_cycles:
-            return finish(
-                0,
-                f"stopped: {closed_in_run} cycle(s) closed across {args.max_cycles} attempts. "
-                "Run again to continue.",
-            )
-        return finish(0, f"stopped: {closed_in_run} cycles run. Run again to continue.")
+        return finish(*_run_exhaustion_summary(closed_in_run, unclosed, args.max_cycles))
     except KeyboardInterrupt:
         return finish(0, "stopped by you.")
     except _StopSignal:
@@ -3548,25 +3731,11 @@ def cmd_run(args) -> int:
         raise
     finally:
         if write_last_run:
-            try:
-                final_cycles_n = len(thread.cycles())
-            except LoomError:
-                final_cycles_n = last_known_cycles_n
-            last_run_record = {
-                "ts": now(),
-                "exit_code": run_exit_code,
-                "reason": clip(flat(run_stop_reason), 240),
-                "cycles_closed": closed_in_run,
-                "attempts": attempts,
-                "last_cycle_n": final_cycles_n,
-                "agent": last_agent_label,
-                "elapsed_seconds": round(max(0.0, time.monotonic() - started), 3),
-            }
-            if run_tokens_in is not None:
-                last_run_record["tokens_in"] = run_tokens_in
-            if run_tokens_out is not None:
-                last_run_record["tokens_out"] = run_tokens_out
-            _save_last_run(thread, last_run_record)
+            _record_last_run(
+                thread, run_exit_code, run_stop_reason, closed_in_run, attempts,
+                state["last_known_cycles_n"], state["last_agent_label"], started,
+                state["run_tokens_in"], state["run_tokens_out"],
+            )
         if static_lease is not None:
             static_lease.release()
         lock.release()

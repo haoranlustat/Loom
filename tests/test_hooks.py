@@ -2803,6 +2803,40 @@ class TestSubdirAndMonorepoGitTopHooks(HooksTestBase):
         self.assertEqual(data_n["decision"], "block")
         self.assertIn('## Next', data_n["reason"])
 
+        # 3. Unsealed thread with blank ## Next and over-budget files still allows stop cleanly.
+        t_unsealed = self.make_thread(
+            "t_stop_unsealed", seal=False,
+            config_text="[budget]\nfiles = 1\ndepth = 2\nstate_lines = 120\n"
+                        "[resources]\ndisk_clean_at = 101\ndisk_stop_at = 101\n",
+        )
+        (t_unsealed / "a.py").write_text("a = 1\n", encoding="utf-8")
+        (t_unsealed / "b.py").write_text("b = 2\n", encoding="utf-8")
+        (t_unsealed / "STATE.md").write_text(
+            "# State\n\n## Big picture\nSummary.\n\n## Next\n\n## Waiting on the researcher\nNothing.\n",
+            encoding="utf-8",
+        )
+        rc_us, out_us = hooks_mod.handle_stop({"cwd": str(t_unsealed), "session_id": "s_unsealed"})
+        self.assertEqual((rc_us, out_us), (0, ""))
+
+        # 4. NUL guard on dash-prefixed arg, stepback new extensionless file, and NUL in apply_patch body.
+        nul_reason = hooks_mod._protected_reason("-bad\x00arg", t_n, t_n, True)
+        self.assertIsNotNone(nul_reason)
+        self.assertIn("NUL", nul_reason)
+
+        sb_extless = hooks_mod.check_shell_command("echo x > newtool", t_n, cwd=t_n, stepback=True)
+        self.assertIsNotNone(sb_extless)
+        self.assertIn("step back", sb_extless)
+
+        _, out_patch_nul = hooks_mod.handle_pre_tool_use({
+            "cwd": str(t_n),
+            "tool_name": "apply_patch",
+            "tool_input": {
+                "patch": "*** Begin Patch\n*** Update File: notes.md\n@@\n+hello\x00world\n*** End Patch\n",
+            },
+        })
+        self.assertIn("deny", out_patch_nul)
+        self.assertIn("NUL", out_patch_nul)
+
 
 if __name__ == "__main__":
     unittest.main()

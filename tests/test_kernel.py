@@ -3355,15 +3355,15 @@ class TestFormatDiffAndLiteralAutoCommit(LoomTestBase):
 
 
 class TestVersionCurrent(LoomTestBase):
-    def test_version_is_1_2_2_in_cli_and_plugin_manifest(self):
-        self.assertEqual(loom.__version__, "1.2.2")
+    def test_version_is_1_2_3_in_cli_and_plugin_manifest(self):
+        self.assertEqual(loom.__version__, "1.2.3")
         res = subprocess.run(
             [sys.executable, str(LOOM_SCRIPT), "--version"],
             capture_output=True, text=True, check=True,
         )
-        self.assertEqual(res.stdout.strip(), "loom 1.2.2")
+        self.assertEqual(res.stdout.strip(), "loom 1.2.3")
         plugin = json.loads((REPO_ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
-        self.assertEqual(plugin["version"], "1.2.2")
+        self.assertEqual(plugin["version"], "1.2.3")
 
 
 class TestBriefErgonomicsAndSharedPrimitives(LoomTestBase):
@@ -4018,6 +4018,176 @@ class TestTortureCoreAudit(LoomTestBase):
         self.ok("threads", str(t_mal))
         w_out = self.ok("watch", str(t_mal), "--once", "--json")
         self.assertEqual(json.loads(w_out)["threads"][0]["summary"], "123")
+
+    def test_hours_deadline_clamps_mid_cycle_timeout_and_stop_file_skips_fallback(self):
+        # 1. --hours with --timeout 0 (unlimited) clamps invoke() and exits 0 without trying fallback.
+        t1 = self.make_thread("t_hours_clamp")
+        backup_flag = t1 / "scratch" / "backup_ran.txt"
+        slow_script = self.env_dir / "slow_hours_agent.py"
+        slow_script.write_text("import time; time.sleep(30)\n", encoding="utf-8")
+        backup_script = self.env_dir / "backup_hours_agent.py"
+        backup_script.write_text(
+            f"import pathlib; pathlib.Path({str(backup_flag)!r}).write_text('ran', encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        agents_file = self.env_dir / "hours_agents.toml"
+        agents_file.write_text(
+            f'[slow]\ncmd = [{json.dumps(sys.executable)}, {json.dumps(str(slow_script))}]\n\n'
+            f'[backup]\ncmd = [{json.dumps(sys.executable)}, {json.dumps(str(backup_script))}]\n',
+            encoding="utf-8",
+        )
+        os.environ["LOOM_AGENTS_FILE"] = str(agents_file)
+        t0 = time.monotonic()
+        rc, out = self.run_loom(
+            "run", "--home", str(t1), "--agent", "slow,backup",
+            "--gpu", "pool", "--gpu-pool", "0",
+            "--timeout", "0", "--hours", "0.00012", "--max-cycles", "1", "--pause", "0",
+        )
+        elapsed = time.monotonic() - t0
+        self.assertEqual(rc, 0, out)
+        self.assertIn("hours are up.", out)
+        self.assertLess(elapsed, 6.0)
+        self.assertFalse(backup_flag.exists(), "fallback ran after --hours expired")
+        lr = loom.load_last_run(loom.Thread(str(t1)))
+        self.assertEqual(lr["exit_code"], 0)
+        self.assertEqual(lr["attempts"], 0)
+        self.assertEqual(lr["cycles_closed"], 0)
+        self.assertIsNone(loom._pool.pool_status(Path(os.environ["LOOM_GPU_POOL_DIR"]), ["0"])["0"])
+
+        # 2. --hours with a large explicit --timeout (1800s) is also strictly clamped.
+        t2 = self.make_thread("t_hours_clamp_1800")
+        t0 = time.monotonic()
+        rc2, out2 = self.run_loom(
+            "run", "--home", str(t2), "--agent", "slow,backup",
+            "--timeout", "1800", "--hours", "0.00012", "--max-cycles", "1", "--pause", "0",
+        )
+        self.assertEqual(rc2, 0, out2)
+        self.assertIn("hours are up.", out2)
+        self.assertLess(time.monotonic() - t0, 6.0)
+        self.assertFalse(backup_flag.exists())
+
+        # 3. .loom/STOP written mid-attempt exits 0 cleanly without trying fallback or burning an attempt.
+        t3 = self.make_thread("t_stop_mid")
+        stop_trigger = self.env_dir / "stop_mid_agent.py"
+        stop_trigger.write_text(
+            "import pathlib, sys; pathlib.Path('.loom/STOP').write_text('stop\\n', encoding='utf-8'); sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        agents_file.write_text(
+            f'[slow]\ncmd = [{json.dumps(sys.executable)}, {json.dumps(str(slow_script))}]\n\n'
+            f'[stopper]\ncmd = [{json.dumps(sys.executable)}, {json.dumps(str(stop_trigger))}]\n\n'
+            f'[backup]\ncmd = [{json.dumps(sys.executable)}, {json.dumps(str(backup_script))}]\n',
+            encoding="utf-8",
+        )
+        rc3, out3 = self.run_loom(
+            "run", "--home", str(t3), "--agent", "stopper,backup",
+            "--max-cycles", "1", "--pause", "0",
+        )
+        self.assertEqual(rc3, 0, out3)
+        self.assertIn(".loom/STOP is present.", out3)
+        self.assertFalse(backup_flag.exists(), "fallback ran after .loom/STOP appeared")
+        self.assertEqual(loom.load_last_run(loom.Thread(str(t3)))["attempts"], 0)
+
+        # 4. Single-spec runs (no fallback spec to mask post-attempt checks) must also exit 0 with attempts=0.
+        t4 = self.make_thread("t_hours_single")
+        rc4, out4 = self.run_loom(
+            "run", "--home", str(t4), "--agent", "slow",
+            "--timeout", "0", "--hours", "0.00012", "--max-cycles", "1", "--pause", "0",
+        )
+        self.assertEqual(rc4, 0, out4)
+        self.assertIn("hours are up.", out4)
+        self.assertEqual(loom.load_last_run(loom.Thread(str(t4)))["attempts"], 0)
+
+        t5 = self.make_thread("t_stop_single")
+        rc5, out5 = self.run_loom(
+            "run", "--home", str(t5), "--agent", "stopper",
+            "--max-cycles", "1", "--pause", "0",
+        )
+        self.assertEqual(rc5, 0, out5)
+        self.assertIn(".loom/STOP is present.", out5)
+        self.assertEqual(loom.load_last_run(loom.Thread(str(t5)))["attempts"], 0)
+
+        # 5. Direct unit assertions on _effective_attempt_timeout (stop file, expired deadline, clamping).
+        sf = t5 / ".loom" / "STOP"
+        sf.write_text("stop\n", encoding="utf-8")
+        self.assertEqual(loom._effective_attempt_timeout(10.0, sf, None), (None, "stop"))
+        sf.unlink()
+        self.assertEqual(loom._effective_attempt_timeout(10.0, sf, time.monotonic() - 1.0), (None, "hours"))
+        eff_clamped, why_none = loom._effective_attempt_timeout(1800.0, sf, time.monotonic() + 5.0)
+        self.assertIsNone(why_none)
+        self.assertIsNotNone(eff_clamped)
+        self.assertLessEqual(eff_clamped, 5.0)
+
+    def test_sigterm_during_active_run_reaps_child_grandchild_and_releases_locks(self):
+        t = self.make_thread("t_sigterm_reap")
+        pids_file = t / "scratch" / "pids.json"
+        sleeper = self.env_dir / "sigterm_tree_agent.py"
+        sleeper.write_text(
+            "import json, os, pathlib, signal, subprocess, sys, time\n"
+            "grand = subprocess.Popen([\n"
+            "    sys.executable, '-c',\n"
+            "    'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)',\n"
+            "])\n"
+            f"pathlib.Path({str(pids_file)!r}).write_text(\n"
+            "    json.dumps({'child': os.getpid(), 'grand': grand.pid}), encoding='utf-8'\n"
+            ")\n"
+            "time.sleep(60)\n",
+            encoding="utf-8",
+        )
+        agents_file = self.env_dir / "sigterm_agents.toml"
+        agents_file.write_text(
+            f'[sleeper]\ncmd = [{json.dumps(sys.executable)}, {json.dumps(str(sleeper))}]\n',
+            encoding="utf-8",
+        )
+        env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "LOOM_AGENTS_FILE": str(agents_file)}
+        pool_dir = Path(os.environ["LOOM_GPU_POOL_DIR"])
+        proc = subprocess.Popen(
+            [
+                sys.executable, str(LOOM_SCRIPT), "run", "--home", str(t),
+                "--agent", "sleeper", "--gpu", "pool", "--gpu-pool", "0",
+                "--max-cycles", "1", "--pause", "0",
+            ],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        )
+        child_pid = grand_pid = None
+        try:
+            deadline = time.monotonic() + 8.0
+            while time.monotonic() < deadline and not pids_file.exists():
+                time.sleep(0.04)
+            self.assertTrue(pids_file.exists(), "agent subprocess never started")
+            pids = json.loads(pids_file.read_text(encoding="utf-8"))
+            child_pid, grand_pid = pids["child"], pids["grand"]
+
+            # Confirm both ThreadLock and pooled GPU 0 are actively held before SIGTERM.
+            self.assertIsNotNone(loom.running_info(loom.Thread(str(t))))
+            self.assertIsNotNone(loom._pool.pool_status(pool_dir, ["0"])["0"])
+
+            proc.send_signal(signal.SIGTERM)
+            out, _ = proc.communicate(timeout=10)
+            self.assertEqual(proc.returncode, 0, out)
+            self.assertIn("received SIGTERM", out)
+
+            # Both child and SIGTERM-ignoring grandchild must already be reaped!
+            for label, pid in (("child", child_pid), ("grandchild", grand_pid)):
+                with self.assertRaises(ProcessLookupError, msg=f"{label} pid {pid} survived SIGTERM"):
+                    os.kill(pid, 0)
+
+            # Both ThreadLock and pooled GPU lease must be released cleanly.
+            self.assertIsNone(loom.running_info(loom.Thread(str(t))))
+            self.assertIsNone(loom._pool.pool_status(pool_dir, ["0"])["0"])
+            lr = loom.load_last_run(loom.Thread(str(t)))
+            self.assertEqual(lr["exit_code"], 0)
+            self.assertIn("SIGTERM", lr["reason"])
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            for pid in (child_pid, grand_pid):
+                if pid:
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except OSError:
+                        pass
 
 
 if __name__ == "__main__":

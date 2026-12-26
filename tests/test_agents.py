@@ -2429,6 +2429,384 @@ class TestRealWorldRateLimitDetectionAndNoFalsePositives(LoomTestBase):
         cd_file.write_text(json.dumps({"version": 1, "entries": {"app": {"until": time.time() + 120, "hits": 1, "reason": "x"}}}), encoding="utf-8")
         self.assertEqual(agents_mod.cooldown_remaining("app"), (0.0, ""))
 
+    def test_consecutive_rate_limits_wait_cooldown_without_burning_attempts_or_unclosed(self):
+        # 1. 4 consecutive HTTP 429s (> 3-strike unclosed threshold) wait out cooldown without
+        #    holding a GPU, burning attempts, tripping unclosed abort, or clobbering cycle snapshot.
+        t = self.make_thread("t_rl_4x")
+        os.environ["OPENAI_API_KEY"] = "sk-rl-4x"
+        os.environ["LOOM_COOLDOWN_SECONDS"] = "0.05"
+        state_body = STATE_TPL.format(big="Recovered after 4x 429.", next="Step 2.", asks="Nothing.")
+        calls = {"n": 0}
+        gpu_during_rl: list = []
+
+        def fake_4x_429(url, payload, headers, timeout):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                # Write a code file on turn 1 before hitting 429 on turn 2 to verify snapshot stays intact.
+                return {
+                    "usage": {"prompt_tokens": 50, "completion_tokens": 10},
+                    "choices": [{"message": {
+                        "role": "assistant", "content": "",
+                        "tool_calls": [{
+                            "id": "w1", "type": "function",
+                            "function": {
+                                "name": "write_file",
+                                "arguments": json.dumps({"path": "model.py", "content": "x = 1\n"}),
+                            },
+                        }],
+                    }}],
+                }
+            if calls["n"] <= 5:
+                # Calls 2, 3, 4, 5 are 4 separate rate-limited cycle attempts!
+                raise agents_mod.RateLimitError("HTTP 429: too many requests", retry_after=0.05)
+            if calls["n"] == 6:
+                return {
+                    "usage": {"prompt_tokens": 80, "completion_tokens": 20},
+                    "choices": [{"message": {
+                        "role": "assistant", "content": "",
+                        "tool_calls": [{
+                            "id": "s1", "type": "function",
+                            "function": {
+                                "name": "write_file",
+                                "arguments": json.dumps({"path": "STATE.md", "content": state_body}),
+                            },
+                        }],
+                    }}],
+                }
+            return {
+                "usage": {"prompt_tokens": 70, "completion_tokens": 15},
+                "choices": [{"message": {
+                    "role": "assistant", "content": "",
+                    "tool_calls": [{
+                        "id": "d1", "type": "function",
+                        "function": {
+                            "name": "run_shell",
+                            "arguments": json.dumps({
+                                "command": f"{sys.executable} {LOOM_SCRIPT} done principle 'Closed cycle after four transient rate limits.'",
+                            }),
+                        },
+                    }],
+                }}],
+            }
+
+        orig_sleep = loom._sleep_interruptible
+        pool_dir = Path(os.environ["LOOM_GPU_POOL_DIR"])
+
+        def spy_sleep(secs, stop_file, deadline):
+            gpu_during_rl.append(pool_mod.pool_status(pool_dir, ["0"])["0"])
+            return orig_sleep(secs, stop_file, deadline)
+
+        with mock.patch.object(agents_mod, "_http_post_json", side_effect=fake_4x_429), \
+                mock.patch.object(loom, "_sleep_interruptible", side_effect=spy_sleep):
+            code, out = self.run_loom(
+                "run", "--home", str(t), "--agent", "openai",
+                "--gpu", "pool", "--gpu-pool", "0", "--pause", "0", "--max-cycles", "1",
+            )
+        self.assertEqual(code, 0, out)
+        self.assertEqual(calls["n"], 7)
+        self.assertTrue(gpu_during_rl and all(holder is None for holder in gpu_during_rl),
+                        f"GPU hoarded during cooldown sleep: {gpu_during_rl}")
+        cycles = loom.Thread(str(t)).cycles()
+        self.assertEqual(len(cycles), 1)
+        self.assertEqual(cycles[0]["diff"]["added"], 1, "cycle-start snapshot was clobbered on rate-limit retry")
+        self.assertEqual(cycles[0]["tokens_in"], 200)
+        self.assertEqual(cycles[0]["tokens_out"], 45)
+        lr = loom.load_last_run(loom.Thread(str(t)))
+        self.assertEqual(lr["exit_code"], 0)
+        self.assertEqual(lr["attempts"], 1)
+        self.assertEqual(lr["cycles_closed"], 1)
+        self.assertEqual(lr["tokens_in"], 200)
+        self.assertEqual(lr["tokens_out"], 45)
+
+        # 2. Guard against pathological 0s cooldown loops: with LOOM_COOLDOWN_FILE=off (dur=0),
+        #    persistent 429s must NOT spin forever; they terminate via 3-strike unclosed abort.
+        t_off = self.make_thread("t_rl_off")
+        old_cd_file = os.environ.get("LOOM_COOLDOWN_FILE")
+        os.environ["LOOM_COOLDOWN_FILE"] = "off"
+        try:
+            with mock.patch.object(
+                agents_mod, "_http_post_json",
+                side_effect=agents_mod.RateLimitError("HTTP 429: persistent"),
+            ):
+                rc_off, out_off = self.run_loom(
+                    "run", "--home", str(t_off), "--agent", "openai",
+                    "--pause", "0", "--max-cycles", "5",
+                )
+        finally:
+            if old_cd_file is not None:
+                os.environ["LOOM_COOLDOWN_FILE"] = old_cd_file
+            else:
+                os.environ.pop("LOOM_COOLDOWN_FILE", None)
+        self.assertEqual(rc_off, 1, out_off)
+        self.assertIn("three times without closing a cycle", out_off)
+        self.assertEqual(loom.load_last_run(loom.Thread(str(t_off)))["attempts"], 3)
+
+        # 3. Mixed rate-limit + genuine non-RL fallback crash DOES count as an unclosed attempt.
+        t_mix = self.make_thread("t_rl_mix")
+        broken_cli = self.env_dir / "broken_mix.py"
+        broken_cli.write_text("import sys; sys.exit(1)\n", encoding="utf-8")
+        af = self.env_dir / "mix_agents.toml"
+        af.write_text(
+            f'[broken]\ncmd = [{json.dumps(sys.executable)}, {json.dumps(str(broken_cli))}]\n',
+            encoding="utf-8",
+        )
+        os.environ["LOOM_AGENTS_FILE"] = str(af)
+        with mock.patch.object(
+            agents_mod, "_http_post_json",
+            side_effect=agents_mod.RateLimitError("HTTP 429: limit", retry_after=0.05),
+        ):
+            rc_mix, out_mix = self.run_loom(
+                "run", "--home", str(t_mix), "--agent", "openai,broken",
+                "--pause", "0", "--max-cycles", "3",
+            )
+        self.assertEqual(rc_mix, 1, out_mix)
+        self.assertIn("three times without closing a cycle", out_mix)
+
+    def test_token_accounting_fallback_and_multi_cycle_zero_drop_zero_double_count(self):
+        t = self.make_thread("t_tok_fb")
+        os.environ["OPENAI_API_KEY"] = "sk-oa-fb"
+        os.environ["ANTHROPIC_API_KEY"] = "sk-an-fb"
+        os.environ["LOOM_CYCLE_TOKENS_IN"] = "99999"   # stale external env MUST be ignored
+        os.environ["LOOM_CYCLE_TOKENS_OUT"] = "88888"
+        oa_calls = {"n": 0}
+        an_calls = {"n": 0}
+
+        def fake_post(url, payload, headers, timeout):
+            if "chat/completions" in url:
+                oa_calls["n"] += 1
+                if oa_calls["n"] == 1:
+                    # Cycle 1 Attempt 1: turn 1 spends 120/30, writes STATE.md, then turn 2 hits 429.
+                    return {
+                        "usage": {"prompt_tokens": 120, "completion_tokens": 30},
+                        "choices": [{"message": {
+                            "role": "assistant", "content": "",
+                            "tool_calls": [{
+                                "id": "oa1", "type": "function",
+                                "function": {
+                                    "name": "write_file",
+                                    "arguments": json.dumps({
+                                        "path": "STATE.md",
+                                        "content": STATE_TPL.format(big="C1.", next="Run C2.", asks="Nothing."),
+                                    }),
+                                },
+                            }],
+                        }}],
+                    }
+                raise agents_mod.RateLimitError("HTTP 429: quota", retry_after=60.0)
+
+            # Anthropic handles fallback for Cycle 1 (200/50) and all of Cycle 2 (100/25).
+            an_calls["n"] += 1
+            if an_calls["n"] == 1:
+                return {
+                    "usage": {"input_tokens": 200, "output_tokens": 50},
+                    "content": [{
+                        "type": "tool_use", "id": "an1", "name": "run_shell",
+                        "input": {
+                            "command": f"{sys.executable} {LOOM_SCRIPT} done principle 'Closed cycle 1 via Anthropic fallback.'",
+                        },
+                    }],
+                }
+            if an_calls["n"] == 2:
+                return {
+                    "usage": {"input_tokens": 60, "output_tokens": 15},
+                    "content": [{
+                        "type": "tool_use", "id": "an2", "name": "write_file",
+                        "input": {
+                            "path": "STATE.md",
+                            "content": STATE_TPL.format(big="C2.", next="Run C3.", asks="Nothing."),
+                        },
+                    }],
+                }
+            return {
+                "usage": {"input_tokens": 40, "output_tokens": 10},
+                "content": [{
+                    "type": "tool_use", "id": "an3", "name": "run_shell",
+                    "input": {
+                        "command": f"{sys.executable} {LOOM_SCRIPT} done principle 'Closed cycle 2 cleanly without token leak.'",
+                    },
+                }],
+            }
+
+        with mock.patch.object(agents_mod, "_http_post_json", side_effect=fake_post):
+            self.ok("run", "--home", str(t), "--agent", "openai,anthropic", "--pause", "0", "--max-cycles", "2")
+
+        cycles = loom.Thread(str(t)).cycles()
+        self.assertEqual(len(cycles), 2)
+        self.assertEqual((cycles[0]["tokens_in"], cycles[0]["tokens_out"]), (320, 80))
+        self.assertEqual((cycles[1]["tokens_in"], cycles[1]["tokens_out"]), (100, 25))
+        lr = loom.load_last_run(loom.Thread(str(t)))
+        self.assertEqual((lr["tokens_in"], lr["tokens_out"]), (420, 105))
+        rep = json.loads(self.ok("report", str(t), "--json"))
+        self.assertEqual(rep["summary"]["total_tokens_in"], 420)
+        self.assertEqual(rep["summary"]["total_tokens_out"], 105)
+
+        # Also verify API-to-CLI fallback preserves Attempt 1 tokens into cycles.jsonl & last_run.json.
+        t_cli = self.make_thread("t_tok_api_cli")
+        agents_mod.clear_cooldown("openai")
+        cli_closer = self.env_dir / "cli_tok_closer.py"
+        cli_closer.write_text(
+            "import pathlib, subprocess, sys\n"
+            f"pathlib.Path('STATE.md').write_text({STATE_TPL.format(big='CLI fb.', next='Next.', asks='Nothing.')!r}, encoding='utf-8')\n"
+            "subprocess.run([sys.executable, sys.argv[1], 'done', 'principle', 'Closed cycle via CLI fallback preserving tokens.'], check=True)\n",
+            encoding="utf-8",
+        )
+        af = self.env_dir / "tok_cli_agents.toml"
+        af.write_text(
+            f'[cli_fb]\ncmd = [{json.dumps(sys.executable)}, {json.dumps(str(cli_closer))}, {json.dumps(str(LOOM_SCRIPT))}]\n',
+            encoding="utf-8",
+        )
+        os.environ["LOOM_AGENTS_FILE"] = str(af)
+        c_turn = {"n": 0}
+
+        def fake_oa_then_429(url, payload, headers, timeout):
+            c_turn["n"] += 1
+            if c_turn["n"] == 1:
+                return {
+                    "usage": {"prompt_tokens": 90, "completion_tokens": 20},
+                    "choices": [{"message": {
+                        "role": "assistant", "content": "",
+                        "tool_calls": [{
+                            "id": "r1", "type": "function",
+                            "function": {"name": "read_file", "arguments": json.dumps({"path": "STATE.md"})},
+                        }],
+                    }}],
+                }
+            raise agents_mod.RateLimitError("HTTP 429: limit", retry_after=30.0)
+
+        with mock.patch.object(agents_mod, "_http_post_json", side_effect=fake_oa_then_429):
+            self.ok("run", "--home", str(t_cli), "--agent", "openai,cli_fb", "--pause", "0", "--max-cycles", "1")
+        cyc_cli = loom.Thread(str(t_cli)).cycles()[-1]
+        lr_cli = loom.load_last_run(loom.Thread(str(t_cli)))
+        self.assertEqual((cyc_cli["tokens_in"], cyc_cli["tokens_out"]), (90, 20))
+        self.assertEqual((lr_cli["tokens_in"], lr_cli["tokens_out"]), (90, 20))
+
+    def test_capture_baseexception_reap_subsecond_api_timeout_cli_timeout_and_http_guards(self):
+        t = self.make_thread("t_agents_mut")
+
+        # 1. _run_subprocess_capture reaps child + SIGTERM-ignoring grandchild on BaseException.
+        pids_file = t / "scratch" / "cap_pids.json"
+        cap_script = (
+            "import json, os, pathlib, subprocess, sys, time\n"
+            "g = subprocess.Popen([sys.executable, '-c', "
+            "'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)'])\n"
+            f"pathlib.Path({str(pids_file)!r}).write_text("
+            "json.dumps({'c': os.getpid(), 'g': g.pid}), encoding='utf-8')\n"
+            "time.sleep(60)\n"
+        )
+
+        class _AbortCapture(BaseException):
+            pass
+
+        orig_select = agents_mod.selectors.DefaultSelector.select
+
+        def abort_once_started(sel_self, timeout=None):
+            if pids_file.exists():
+                raise _AbortCapture("simulated SIGTERM")
+            return orig_select(sel_self, timeout)
+
+        with mock.patch.object(agents_mod.selectors.DefaultSelector, "select", abort_once_started):
+            with self.assertRaises(_AbortCapture):
+                agents_mod._run_subprocess_capture(
+                    [sys.executable, "-c", cap_script], t, dict(os.environ), timeout=10.0,
+                )
+        pids = json.loads(pids_file.read_text(encoding="utf-8"))
+        for label, pid in (("child", pids["c"]), ("grandchild", pids["g"])):
+            with self.assertRaises(ProcessLookupError, msg=f"{label} {pid} survived capture BaseException"):
+                os.kill(pid, 0)
+
+        # 2. _run_api remaining() enforces sub-second (0.05s) floor for run_shell instead of overshooting.
+        os.environ["OPENAI_API_KEY"] = "sk-subsec"
+        oa_spec = agents_mod.resolve_specs("openai")[0]
+
+        def fake_slow_shell(url, payload, headers, timeout):
+            return {
+                "choices": [{"message": {
+                    "role": "assistant", "content": "",
+                    "tool_calls": [{
+                        "id": "t1", "type": "function",
+                        "function": {"name": "run_shell", "arguments": json.dumps({"command": "sleep 10"})},
+                    }],
+                }}],
+            }
+
+        t0 = time.monotonic()
+        with mock.patch.object(agents_mod, "_http_post_json", side_effect=fake_slow_shell):
+            res_api_to = agents_mod.invoke(oa_spec, "prompt", t, dict(os.environ), timeout=0.2)
+        elapsed_api = time.monotonic() - t0
+        self.assertFalse(res_api_to.ok)
+        self.assertIn("timed out", res_api_to.reason)
+        self.assertLess(elapsed_api, 3.0)
+
+        # 3. _run_cli timeout returns ok=False with "timed out" reason.
+        slow_spec = agents_mod.raw_command_spec([sys.executable, "-c", "import time; time.sleep(10)"])
+        res_cli_to = agents_mod.invoke(slow_spec, "ignored", t, dict(os.environ), timeout=0.15)
+        self.assertFalse(res_cli_to.ok)
+        self.assertIn("timed out", res_cli_to.reason)
+        self.assertFalse(res_cli_to.rate_limited)
+
+        # 4. _http_post_json rejects responses > MAX_API_RESPONSE_BYTES and maps HTTP 503/529 to RateLimitError.
+        oversized = b"{" + b" " * (agents_mod.MAX_API_RESPONSE_BYTES - 1) + b"}"
+
+        class _BigResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self, n=-1):
+                return oversized[:n] if n >= 0 else oversized
+
+        class _BigOpener:
+            def open(self, req, timeout=None):
+                return _BigResp()
+
+        with mock.patch.object(agents_mod.urllib.request, "build_opener", return_value=_BigOpener()):
+            with self.assertRaisesRegex(agents_mod.AgentError, "exceeded"):
+                agents_mod._http_post_json("https://api.example.com/v1/chat/completions", {}, {}, timeout=5.0)
+
+        for status_code, body in (
+            (503, b"Service Unavailable"),
+            (529, b"Service Unavailable"),
+            (400, b"rate limit exceeded"),
+        ):
+            class _ErrOpener:
+                def __init__(self, code, payload_bytes):
+                    self.code = code
+                    self.payload_bytes = payload_bytes
+
+                def open(self, req, timeout=None):
+                    raise urllib.error.HTTPError(
+                        req.full_url, self.code, "Error", {}, io.BytesIO(self.payload_bytes),
+                    )
+
+            with mock.patch.object(
+                agents_mod.urllib.request, "build_opener", return_value=_ErrOpener(status_code, body),
+            ):
+                with self.assertRaises(agents_mod.RateLimitError):
+                    agents_mod._http_post_json("https://api.example.com/v1/chat/completions", {}, {}, timeout=5.0)
+
+        # 5. _run_subprocess_tee joins stdout reader BEFORE evaluating returned tail (fast-exit race guard).
+        orig_read = agents_mod.os.read
+        delayed = {"done": False}
+
+        def slow_first_read(fd, n):
+            chunk = orig_read(fd, n)
+            if chunk and not delayed["done"]:
+                delayed["done"] = True
+                time.sleep(0.15)
+            return chunk
+
+        with contextlib.redirect_stdout(io.StringIO()), \
+                mock.patch.object(agents_mod.os, "read", side_effect=slow_first_read):
+            rc_tee, tail_tee, to_tee = agents_mod._run_subprocess_tee(
+                [sys.executable, "-c", "import sys; print('HTTP 429 Too Many Requests'); sys.exit(1)"],
+                t, dict(os.environ), timeout=5.0,
+            )
+        self.assertEqual((rc_tee, to_tee), (1, False))
+        self.assertIn("HTTP 429 Too Many Requests", tail_tee)
+        self.assertTrue(agents_mod.is_rate_limit_error(tail_tee))
+
 
 if __name__ == "__main__":
     unittest.main()

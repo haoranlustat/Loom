@@ -775,56 +775,56 @@ def _run_subprocess_capture(
         kwargs["stdin"] = subprocess.DEVNULL
     proc = subprocess.Popen(cmd, **kwargs)
     assert proc.stdout is not None
-
-    limit = max(0, int(max_capture_bytes))
-    chunks: collections.deque[bytes] = collections.deque()
-    buf_len = 0
-
-    def _append_chunk(chunk: bytes) -> None:
-        nonlocal buf_len
-        if limit == 0 or not chunk:
-            return
-        if len(chunk) >= limit:
-            chunks.clear()
-            chunks.append(chunk[-limit:])
-            buf_len = limit
-            return
-        chunks.append(chunk)
-        buf_len += len(chunk)
-        while buf_len > limit:
-            overflow = buf_len - limit
-            if len(chunks[0]) <= overflow:
-                buf_len -= len(chunks.popleft())
-            else:
-                chunks[0] = chunks[0][overflow:]
-                buf_len -= overflow
-
-    sel = selectors.DefaultSelector()
-    stdout_fd = proc.stdout.fileno()
-    os.set_blocking(stdout_fd, False)
-    sel.register(stdout_fd, selectors.EVENT_READ)
-
-    stdin_fd: int | None = None
-    stdin_bytes = b""
-    stdin_offset = 0
-    if stdin_text is not None and proc.stdin is not None:
-        stdin_bytes = stdin_text.encode("utf-8")
-        if not stdin_bytes:
-            try:
-                proc.stdin.close()
-            except OSError:
-                pass
-        else:
-            stdin_fd = proc.stdin.fileno()
-            os.set_blocking(stdin_fd, False)
-            sel.register(stdin_fd, selectors.EVENT_WRITE)
-
-    deadline = (time.monotonic() + timeout) if timeout and timeout > 0 else None
-    eof = False
-    timed_out = False
-    rc: int | None = None
-
+    sel: selectors.BaseSelector | None = None
     try:
+        limit = max(0, int(max_capture_bytes))
+        chunks: collections.deque[bytes] = collections.deque()
+        buf_len = 0
+
+        def _append_chunk(chunk: bytes) -> None:
+            nonlocal buf_len
+            if limit == 0 or not chunk:
+                return
+            if len(chunk) >= limit:
+                chunks.clear()
+                chunks.append(chunk[-limit:])
+                buf_len = limit
+                return
+            chunks.append(chunk)
+            buf_len += len(chunk)
+            while buf_len > limit:
+                overflow = buf_len - limit
+                if len(chunks[0]) <= overflow:
+                    buf_len -= len(chunks.popleft())
+                else:
+                    chunks[0] = chunks[0][overflow:]
+                    buf_len -= overflow
+
+        sel = selectors.DefaultSelector()
+        stdout_fd = proc.stdout.fileno()
+        os.set_blocking(stdout_fd, False)
+        sel.register(stdout_fd, selectors.EVENT_READ)
+
+        stdin_fd: int | None = None
+        stdin_bytes = b""
+        stdin_offset = 0
+        if stdin_text is not None and proc.stdin is not None:
+            stdin_bytes = stdin_text.encode("utf-8")
+            if not stdin_bytes:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+            else:
+                stdin_fd = proc.stdin.fileno()
+                os.set_blocking(stdin_fd, False)
+                sel.register(stdin_fd, selectors.EVENT_WRITE)
+
+        deadline = (time.monotonic() + timeout) if timeout and timeout > 0 else None
+        eof = False
+        timed_out = False
+        rc: int | None = None
+
         while True:
             if deadline is not None:
                 rem = deadline - time.monotonic()
@@ -933,10 +933,11 @@ def _run_subprocess_capture(
         _reap_process_group(proc.pid, proc)
         raise
     finally:
-        try:
-            sel.close()
-        except OSError:
-            pass
+        if sel is not None:
+            try:
+                sel.close()
+            except OSError:
+                pass
         _close_pipes(proc)
 
 
@@ -1022,65 +1023,76 @@ def _run_subprocess_tee(
         kwargs["stdin"] = subprocess.PIPE
     elif devnull_stdin:
         kwargs["stdin"] = subprocess.DEVNULL
-    proc = subprocess.Popen(cmd, **kwargs)
     out_stream = sys.stdout
     tail_buf: list[str] = [""]
-
-    def _feed_stdin() -> None:
-        assert proc.stdin is not None
-        try:
-            proc.stdin.write(stdin_text.encode("utf-8"))
-            proc.stdin.flush()
-        except (OSError, ValueError):
-            pass
-        finally:
-            try:
-                proc.stdin.close()
-            except (OSError, ValueError):
-                pass
-
-    def _emit(text: str) -> None:
-        if text:
-            tail_buf[0] = (tail_buf[0] + text)[-MAX_CLI_TAIL_CHARS:]
-            try:
-                out_stream.write(text)
-                out_stream.flush()
-            except (OSError, ValueError):
-                pass
-
-    def _drain_stdout() -> None:
-        assert proc.stdout is not None
-        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-        fd = proc.stdout.fileno()
-        try:
-            while True:
-                try:
-                    chunk = os.read(fd, 4096)
-                except OSError:
-                    break
-                if not chunk:
-                    break
-                _emit(decoder.decode(chunk))
-            _emit(decoder.decode(b"", final=True))
-        finally:
-            try:
-                proc.stdout.close()
-            except OSError:
-                pass
-
     stdin_thread = None
-    if stdin_text is not None:
-        stdin_thread = threading.Thread(target=_feed_stdin, daemon=True)
-        stdin_thread.start()
-    reader = threading.Thread(target=_drain_stdout, daemon=True)
-    reader.start()
+    reader = None
+    rc = 0
+    timed_out = False
+    proc = subprocess.Popen(cmd, **kwargs)
+    try:
+        def _feed_stdin() -> None:
+            assert proc.stdin is not None
+            try:
+                proc.stdin.write(stdin_text.encode("utf-8"))
+                proc.stdin.flush()
+            except (OSError, ValueError):
+                pass
+            finally:
+                try:
+                    proc.stdin.close()
+                except (OSError, ValueError):
+                    pass
 
-    def _cleanup_threads_and_pipes() -> None:
-        reader.join(timeout=1.5)
+        def _emit(text: str) -> None:
+            if text:
+                tail_buf[0] = (tail_buf[0] + text)[-MAX_CLI_TAIL_CHARS:]
+                try:
+                    out_stream.write(text)
+                    out_stream.flush()
+                except (OSError, ValueError):
+                    pass
+
+        def _drain_stdout() -> None:
+            assert proc.stdout is not None
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            fd = proc.stdout.fileno()
+            try:
+                while True:
+                    try:
+                        chunk = os.read(fd, 4096)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    _emit(decoder.decode(chunk))
+                _emit(decoder.decode(b"", final=True))
+            finally:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+
+        if stdin_text is not None:
+            stdin_thread = threading.Thread(target=_feed_stdin, daemon=True)
+            stdin_thread.start()
+        reader = threading.Thread(target=_drain_stdout, daemon=True)
+        reader.start()
+        rc = proc.wait(timeout=timeout if timeout and timeout > 0 else None)
+        _reap_process_group(proc.pid, proc)
+    except subprocess.TimeoutExpired:
+        _reap_process_group(proc.pid, proc)
+        rc, timed_out = 124, True
+    except BaseException:
+        _reap_process_group(proc.pid, proc)
+        raise
+    finally:
+        if reader is not None:
+            reader.join(timeout=1.5)
         if stdin_thread is not None:
             stdin_thread.join(timeout=0.5)
         # Only close pipes whose owning worker thread has already exited to avoid fd-reuse races.
-        if not reader.is_alive() and proc.stdout is not None:
+        if (reader is None or not reader.is_alive()) and proc.stdout is not None:
             try:
                 proc.stdout.close()
             except OSError:
@@ -1095,20 +1107,7 @@ def _run_subprocess_tee(
                 proc.stderr.close()
             except OSError:
                 pass
-
-    try:
-        rc = proc.wait(timeout=timeout if timeout and timeout > 0 else None)
-        _reap_process_group(proc.pid, proc)
-        _cleanup_threads_and_pipes()
-        return rc, tail_buf[0], False
-    except subprocess.TimeoutExpired:
-        _reap_process_group(proc.pid, proc)
-        _cleanup_threads_and_pipes()
-        return 124, tail_buf[0], True
-    except BaseException:
-        _reap_process_group(proc.pid, proc)
-        _cleanup_threads_and_pipes()
-        raise
+    return rc, tail_buf[0], timed_out
 
 
 def _run_cli(spec: AgentSpec, prompt: str, cwd: Path, env: dict[str, str],
@@ -1673,7 +1672,7 @@ def _run_api(
     def remaining() -> float:
         if deadline is None:
             return 180.0
-        return max(1.0, deadline - time.monotonic())
+        return max(0.05, deadline - time.monotonic())
 
     spawned_pgids: list[int] = []
     try:
@@ -1713,18 +1712,36 @@ def _uses_max_completion_tokens(spec: AgentSpec) -> bool:
     return bool(OPENAI_COMPLETION_TOKENS_MODEL_RE.match(model))
 
 
-def _init_api_tool_env(env: dict[str, str]) -> dict[str, str]:
+def _parse_env_nonneg_int(raw: str | None) -> int | None:
+    if not isinstance(raw, str):
+        return None
+    val = raw.strip()
+    return int(val) if val and val.isascii() and val.isdigit() else None
+
+
+def _init_api_tool_env(env: dict[str, str]) -> tuple[dict[str, str], list[int | None]]:
+    prior: list[int | None] = [
+        _parse_env_nonneg_int(env.get("LOOM_CYCLE_TOKENS_IN")),
+        _parse_env_nonneg_int(env.get("LOOM_CYCLE_TOKENS_OUT")),
+    ]
     tool_env = dict(env)
     tool_env.pop("LOOM_CYCLE_TOKENS_IN", None)
     tool_env.pop("LOOM_CYCLE_TOKENS_OUT", None)
-    return tool_env
+    _sync_token_env(tool_env, [None, None], prior)
+    return tool_env, prior
 
 
-def _sync_token_env(tool_env: dict[str, str], totals: list[int | None]) -> None:
-    if totals[0] is not None:
-        tool_env["LOOM_CYCLE_TOKENS_IN"] = str(totals[0])
-    if totals[1] is not None:
-        tool_env["LOOM_CYCLE_TOKENS_OUT"] = str(totals[1])
+def _sync_token_env(
+    tool_env: dict[str, str],
+    totals: list[int | None],
+    prior: list[int | None] | None = None,
+) -> None:
+    off_in = prior[0] if prior else None
+    off_out = prior[1] if prior else None
+    if totals[0] is not None or off_in is not None:
+        tool_env["LOOM_CYCLE_TOKENS_IN"] = str((off_in or 0) + (totals[0] or 0))
+    if totals[1] is not None or off_out is not None:
+        tool_env["LOOM_CYCLE_TOKENS_OUT"] = str((off_out or 0) + (totals[1] or 0))
 
 
 def _post_api_dict(
@@ -1777,7 +1794,7 @@ def _loop_openai(
     tools = [{"type": "function", "function": t} for t in TOOL_DEFS]
     messages: list[dict] = [{"role": "user", "content": prompt}]
     totals: list[int | None] = [None, None]
-    tool_env = _init_api_tool_env(env)
+    tool_env, prior_tokens = _init_api_tool_env(env)
 
     for turn_idx in range(spec.max_turns):
         if deadline is not None and time.monotonic() >= deadline:
@@ -1803,7 +1820,7 @@ def _loop_openai(
         except (RateLimitError, AgentError, KeyError, IndexError, TypeError) as exc:
             return _api_error_result(spec, exc, totals)
 
-        _sync_token_env(tool_env, totals)
+        _sync_token_env(tool_env, totals, prior_tokens)
 
         assistant_entry: dict = {"role": "assistant", "content": msg.get("content") or ""}
         if tool_calls:
@@ -1881,7 +1898,7 @@ def _loop_anthropic(
     messages: list[dict] = [{"role": "user", "content": prompt}]
     max_tokens = spec.max_tokens if spec.max_tokens is not None else DEFAULT_ANTHROPIC_MAX_TOKENS
     totals: list[int | None] = [None, None]
-    tool_env = _init_api_tool_env(env)
+    tool_env, prior_tokens = _init_api_tool_env(env)
 
     for turn_idx in range(spec.max_turns):
         if deadline is not None and time.monotonic() >= deadline:
@@ -1902,7 +1919,7 @@ def _loop_anthropic(
         except (RateLimitError, AgentError, ValueError, TypeError) as exc:
             return _api_error_result(spec, exc, totals)
 
-        _sync_token_env(tool_env, totals)
+        _sync_token_env(tool_env, totals, prior_tokens)
 
         messages.append({"role": "assistant", "content": blocks})
         uses = [b for b in blocks if isinstance(b, dict) and b.get("type") == "tool_use"]
