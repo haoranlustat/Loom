@@ -1148,13 +1148,17 @@ class TestRollback(LoomOpsTestBase):
         self.assertFalse((t / "evil_link.py").exists() or (t / "evil_link.py").is_symlink())
         self.assertEqual(outside.read_text(encoding="utf-8"), "DO_NOT_TOUCH")
 
-        # Symlink directory attack: replace pkg/ with symlink to outside_dir
+        # Symlink directory attack: replace pkg/ with symlink to outside_dir; must refuse upfront
+        # on both --dry-run and execute without deleting post-N files.
         shutil.rmtree(t / "pkg")
         (t / "pkg").symlink_to(outside_dir)
-        code, _out, err = self.run_loom("rollback", "--home", str(t), "1")
-        self.assertEqual(code, 2)
-        self.assertIn("symlink directory", err)
-        self.assertFalse((outside_dir / "mod.py").exists())
+        (t / "keep_on_abort.py").write_text("x = 1\n", encoding="utf-8")
+        for extra_args in (("--dry-run",), ()):
+            code, _out, err = self.run_loom("rollback", "--home", str(t), "1", *extra_args)
+            self.assertEqual(code, 2)
+            self.assertIn("symlink directory", err)
+            self.assertTrue((t / "keep_on_abort.py").is_file())
+            self.assertFalse((outside_dir / "mod.py").exists())
 
     def test_rollback_restores_git_symlink_over_regular_file(self):
         """Regression for [P0-1]: restoring a tracked symlink over a regular file never raises FileExistsError."""
@@ -1306,9 +1310,16 @@ class TestRollback(LoomOpsTestBase):
         finally:
             merge_head.unlink()
 
-        # 3d. Commit with zero entries under thread_prefix refused
+        # 3d. Symbolic ref (non-hex SHA) refused before git cat-file
         cycles_path = t / ".loom" / "cycles.jsonl"
         recs = [json.loads(line) for line in cycles_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        recs[0]["commit"] = "HEAD"
+        cycles_path.write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
+        code, _out, err = self.run_loom("rollback", "--home", str(t), "1")
+        self.assertEqual(code, 2)
+        self.assertIn("invalid commit SHA", err)
+
+        # 3e. Commit with zero entries under thread_prefix refused
         recs[0]["commit"] = root_sha
         cycles_path.write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
         code, _out, err = self.run_loom("rollback", "--home", str(t), "1")
@@ -3356,10 +3367,351 @@ class TestRealWorldTorturePortfolioAndGitOps(LoomOpsTestBase):
         self.assertEqual(rep_sb["threads"][0]["stepback_code_edits"], 1)
         self.assertEqual(rep_sb["summary"]["stepback_code_edits_total"], 1)
 
-        # 6. pool_request_count rejects zero/non-numeric pool:N specs cleanly.
+        # 6. pool_request_count rejects zero/non-numeric specs and GpuPool rejects over-capacity requests.
         for bad_pool in ("pool:0", "pool:abc"):
             with self.assertRaises(pool_mod.PoolError):
                 pool_mod.pool_request_count(bad_pool)
+        tiny_pool = pool_mod.GpuPool(["0"], pdir)
+        with self.assertRaisesRegex(pool_mod.PoolError, "pool only has 1"):
+            tiny_pool.try_acquire(2, {"thread": "too_many"})
+        with self.assertRaisesRegex(pool_mod.PoolError, "pool only has 1"):
+            tiny_pool.acquire(2, {"thread": "too_many"})
+
+    def test_rollback_torture_case_rename_dir_symlink_modes_binaries_twice_and_runner_collision(self):
+        # 1. Case-only rename (same content, modified content, and lowercase-on-disk vs uppercase-HEAD)
+        #    + direct _has_exact_case_path check + clean git HEAD & worktree.
+        for label, change_content, pre_lower_disk in (
+            ("same", False, False),
+            ("diff", True, False),
+            ("same_lower_on_disk", False, True),
+        ):
+            repo = self.root / f"rb_case_{label}"
+            repo.mkdir()
+            self.init_git_repo(repo)
+            t = self.make_thread("t_case", parent=repo, config_text="[cycle]\nauto_commit = true\n" + self.limits)
+            (t / "helper.py").write_text("x = 1\n", encoding="utf-8")
+            self.assertTrue(loom._ops._has_exact_case_path(t.resolve(), "helper.py"))
+            self.assertFalse(loom._ops._has_exact_case_path(t.resolve(), "Helper.py"))
+            (t / "STATE.md").write_text(STATE_TPL.format(big="v1", next="Step 2.", asks="Nothing."), encoding="utf-8")
+            self.ok("done", "--home", str(t), "principle", "Added helper.py baseline.")
+
+            _git(repo, "mv", "t_case/helper.py", "t_case/Helper.py")
+            if change_content:
+                (t / "Helper.py").write_text("x = 2\n", encoding="utf-8")
+                _git(repo, "add", "t_case/Helper.py")
+            _git(repo, "commit", "-m", "case-only rename")
+            (t / "STATE.md").write_text(STATE_TPL.format(big="v2", next="Step 3.", asks="Nothing."), encoding="utf-8")
+            self.ok("done", "--home", str(t), "detail", "Case-renamed helper.py to Helper.py.")
+
+            if pre_lower_disk:
+                os.rename(t / "Helper.py", t / "helper.py")
+                self.ok("rollback", "--home", str(t), "1")
+                matches = [p.name for p in t.iterdir() if p.name.lower() == "helper.py"]
+                self.assertEqual(matches, ["helper.py"], label)
+                self.assertEqual((t / "helper.py").read_text(encoding="utf-8"), "x = 1\n")
+                continue
+
+            dry_out = self.ok("rollback", "--home", str(t), "1", "--dry-run")
+            self.assertIn("helper.py", dry_out)
+            self.assertIn("Helper.py", dry_out)
+
+            self.ok("rollback", "--home", str(t), "1")
+            matches = [p.name for p in t.iterdir() if p.name.lower() == "helper.py"]
+            self.assertEqual(matches, ["helper.py"], label)
+            self.assertEqual((t / "helper.py").read_text(encoding="utf-8"), "x = 1\n")
+            head_names = _git(repo, "ls-tree", "-r", "--name-only", "HEAD", "--", "t_case").stdout.splitlines()
+            self.assertIn("t_case/helper.py", head_names)
+            self.assertNotIn("t_case/Helper.py", head_names)
+            dirty = [
+                ln for ln in _git(repo, "status", "--porcelain", "--", "t_case").stdout.splitlines()
+                if not ln.endswith("/.loom/")
+            ]
+            self.assertEqual(dirty, [], label)
+
+        # 1b. Lexical protected-target symlink check blocks `lnk -> mod/../CHARTER.md` even when
+        #     `mod` is a tracked symlink in remove_set (`target_hits_removed=True`).
+        repo_lex = self.root / "rb_lex_prot"
+        repo_lex.mkdir()
+        self.init_git_repo(repo_lex)
+        t_lex = self.make_thread("t_lex", parent=repo_lex, config_text="[cycle]\nauto_commit = true\n" + self.limits)
+        (t_lex / "mod").mkdir()
+        (t_lex / "mod" / "a.py").write_text("a = 1\n", encoding="utf-8")
+        (t_lex / "alt").mkdir()
+        (t_lex / "alt" / "a.py").write_text("a = 1\n", encoding="utf-8")
+        (t_lex / "lnk").symlink_to("mod/../CHARTER.md")
+        (t_lex / "STATE.md").write_text(STATE_TPL.format(big="c1", next="Step 2.", asks="Nothing."), encoding="utf-8")
+        self.ok("done", "--home", str(t_lex), "principle", "Committed symlink traversing mod to CHARTER.")
+        (t_lex / "lnk").unlink()
+        shutil.rmtree(t_lex / "mod")
+        (t_lex / "mod").symlink_to("alt")
+        (t_lex / "STATE.md").write_text(STATE_TPL.format(big="c2", next="Step 3.", asks="Nothing."), encoding="utf-8")
+        self.ok("done", "--home", str(t_lex), "detail", "Replaced mod with tracked symlink to alt.")
+        rc_lex, _, err_lex = self.run_loom("rollback", "--home", str(t_lex), "1", "--dry-run")
+        self.assertEqual(rc_lex, 2)
+        self.assertIn("protected file", err_lex)
+
+        # 2. Directory <-> symlink round-trip (auto_commit + rollback twice), plus exec modes,
+        #    binary files with NUL bytes, renames, empty dir cleanup, and active-runner collision.
+        repo2 = self.root / "rb_full"
+        repo2.mkdir()
+        self.init_git_repo(repo2)
+        t2 = self.make_thread("t_full", parent=repo2, config_text=self.limits)
+
+        # Cycle 1 recorded BEFORE auto_commit was enabled -> rollback cleanly refused.
+        (t2 / "pre.py").write_text("pre = 1\n", encoding="utf-8")
+        (t2 / "STATE.md").write_text(STATE_TPL.format(big="pre", next="Enable auto_commit.", asks="Nothing."), encoding="utf-8")
+        self.ok("done", "--home", str(t2), "principle", "Recorded cycle before auto_commit enabled.")
+        rc_pre, _, err_pre = self.run_loom("rollback", "--home", str(t2), "1")
+        self.assertEqual(rc_pre, 2)
+        self.assertIn("no recorded git commit", err_pre)
+
+        # Enable auto_commit, seal, and build rich cycle 2 (commit baseline) + cycle 3 (mutations).
+        (t2 / "loom.toml").write_text("[cycle]\nauto_commit = true\n" + self.limits, encoding="utf-8")
+        self.ok("seal", "--home", str(t2))
+        (t2 / "run.sh").write_text("#!/bin/sh\necho v1\n", encoding="utf-8")
+        (t2 / "run.sh").chmod(0o755)
+        (t2 / "weights.pt").write_bytes(b"\x80\x02PK\x03\x04\x00\x00\xff\xfev1")
+        (t2 / "arr.npy").write_bytes(b"\x93NUMPY\x01\x00v1\x00\xff")
+        (t2 / "img.png").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRv1")
+        (t2 / "old_name.py").write_text("old = 1\n", encoding="utf-8")
+        (t2 / "lnk").symlink_to("old_name.py")
+        (t2 / "mod").mkdir()
+        (t2 / "mod" / "a.py").write_text("a = 1\n", encoding="utf-8")
+        (t2 / "alt").mkdir()
+        (t2 / "alt" / "a.py").write_text("a = 1\n", encoding="utf-8")
+        (t2 / "STATE.md").write_text(STATE_TPL.format(big="c2", next="Mutate files.", asks="Nothing."), encoding="utf-8")
+        self.ok("done", "--home", str(t2), "principle", "Committed exec, binaries, symlink, and mod dir.")
+
+        # Cycle 3: flip exec mode, mutate binaries, rename file, symlink->regfile, dir->symlink, add deep dir.
+        (t2 / "run.sh").chmod(0o644)
+        (t2 / "weights.pt").write_bytes(b"\x80\x02PK\x03\x04\x00\x00\xff\xfev2_longer")
+        (t2 / "arr.npy").write_bytes(b"\x93NUMPY\x01\x00v2\x00\xfe")
+        (t2 / "img.png").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRv2")
+        (t2 / "old_name.py").rename(t2 / "new_name.py")
+        (t2 / "lnk").unlink()
+        (t2 / "lnk").write_text("regular file now\n", encoding="utf-8")
+        shutil.rmtree(t2 / "mod")
+        (t2 / "mod").symlink_to("alt")
+        (t2 / "sub" / "deep").mkdir(parents=True)
+        (t2 / "sub" / "deep" / "extra.py").write_text("e = 1\n", encoding="utf-8")
+        (t2 / "STATE.md").write_text(STATE_TPL.format(big="c3", next="Prepare rollback.", asks="Nothing."), encoding="utf-8")
+        out_c3 = self.ok("done", "--home", str(t2), "detail", "Mutated modes, binaries, renames, and dir symlink.")
+        self.assertIn("[commit ", out_c3)
+        self.assertNotIn("skipped", out_c3)
+
+        # Active-runner collision: rollback refuses cleanly while ThreadLock is held.
+        with loom.ThreadLock(loom.Thread(str(t2))) as active_lk:
+            active_lk.acquire({"pid": os.getpid(), "agent": "runner", "cycle": 4})
+            rc_busy, _, err_busy = self.run_loom("rollback", "--home", str(t2), "2")
+        self.assertEqual(rc_busy, 2)
+        self.assertIn("already running", err_busy)
+
+        # Rollback #1 -> back to cycle 2 (restores dir over symlink, symlink over file, +x, binaries, prunes sub/).
+        self.ok("rollback", "--home", str(t2), "2")
+        self.assertTrue(bool((t2 / "run.sh").stat().st_mode & 0o111))
+        self.assertEqual((t2 / "weights.pt").read_bytes(), b"\x80\x02PK\x03\x04\x00\x00\xff\xfev1")
+        self.assertEqual((t2 / "arr.npy").read_bytes(), b"\x93NUMPY\x01\x00v1\x00\xff")
+        self.assertEqual((t2 / "img.png").read_bytes(), b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRv1")
+        self.assertTrue((t2 / "old_name.py").is_file() and not (t2 / "new_name.py").exists())
+        self.assertTrue((t2 / "lnk").is_symlink() and os.readlink(t2 / "lnk") == "old_name.py")
+        self.assertFalse((t2 / "mod").is_symlink())
+        self.assertEqual((t2 / "mod" / "a.py").read_text(encoding="utf-8"), "a = 1\n")
+        self.assertFalse((t2 / "sub").exists())
+        dirty2 = [
+            ln for ln in _git(repo2, "status", "--porcelain", "--", "t_full").stdout.splitlines()
+            if not ln.endswith("/.loom/")
+        ]
+        self.assertEqual(dirty2, [])
+
+        # Cycle 5: new work after rollback, then Rollback #2 -> cycle 3, then Rollback #3 -> cycle 4 (rollback cycle).
+        (t2 / "old_name.py").write_text("old = 5\n", encoding="utf-8")
+        (t2 / "STATE.md").write_text(STATE_TPL.format(big="c5", next="Step 6.", asks="Nothing."), encoding="utf-8")
+        self.ok("done", "--home", str(t2), "principle", "Recorded new work after first rollback.")
+
+        self.ok("rollback", "--home", str(t2), "3")
+        self.assertFalse(bool((t2 / "run.sh").stat().st_mode & 0o111))
+        self.assertFalse((t2 / "lnk").is_symlink())
+        self.assertTrue((t2 / "mod").is_symlink() and os.readlink(t2 / "mod") == "alt")
+        self.assertTrue((t2 / "sub" / "deep" / "extra.py").is_file())
+
+        self.ok("rollback", "--home", str(t2), "4")
+        self.assertTrue(bool((t2 / "run.sh").stat().st_mode & 0o111))
+        self.assertFalse((t2 / "mod").is_symlink())
+        self.assertFalse((t2 / "sub").exists())
+
+        # Zero-change rollback to matching cycle succeeds cleanly without empty commit errors.
+        out_noop = self.ok("rollback", "--home", str(t2), "4")
+        self.assertIn("restored 0, removed 0", out_noop)
+
+    def test_portfolio_up_skips_fast_stop_wait_gpu_cooldown_and_rfc4180_csv(self):
+        # 1. `loom up` skips finished, waiting, unsealed, and already-running while starting runnable threads.
+        pf = self.root / "pf_lifecycle"
+        pf.mkdir()
+        t_fin = self.make_thread("t_finished", parent=pf)
+        (t_fin / "STATE.md").write_text(STATE_TPL.format(big="Done.", next="None.", asks="Nothing."), encoding="utf-8")
+        self.ok("done", "--home", str(t_fin), "finished", "All charter criteria met cleanly.")
+
+        t_wait = self.make_thread("t_waiting", parent=pf)
+        (t_wait / "STATE.md").write_text(STATE_TPL.format(big="Paused.", next="Wait.", asks="Use fp16?"), encoding="utf-8")
+        self.ok("done", "--home", str(t_wait), "waiting", "Blocked on researcher decision.")
+
+        self.make_thread("t_unsealed", parent=pf, seal=False)
+        t_run = self.make_thread("t_running", parent=pf)
+        self.make_thread("t_runnable_a", parent=pf)
+        self.make_thread("t_runnable_b", parent=pf)
+
+        p_run = subprocess.Popen(
+            [sys.executable, str(LOOM_SCRIPT), "run", "--home", str(t_run), "--max-cycles", "1", "--pause", "0",
+             "--", sys.executable, "-c", "import time; time.sleep(15)"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        )
+        try:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and loom.running_info(loom.Thread(str(t_run))) is None:
+                time.sleep(0.04)
+            self.assertIsNotNone(loom.running_info(loom.Thread(str(t_run))))
+
+            out_up = self.ok(
+                "up", str(pf), "--max-cycles", "1", "--pause", "0",
+                "--", sys.executable, "-c", "import time; time.sleep(15)",
+            )
+            self.assertIn("t_finished: skipped (already finished)", out_up)
+            self.assertIn("t_waiting: skipped (waiting on researcher)", out_up)
+            self.assertIn("t_unsealed: skipped (CHARTER.md is not sealed)", out_up)
+            self.assertIn("t_running: skipped (already running:", out_up)
+            self.assertIn("Portfolio: started 2, skipped 4, failed 0.", out_up)
+        finally:
+            self.ok("stop", "--force", str(pf))
+            p_run.wait(timeout=8)
+            if p_run.stdout is not None:
+                p_run.stdout.close()
+
+        # 2. `GpuPool.acquire` wakes cleanly on stop even at max backoff (>1.5s poll_interval).
+        pdir = Path(os.environ["LOOM_GPU_POOL_DIR"])
+        blocker = pool_mod.acquire_static(["0"], pdir, {"thread": "busy", "pid": os.getpid()})
+        try:
+            stop_flag = threading.Event()
+            threading.Timer(0.15, stop_flag.set).start()
+            t0 = time.monotonic()
+            res = pool_mod.GpuPool(["0"], pdir).acquire(
+                1, {"thread": "waiter"}, stop_check=stop_flag.is_set, poll_interval=2.0,
+            )
+            self.assertIsNone(res)
+            self.assertLess(time.monotonic() - t0, 0.8)
+
+            # 3. Live `loom stop` wakes & cleanly stops runner in `wait_gpu` in < 1.5s (0 leaked locks/leases).
+            t_wg = self.make_thread(
+                "t_stop_wgpu",
+                config_text=self.limits + 'gpu = "pool"\ngpu_pool = "0"\n',
+            )
+            p_wg = subprocess.Popen(
+                [sys.executable, str(LOOM_SCRIPT), "run", "--home", str(t_wg), "--max-cycles", "1", "--pause", "0",
+                 "--", sys.executable, "-c", "print('never')"],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            )
+            try:
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    info = loom.running_info(loom.Thread(str(t_wg)))
+                    if info and info.get("state") == "wait_gpu":
+                        break
+                    time.sleep(0.04)
+                self.assertEqual((loom.running_info(loom.Thread(str(t_wg))) or {}).get("state"), "wait_gpu")
+                t0 = time.monotonic()
+                self.ok("stop", "--home", str(t_wg))
+                rc_wg = p_wg.wait(timeout=5)
+                self.assertEqual(rc_wg, 0)
+                self.assertLess(time.monotonic() - t0, 1.5)
+                self.assertIsNone(loom.running_info(loom.Thread(str(t_wg))))
+            finally:
+                if p_wg.poll() is None:
+                    p_wg.kill()
+                    p_wg.wait(timeout=5)
+                if p_wg.stdout is not None:
+                    p_wg.stdout.close()
+        finally:
+            blocker.release()
+        self.assertEqual(pool_mod.pool_status(pdir, ["0"]), {"0": None})
+
+        # 4. Live `loom stop` wakes & cleanly stops runner in `cooldown` (with static GPU lease) in < 1.5s.
+        t_cd = self.make_thread("t_stop_cd", config_text=self.limits + 'gpu = "0"\n')
+        agents_mod.record_cooldown("deepseek", seconds=120, reason="test 429", by="tester")
+        cd_env = {**os.environ, "DEEPSEEK_API_KEY": "sk-dummy-test"}
+        p_cd = subprocess.Popen(
+            [sys.executable, str(LOOM_SCRIPT), "run", "--home", str(t_cd),
+             "--max-cycles", "1", "--pause", "0", "--agent", "deepseek"],
+            env=cd_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        )
+        try:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                info = loom.running_info(loom.Thread(str(t_cd)))
+                if info and info.get("state") == "cooldown":
+                    break
+                time.sleep(0.04)
+            self.assertEqual((loom.running_info(loom.Thread(str(t_cd))) or {}).get("state"), "cooldown")
+            self.assertIsNotNone(pool_mod.pool_status(pdir, ["0"])["0"])
+            t0 = time.monotonic()
+            self.ok("stop", "--home", str(t_cd))
+            rc_cd = p_cd.wait(timeout=5)
+            self.assertEqual(rc_cd, 0)
+            self.assertLess(time.monotonic() - t0, 1.5)
+            self.assertIsNone(loom.running_info(loom.Thread(str(t_cd))))
+            self.assertEqual(pool_mod.pool_status(pdir, ["0"]), {"0": None})
+        finally:
+            agents_mod.clear_cooldown("deepseek")
+            if p_cd.poll() is None:
+                p_cd.kill()
+                p_cd.wait(timeout=5)
+            if p_cd.stdout is not None:
+                p_cd.stdout.close()
+
+        # 5. RFC-4180 CSV (`report --csv`), `threads`, and `watch --once --json` with commas, quotes, newlines.
+        pf_csv = self.root / "pf_csv_special"
+        pf_csv.mkdir()
+        weird_name = 'exp, "quoted"'
+        t_sp = self.make_thread(weird_name, parent=pf_csv, config_text=self.limits + 'gpu = "0,1"\n')
+        (t_sp / "CHARTER.md").write_text(
+            '# Charter\n\n## Goal\nMeasure "alpha, beta",\nacross two lines.\n\n'
+            '## Question\nDoes it parse?\n\n## Done when\nValid CSV.\n\n## Not doing\nScope creep.\n',
+            encoding="utf-8",
+        )
+        self.ok("seal", "--home", str(t_sp))
+        (t_sp / "STATE.md").write_text(
+            STATE_TPL.format(big="Status.", next='Run "step 1, part 2".', asks="Nothing."),
+            encoding="utf-8",
+        )
+        self.ok("done", "--home", str(t_sp), "principle", 'Measured "A, B",\nimproved loss cleanly.')
+        # Also test multiline note in cycles.jsonl and multiline last_stop_reason in last_run.json.
+        cyc_path = t_sp / ".loom" / "cycles.jsonl"
+        rec = json.loads(cyc_path.read_text(encoding="utf-8").splitlines()[0])
+        rec["note"] = 'Line 1, "quoted"\nLine 2, still note'
+        cyc_path.write_text(json.dumps(rec) + "\n", encoding="utf-8")
+        (t_sp / ".loom" / "last_run.json").write_text(
+            json.dumps({
+                "ts": "2026-01-01T00:00:00Z", "exit_code": 1,
+                "reason": 'Error: "bad,\nmultiline"', "last_cycle_n": 1,
+            }),
+            encoding="utf-8",
+        )
+
+        csv_out = self.ok("report", str(pf_csv), "--csv")
+        parsed_csv = list(csv.DictReader(io.StringIO(csv_out)))
+        self.assertEqual(len(parsed_csv), 1)
+        self.assertEqual(parsed_csv[0]["thread"], weird_name)
+        self.assertEqual(parsed_csv[0]["gpu_config"], "0,1")
+        self.assertEqual(parsed_csv[0]["last_stop_reason"], 'Error: "bad,\nmultiline"')
+
+        thr_out = self.ok("threads", str(pf_csv))
+        self.assertIn(weird_name, thr_out)
+        self.assertIn('Measure "alpha, beta", across two lines.', thr_out)
+        self.assertIn('Line 1, "quoted" Line 2, still note', thr_out)
+
+        wjson = json.loads(self.ok("watch", str(pf_csv), "--once", "--json"))
+        self.assertEqual(wjson["threads"][0]["name"], weird_name)
+        self.assertEqual(wjson["threads"][0]["summary"], 'Line 1, "quoted"\nLine 2, still note')
+        wtbl = self.ok("watch", str(pf_csv), "--once")
+        self.assertIn('Line 1, "quoted" Line 2, still note', wtbl)
 
 
 if __name__ == "__main__":

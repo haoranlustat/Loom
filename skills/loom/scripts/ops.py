@@ -218,6 +218,29 @@ def _verify_safe_thread_path(thread_root_resolved: Path, rel: str, core) -> Path
         raise OpsError(str(exc)) from exc
 
 
+def _verify_lexical_thread_path(thread_root_resolved: Path, rel: str, core) -> Path:
+    sub = core._validate_rel_subpath(rel)
+    if sub is None:
+        raise OpsError(f"unsafe path outside thread root: {rel!r}")
+    dest = thread_root_resolved / sub
+    if dest == thread_root_resolved or not dest.is_relative_to(thread_root_resolved):
+        raise OpsError(f"path escapes thread root: {rel!r}")
+    return dest
+
+
+def _has_exact_case_path(root: Path, rel: str) -> bool:
+    """Return True iff every path component of `rel` exists on disk with exact casing."""
+    cur = root
+    for part in Path(rel).parts:
+        try:
+            if part not in os.listdir(cur):
+                return False
+        except OSError:
+            return False
+        cur = cur / part
+    return True
+
+
 def _parse_ls_tree_z(raw: bytes) -> list[tuple[str, str, str, str]]:
     """Parse `git ls-tree -r -z` output into (mode, obj_type, sha, repo_rel) tuples."""
     entries: list[tuple[str, str, str, str]] = []
@@ -378,7 +401,7 @@ def _compute_rollback_plan(
             continue
         if core._path_is_excluded_for_commit(rel, thread, config):
             continue
-        _verify_safe_thread_path(thread_root_resolved, rel, core)
+        _verify_lexical_thread_path(thread_root_resolved, rel, core)
         target_map[rel] = (repo_rel, mode)
 
     # Reject target commits where a restored symlink entry is an ancestor of another restored entry.
@@ -452,10 +475,33 @@ def _compute_rollback_plan(
                 if ign_rel is not None:
                     git_ignored.add(ign_rel)
     remove_list = [rel for rel in remove_candidates if rel not in git_ignored]
+    remove_set = set(remove_list)
+    remove_lower = {rel.lower() for rel in remove_list}
 
     restore_list: list[tuple[str, str, str, bytes]] = []
+    removed_ancestors: set[str] = set()
     for rel, (repo_rel, mode) in sorted(target_map.items()):
-        dest = _verify_safe_thread_path(thread_root_resolved, rel, core)
+        dest = _verify_lexical_thread_path(thread_root_resolved, rel, core)
+        ancestor_removed = False
+        cur = thread_root_resolved
+        for part in Path(rel).parts[:-1]:
+            cur = cur / part
+            cur_rel = cur.relative_to(thread_root_resolved).as_posix()
+            if cur.is_symlink():
+                if cur_rel in remove_set:
+                    ancestor_removed = True
+                    break
+                raise OpsError(f"refusing to traverse symlink directory inside thread: {cur_rel}")
+            if cur.exists() and not cur.is_dir():
+                if cur_rel in remove_set:
+                    ancestor_removed = True
+                    break
+                raise OpsError(
+                    f"cannot restore {rel}: existing file blocks parent directory ({cur_rel})"
+                )
+        if ancestor_removed:
+            removed_ancestors.add(rel)
+
         cat = _run_git(core, git_bin, toplevel, ["cat-file", "-p", f"{commit_sha}:{repo_rel}"], text=False)
         if cat.returncode != 0:
             err = cat.stderr.decode("utf-8", errors="replace").strip()
@@ -469,57 +515,77 @@ def _compute_rollback_plan(
             if link_path.is_absolute():
                 raise OpsError(f"refusing to restore absolute symlink {rel} -> {link_target}")
             # Verify lexical normalization never climbs above thread_root (e.g. `../thread_name/x`).
-            rel_parent = dest.parent.relative_to(thread_root_resolved).as_posix()
+            rel_parent = Path(rel).parent.as_posix()
             lex = posixpath.normpath(
                 link_target if rel_parent == "." else f"{rel_parent}/{link_target}"
             )
             if lex == ".." or lex.startswith("../") or lex.startswith("/"):
                 raise OpsError(f"refusing to restore escaping symlink {rel} -> {link_target}")
-            resolved_target = (dest.parent / link_path).resolve()
-            if not resolved_target.is_relative_to(thread_root_resolved):
-                raise OpsError(f"refusing to restore escaping symlink {rel} -> {link_target}")
-            target_rel_parts = [p.lower() for p in resolved_target.relative_to(thread_root_resolved).parts]
-            if (
-                resolved_target.relative_to(thread_root_resolved).as_posix().lower() in sealed_files_lower
-                or ".loom" in target_rel_parts
-            ):
+            lex_parts = [p.lower() for p in Path(lex).parts]
+            if lex.lower() in sealed_files_lower or ".loom" in lex_parts:
                 raise OpsError(f"refusing to restore symlink targeting protected file {rel} -> {link_target}")
-            needs = not (dest.is_symlink() and os.readlink(dest) == link_target)
+            target_hits_removed = ancestor_removed
+            if not target_hits_removed:
+                probe_cur = dest.parent
+                for part in link_path.parts:
+                    if part == ".":
+                        continue
+                    if part == "..":
+                        probe_cur = probe_cur.parent
+                        continue
+                    probe_cur = probe_cur / part
+                    if probe_cur.is_symlink() and probe_cur.is_relative_to(thread_root_resolved):
+                        if probe_cur.relative_to(thread_root_resolved).as_posix() in remove_set:
+                            target_hits_removed = True
+                            break
+            if not target_hits_removed:
+                resolved_target = (dest.parent / link_path).resolve()
+                if not resolved_target.is_relative_to(thread_root_resolved):
+                    raise OpsError(f"refusing to restore escaping symlink {rel} -> {link_target}")
+                target_rel_parts = [p.lower() for p in resolved_target.relative_to(thread_root_resolved).parts]
+                if (
+                    resolved_target.relative_to(thread_root_resolved).as_posix().lower() in sealed_files_lower
+                    or ".loom" in target_rel_parts
+                ):
+                    raise OpsError(f"refusing to restore symlink targeting protected file {rel} -> {link_target}")
+            needs = (
+                ancestor_removed
+                or rel.lower() in remove_lower
+                or not (
+                    dest.is_symlink()
+                    and os.readlink(dest) == link_target
+                    and _has_exact_case_path(thread_root_resolved, rel)
+                )
+            )
         else:
             want_exec = mode == "100755"
-            if dest.is_symlink() or not dest.exists() or dest.is_dir():
+            if ancestor_removed or rel.lower() in remove_lower or dest.is_symlink() or not dest.exists() or dest.is_dir():
                 needs = True
             else:
                 try:
                     cur_bytes = dest.read_bytes()
                     cur_exec = bool(dest.stat().st_mode & 0o111)
-                    needs = (cur_bytes != target_bytes) or (cur_exec != want_exec)
+                    needs = (
+                        (cur_bytes != target_bytes)
+                        or (cur_exec != want_exec)
+                        or not _has_exact_case_path(thread_root_resolved, rel)
+                    )
                 except OSError:
                     needs = True
         if needs:
             restore_list.append((rel, repo_rel, mode, target_bytes))
 
-    # Pre-validate all file/directory conflicts before any disk mutation (dry-run and execute).
-    remove_set = set(remove_list)
+    # Pre-validate directory blockers at target file paths before any disk mutation (dry-run and execute).
     for rel, _repo_rel, _mode, _data in restore_list:
-        cur = thread_root_resolved
-        for part in Path(rel).parts[:-1]:
-            cur = cur / part
-            cur_rel = cur.relative_to(thread_root_resolved).as_posix()
-            if cur.is_symlink():
-                raise OpsError(f"refusing to traverse symlink directory during rollback: {cur_rel}")
-            if cur.exists() and not cur.is_dir() and cur_rel not in remove_set:
-                raise OpsError(
-                    f"cannot restore {rel}: existing file blocks parent directory ({cur_rel})"
-                )
-        dest = thread_root_resolved / rel
-        if not dest.is_symlink() and dest.is_dir():
-            blockers = _dir_blockers(dest, thread_root_resolved, remove_set)
-            if blockers:
-                sample = ", ".join(blockers[:4]) + ("..." if len(blockers) > 4 else "")
-                raise OpsError(
-                    f"cannot restore file {rel}: non-empty directory exists at path ({sample})"
-                )
+        if rel not in removed_ancestors:
+            dest = thread_root_resolved / rel
+            if not dest.is_symlink() and dest.is_dir():
+                blockers = _dir_blockers(dest, thread_root_resolved, remove_set)
+                if blockers:
+                    sample = ", ".join(blockers[:4]) + ("..." if len(blockers) > 4 else "")
+                    raise OpsError(
+                        f"cannot restore file {rel}: non-empty directory exists at path ({sample})"
+                    )
 
     return {
         "restore": restore_list,
@@ -537,37 +603,51 @@ def _forward_commit_rollback(
     config: dict,
     cycle_num: int,
     short_sha: str,
-    touched_repo_paths: set[str],
+    restore_repo_paths: set[str],
+    remove_repo_paths: set[str],
     has_head: bool,
     core,
 ) -> tuple[str | None, str | None]:
     """Create a scoped forward git commit for rollback changes (caller holds loom-commit.lock)."""
-    if not touched_repo_paths:
+    if not restore_repo_paths and not remove_repo_paths:
         return None, None
     try:
-        entries = core._git_status_entries(git_bin, thread.root)
+        entries = core._git_status_entries(git_bin, thread.root, ignore_case=False)
     except (OSError, subprocess.SubprocessError) as exc:
         raise OpsError(f"git command failed: {exc}")
     if entries is None:
         return None, "rollback forward commit skipped: git status failed"
 
-    stage_repo_paths: list[str] = []
-    for _x, _y, repo_rel in entries:
-        if repo_rel not in touched_repo_paths:
-            continue
+    stage_add_paths: list[str] = []
+    stage_rm_paths: list[str] = []
+
+    def _allowed(repo_rel: str) -> bool:
         rel_to_thread = _rel_under_prefix(repo_rel, thread_prefix)
         if rel_to_thread is None or rel_to_thread.lower() in (core.CHARTER.lower(), core.CONFIG.lower()):
-            continue
-        if core._path_is_excluded_for_commit(rel_to_thread, thread, config):
-            continue
-        stage_repo_paths.append(repo_rel)
+            return False
+        return not core._path_is_excluded_for_commit(rel_to_thread, thread, config)
 
-    if not stage_repo_paths:
+    for repo_rel in sorted(remove_repo_paths):
+        if _allowed(repo_rel):
+            stage_rm_paths.append(repo_rel)
+
+    for _x, y, repo_rel in entries:
+        if repo_rel not in restore_repo_paths:
+            continue
+        if not _allowed(repo_rel):
+            continue
+        if y == "D":
+            stage_rm_paths.append(repo_rel)
+        else:
+            stage_add_paths.append(repo_rel)
+
+    if not stage_add_paths and not stage_rm_paths:
         return None, None
     return core._git_stage_and_commit(
-        git_bin, toplevel, thread_prefix, stage_repo_paths, has_head,
+        git_bin, toplevel, thread_prefix, stage_add_paths, has_head,
         ["-m", f"loom: rollback to cycle {cycle_num} ({short_sha})"],
         prefix="rollback forward commit",
+        remove_repo_paths=stage_rm_paths,
     )
 
 
@@ -702,18 +782,19 @@ def cmd_rollback(args, core) -> int:
                         new_commit_sha, commit_warn = None, None
                         changed_files = bool(restore_list or remove_list)
                         if config["cycle"].get("auto_commit") and changed_files:
-                            touched_repo_paths: set[str] = {
+                            head_files = plan["head_files"]
+                            restore_repo_paths: set[str] = {
                                 repo_rel for _rel, repo_rel, _mode, _data in restore_list
                             }
-                            for rel in remove_list:
-                                repo_rel = (
-                                    rel if thread_prefix == Path(".")
-                                    else (thread_prefix / rel).as_posix()
-                                )
-                                touched_repo_paths.add(repo_rel)
+                            remove_repo_paths: set[str] = {
+                                (rel if thread_prefix == Path(".") else (thread_prefix / rel).as_posix())
+                                for rel in remove_list
+                                if rel in head_files
+                            } - restore_repo_paths
                             new_commit_sha, commit_warn = _forward_commit_rollback(
                                 git_bin, toplevel, thread_prefix, thread, config,
-                                args.cycle, short_sha, touched_repo_paths, has_head, core,
+                                args.cycle, short_sha, restore_repo_paths, remove_repo_paths,
+                                has_head, core,
                             )
 
                         # 4. Append rollback record to cycles.jsonl (never truncate).

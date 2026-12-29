@@ -3355,15 +3355,15 @@ class TestFormatDiffAndLiteralAutoCommit(LoomTestBase):
 
 
 class TestVersionCurrent(LoomTestBase):
-    def test_version_is_1_2_3_in_cli_and_plugin_manifest(self):
-        self.assertEqual(loom.__version__, "1.2.3")
+    def test_version_is_1_2_4_in_cli_and_plugin_manifest(self):
+        self.assertEqual(loom.__version__, "1.2.4")
         res = subprocess.run(
             [sys.executable, str(LOOM_SCRIPT), "--version"],
             capture_output=True, text=True, check=True,
         )
-        self.assertEqual(res.stdout.strip(), "loom 1.2.3")
+        self.assertEqual(res.stdout.strip(), "loom 1.2.4")
         plugin = json.loads((REPO_ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
-        self.assertEqual(plugin["version"], "1.2.3")
+        self.assertEqual(plugin["version"], "1.2.4")
 
 
 class TestBriefErgonomicsAndSharedPrimitives(LoomTestBase):
@@ -4188,6 +4188,151 @@ class TestTortureCoreAudit(LoomTestBase):
                         os.kill(pid, signal.SIGKILL)
                     except OSError:
                         pass
+
+    def test_binary_and_non_utf8_snapshot_cache_and_diff_safety(self):
+        t = self.make_thread("t_bin_snap")
+        (t / "weights.pt").write_bytes(b"\x80\x02PK\x03\x04\x00\x00\xff\xfe")
+        (t / "arr.npy").write_bytes(b"\x93NUMPY\x01\x00\x00\x00data\xff")
+        (t / "img.png").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+        (t / "bad_utf8.py").write_bytes(b"\xff\xfe\x80\x81\n\xfe\xff\x90\n\xab\xcd\n")
+        (t / "rawblob").write_bytes(b"\x80\x81\x82\n\x83\x84\x85\n")
+        # Binary file with >4096 ASCII bytes before first NUL byte must NOT be treated as text or cached.
+        (t / "late_nul.bin").write_bytes(b"HEADER LINE\n" * 350 + b"\x00\x00\x00\x00BINARY\x00")
+        (t / "good.py").write_text("a = 1\nb = 2\n", encoding="utf-8")
+        self.set_state(t, next_step="Inspect binary safety.")
+
+        self.ok("check", "--home", str(t))
+        self.ok("done", "--home", str(t), "principle", "Added binary artifacts alongside good.py.")
+
+        snap = loom.load_snapshot(loom.Thread(str(t)))
+        cache_dir = t / ".loom" / "snapshot_cache"
+        for fname in ("weights.pt", "arr.npy", "img.png", "bad_utf8.py", "rawblob", "late_nul.bin"):
+            meta = snap["files"][fname]
+            self.assertIsNone(meta["lines"], f"{fname} should have lines=None")
+            self.assertFalse((cache_dir / f"{meta['sha256']}.txt").exists(), f"{fname} polluted snapshot_cache")
+        self.assertEqual(snap["files"]["good.py"]["lines"], 2)
+        self.assertTrue((cache_dir / f"{snap['files']['good.py']['sha256']}.txt").is_file())
+        thread_obj = loom.Thread(str(t))
+        self.assertIsNone(
+            loom._read_small_verified_text(thread_obj, "late_nul.bin", snap["files"]["late_nul.bin"]["sha256"])
+        )
+        self.assertEqual(
+            loom._read_small_verified_text(thread_obj, "good.py", snap["files"]["good.py"]["sha256"]),
+            "a = 1\nb = 2\n",
+        )
+
+        c1 = loom.Thread(str(t)).cycles()[-1]
+        self.assertEqual(c1["diff"]["added"], 7)
+        self.assertEqual(c1["diff"]["lines_added"], 2)
+        self.assertEqual(c1["diff"]["loc_delta"], 2)
+
+        # Modifying binary files and text file together stays crash-free with exact diff metrics.
+        (t / "late_nul.bin").write_bytes(b"HEADER LINE\n" * 360 + b"\x00BINARY2\x00")
+        (t / "bad_utf8.py").write_bytes(b"\xff\xfe\x99\n")
+        (t / "good.py").write_text("a = 1\nb = 3\nc = 4\n", encoding="utf-8")
+        self.set_state(t, next_step="Modify binary and text.")
+        self.ok("done", "--home", str(t), "detail", "Updated binary blobs and added one text line.")
+        c2 = loom.Thread(str(t)).cycles()[-1]
+        self.assertEqual(c2["diff"]["modified"], 3)
+        self.assertEqual(c2["diff"]["lines_added"], 2)
+        self.assertEqual(c2["diff"]["lines_deleted"], 1)
+        self.assertEqual(c2["diff"]["loc_delta"], 1)
+        self.assertEqual(len(list(cache_dir.glob("*.txt"))), 1)
+
+    def test_all_genuine_cleanup_forms_verify_retry_and_done_lock_race(self):
+        # 1. All 4 genuine cleanup forms succeed; fake zero-reduction cleanup is refused.
+        t = self.make_thread("t_clean_all")
+        (t / "a.py").write_text("x = 12345\n", encoding="utf-8")
+        (t / "b.py").write_text("y = 67890\n", encoding="utf-8")
+        (t / "del_me.py").write_text("z = 1\n", encoding="utf-8")
+        (t / "scratch" / "temp.bin").write_bytes(b"0" * 4096)
+        (t / "STATE.md").write_text(
+            STATE_TPL.format(big="Line 1.\nLine 2.\nLine 3.\nLine 4.", next="Cleanup step.", asks="Nothing."),
+            encoding="utf-8",
+        )
+        self.ok("done", "--home", str(t), "principle", "Created baseline files and scratch data.")
+
+        # (a) Deleting a file
+        (t / "del_me.py").unlink()
+        self.ok("done", "--home", str(t), "cleanup", "Deleted redundant del_me.py file.")
+
+        # (b) Merging 2 code files into 1 with identical code_bytes and fewer files
+        (t / "b.py").unlink()
+        (t / "a.py").write_text("x = 12345\ny = 67890\n", encoding="utf-8")
+        self.ok("done", "--home", str(t), "cleanup", "Merged b.py into a.py at equal bytes.")
+
+        # (c) Shortening STATE.md with identical code files/bytes
+        (t / "STATE.md").write_text(
+            STATE_TPL.format(big="Short summary.", next="After state trim.", asks="Nothing."),
+            encoding="utf-8",
+        )
+        self.ok("done", "--home", str(t), "cleanup", "Shortened STATE.md to fewer lines.")
+
+        # (d) Freeing scratch/ bytes with identical counted files/bytes
+        (t / "scratch" / "temp.bin").unlink()
+        self.ok("done", "--home", str(t), "cleanup", "Freed temporary scratch binary artifact.")
+
+        # (e) Fake zero-reduction cleanup MUST be refused
+        rc_fake, out_fake = self.run_loom("done", "--home", str(t), "cleanup", "Claimed cleanup with zero reduction.")
+        self.assertEqual(rc_fake, 1, out_fake)
+        self.assertIn("measurably reduce something", out_fake)
+
+        # 2. verify_cmd failure -> fix -> retry finished keeps snapshot, STATE.md, and cycles consistent.
+        t_v = self.make_thread(
+            "t_verify_retry",
+            config_text=self.limits + '[cycle]\nverify_cmd = "python3 -c \'import app; assert app.OK\'"\n',
+        )
+        (t_v / "app.py").write_text("OK = False\n", encoding="utf-8")
+        self.set_state(t_v, next_step="Fix app.")
+        self.ok("done", "--home", str(t_v), "principle", "Created initial failing app module.")
+        snap_before = (t_v / ".loom" / "snapshot.json").read_text(encoding="utf-8")
+
+        (t_v / "app.py").write_text("OK = False  # broken\n", encoding="utf-8")
+        (t_v / "STATE.md").write_text(
+            STATE_TPL.format(big="Attempted finish.", next="None.", asks="Nothing."),
+            encoding="utf-8",
+        )
+        state_before = (t_v / "STATE.md").read_text(encoding="utf-8")
+        rc_fail, out_fail = self.run_loom("done", "--home", str(t_v), "finished", "Tried finishing before fix.")
+        self.assertEqual(rc_fail, 1, out_fail)
+        self.assertIn("verify_cmd failed", out_fail)
+        self.assertEqual((t_v / ".loom" / "snapshot.json").read_text(encoding="utf-8"), snap_before)
+        self.assertEqual((t_v / "STATE.md").read_text(encoding="utf-8"), state_before)
+        self.assertEqual(len(loom.Thread(str(t_v)).cycles()), 1)
+
+        (t_v / "app.py").write_text("OK = True\n", encoding="utf-8")
+        self.ok("done", "--home", str(t_v), "finished", "Fixed app.py and passed verification gate.")
+        cyc_v = loom.Thread(str(t_v)).cycles()
+        self.assertEqual(len(cyc_v), 2)
+        self.assertEqual(cyc_v[-1]["kind"], "finished")
+        self.assertTrue(cyc_v[-1]["verified"])
+        self.assertEqual(cyc_v[-1]["diff"]["modified"], 1)
+
+        # 3. Concurrent `loom done principle` processes serialize under done.lock so duplicate Next is refused.
+        t_race = self.make_thread("t_done_principle_race")
+        (t_race / "m.py").write_text("x = 1\n", encoding="utf-8")
+        self.set_state(t_race, next_step="Unique next step for race.")
+        barrier = threading.Barrier(2)
+        outcomes: list[tuple[int, str]] = []
+
+        def _racer(idx: int) -> None:
+            barrier.wait()
+            proc = subprocess.run(
+                [sys.executable, str(LOOM_SCRIPT), "done", "--home", str(t_race),
+                 "principle", f"Concurrent principle close attempt {idx}."],
+                capture_output=True, text=True, timeout=15,
+            )
+            outcomes.append((proc.returncode, proc.stdout + proc.stderr))
+
+        workers = [threading.Thread(target=_racer, args=(i,)) for i in range(2)]
+        for w in workers:
+            w.start()
+        for w in workers:
+            w.join(timeout=20)
+        self.assertEqual(sorted(rc for rc, _ in outcomes), [0, 1], outcomes)
+        refused_out = next(out for rc, out in outcomes if rc == 1)
+        self.assertIn("same as before this cycle", refused_out)
+        self.assertEqual(len(loom.Thread(str(t_race)).cycles()), 1)
 
 
 if __name__ == "__main__":

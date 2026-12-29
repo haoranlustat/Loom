@@ -47,7 +47,7 @@ import time
 import tomllib
 from pathlib import Path
 
-__version__ = "1.2.3"
+__version__ = "1.2.4"
 
 STORE = ".loom"
 
@@ -1160,38 +1160,41 @@ def _file_fingerprint(path: Path, cache_dir: Path | None = None) -> dict:
         return {"sha256": sha, "bytes": 0, "lines": None}
     size = st.st_size
     digest = hashlib.sha256()
-    sample = b""
     collect = size <= MAX_TEXT_SNAPSHOT_BYTES
     chunks: list[bytes] = []
+    actual_size = 0
     try:
         with path.open("rb") as handle:
-            first = True
             while True:
                 chunk = handle.read(65536)
                 if not chunk:
                     break
-                if first:
-                    sample = chunk[:4096]
-                    first = False
                 digest.update(chunk)
+                actual_size += len(chunk)
                 if collect:
-                    chunks.append(chunk)
+                    if actual_size <= MAX_TEXT_SNAPSHOT_BYTES:
+                        chunks.append(chunk)
+                    else:
+                        collect = False
+                        chunks.clear()
     except OSError:
         return {"sha256": "unreadable", "bytes": size, "lines": None}
     sha = digest.hexdigest()
     lines: int | None = None
-    if collect and b"\x00" not in sample:
+    if collect:
         raw = b"".join(chunks)
-        lines = len(raw.splitlines())
-        if cache_dir is not None and size <= MAX_CACHE_BYTES:
+        if b"\x00" not in raw:
             try:
                 text = raw.decode("utf-8")
-                cache_path = cache_dir / f"{sha}.txt"
-                if not cache_path.is_file():
-                    atomic_write(cache_path, text)
             except UnicodeDecodeError:
-                pass
-    return {"sha256": sha, "bytes": size, "lines": lines}
+                text = None
+            if text is not None:
+                lines = len(text.splitlines())
+                if cache_dir is not None and len(raw) <= MAX_CACHE_BYTES:
+                    cache_path = cache_dir / f"{sha}.txt"
+                    if not cache_path.is_file():
+                        atomic_write(cache_path, text)
+    return {"sha256": sha, "bytes": actual_size, "lines": lines}
 
 
 def _ignored_folder_stats(
@@ -1445,7 +1448,7 @@ def _read_small_verified_text(thread: Thread, rel_str: str, expected_sha: str | 
         raw = full.read_bytes()
     except OSError:
         return None
-    if b"\x00" in raw[:4096] or hashlib.sha256(raw).hexdigest() != expected_sha:
+    if len(raw) > MAX_CACHE_BYTES or b"\x00" in raw or hashlib.sha256(raw).hexdigest() != expected_sha:
         return None
     try:
         return raw.decode("utf-8")
@@ -1748,10 +1751,13 @@ def _git_check_clean_index(git_bin: str, toplevel: Path) -> tuple[bool, bool]:
     return has_head, (probe.returncode == 0 and not probe.stdout.strip())
 
 
-def _git_status_entries(git_bin: str, root: Path) -> list[tuple[str, str, str]] | None:
-    status = _run_git(
-        git_bin, root, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--", "."], text=False,
-    )
+def _git_status_entries(
+    git_bin: str, root: Path, *, ignore_case: bool | None = None,
+) -> list[tuple[str, str, str]] | None:
+    cmd = ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--", "."]
+    if ignore_case is False:
+        cmd = ["-c", "core.ignorecase=false", *cmd]
+    status = _run_git(git_bin, root, cmd, text=False)
     if status.returncode != 0:
         return None
     entries: list[tuple[str, str, str]] = []
@@ -1781,8 +1787,14 @@ def _git_stage_and_commit(
     commit_msg_args: list[str],
     *,
     prefix: str,
+    remove_repo_paths: list[str] | None = None,
 ) -> tuple[str | None, str | None]:
     """Stage literal paths, verify thread containment, and commit without hooks/GPG."""
+    rm_paths = list(dict.fromkeys(remove_repo_paths or []))
+    add_paths = list(dict.fromkeys(stage_repo_paths))
+    all_touched = list(dict.fromkeys([*rm_paths, *add_paths]))
+    if not all_touched:
+        return None, None
     staged = False
 
     def _lit(paths: list[str]) -> list[str]:
@@ -1802,18 +1814,28 @@ def _git_stage_and_commit(
                 _run_git(git_bin, toplevel, ["read-tree", "--empty"])
 
     try:
-        add_res = _run_git(git_bin, toplevel, ["add", "--", *_lit(stage_repo_paths)])
-        if add_res.returncode != 0:
-            _unstage(stage_repo_paths)
-            err = clip((add_res.stderr or add_res.stdout).strip(), 120)
-            return None, f"{prefix} skipped: git add failed ({err})"
-        staged = True
+        if rm_paths:
+            rm_res = _run_git(
+                git_bin, toplevel, ["rm", "--cached", "--ignore-unmatch", "-q", "--", *_lit(rm_paths)],
+            )
+            if rm_res.returncode != 0:
+                _unstage(all_touched)
+                err = clip((rm_res.stderr or rm_res.stdout).strip(), 120)
+                return None, f"{prefix} skipped: git rm failed ({err})"
+            staged = True
+        if add_paths:
+            add_res = _run_git(git_bin, toplevel, ["add", "--", *_lit(add_paths)])
+            if add_res.returncode != 0:
+                _unstage(all_touched)
+                err = clip((add_res.stderr or add_res.stdout).strip(), 120)
+                return None, f"{prefix} skipped: git add failed ({err})"
+            staged = True
 
         staged_check = _run_git(git_bin, toplevel, ["diff", "--cached", "--name-only", "-z"], text=False)
         if staged_check.returncode != 0 and not has_head:
             staged_check = _run_git(git_bin, toplevel, ["ls-files", "--cached", "-z"], text=False)
         if staged_check.returncode != 0:
-            _unstage(stage_repo_paths)
+            _unstage(all_touched)
             return None, f"{prefix} aborted: could not verify staged paths"
         staged_paths = [
             tok.decode("utf-8", errors="surrogateescape")
@@ -1827,7 +1849,7 @@ def _git_stage_and_commit(
                 sp_path = Path(sp)
                 outside = ".." in sp_path.parts or not sp_path.is_relative_to(thread_prefix)
                 if outside:
-                    _unstage(list(dict.fromkeys([*stage_repo_paths, *staged_paths])))
+                    _unstage(list(dict.fromkeys([*all_touched, *staged_paths])))
                     return None, f"{prefix} aborted: staged path outside thread ({sp})"
 
         commit_cmd = ["-c", "commit.gpgsign=false"]
@@ -1838,16 +1860,16 @@ def _git_stage_and_commit(
         commit_cmd.extend(["commit", "--no-verify", *commit_msg_args])
         commit_res = _run_git(git_bin, toplevel, commit_cmd)
         if commit_res.returncode != 0:
-            _unstage(list(dict.fromkeys([*stage_repo_paths, *staged_paths])))
+            _unstage(list(dict.fromkeys([*all_touched, *staged_paths])))
             err = clip((commit_res.stderr or commit_res.stdout).strip(), 140)
             return None, f"{prefix} failed: {err}"
 
         sha_res = _run_git(git_bin, toplevel, ["rev-parse", "--short", "HEAD"])
         return (sha_res.stdout.strip() if sha_res.returncode == 0 else None), None
     except (OSError, subprocess.SubprocessError) as exc:
-        if staged and stage_repo_paths:
+        if staged and all_touched:
             try:
-                _unstage(stage_repo_paths)
+                _unstage(all_touched)
             except (OSError, subprocess.SubprocessError):
                 pass
         return None, f"{prefix} failed: {clip(str(exc), 140)}"
@@ -1879,7 +1901,8 @@ def auto_commit_cycle(
                 return None, "auto_commit skipped: git status failed"
 
             stage_repo_paths: list[str] = []
-            for x, _y, repo_rel in entries:
+            remove_repo_paths: list[str] = []
+            for x, y, repo_rel in entries:
                 if x not in (" ", "?"):
                     return None, "auto_commit skipped: git index has pre-existing staged changes"
                 if repo_rel.endswith("/") or (toplevel / repo_rel / ".git").exists():
@@ -1892,9 +1915,12 @@ def auto_commit_cycle(
                     except ValueError:
                         continue
                 if not _path_is_excluded_for_commit(rel_to_thread, thread, config):
-                    stage_repo_paths.append(repo_rel)
+                    if y == "D":
+                        remove_repo_paths.append(repo_rel)
+                    else:
+                        stage_repo_paths.append(repo_rel)
 
-            if not stage_repo_paths:
+            if not stage_repo_paths and not remove_repo_paths:
                 if has_head:
                     head_res = _run_git(git, toplevel, ["rev-parse", "--short", "HEAD"])
                     return (head_res.stdout.strip() if head_res.returncode == 0 else None), None
@@ -1903,6 +1929,7 @@ def auto_commit_cycle(
                 git, toplevel, thread_prefix, stage_repo_paths, has_head,
                 ["-m", f"loom: cycle {number} ({kind})", "-m", note],
                 prefix="auto_commit",
+                remove_repo_paths=remove_repo_paths,
             )
         except (OSError, subprocess.SubprocessError) as exc:
             return None, f"auto_commit failed: {clip(str(exc), 140)}"
@@ -2287,163 +2314,151 @@ def cmd_done(args) -> int:
     thread = Thread(args.home)
     config = thread.config()
     kind, note = args.kind, clip(flat(args.note), MAX_NOTE_CHARS)
-    report, due = inspect(thread), step_back_due(thread)
-    cycles = thread.cycles()
-    prev_snap = load_snapshot(thread)
-    cleanup_base = load_cleanup_baseline(thread)
-    cur_snap = take_snapshot(thread, report=report, cache_text=False)
-    diff = diff_snapshots(prev_snap, cur_snap, thread=thread) if prev_snap is not None else None
-    refusal = []
-    if len(note.split()) < 3:
-        refusal.append("Say in one sentence how this cycle moved toward the goal.")
-    if kind == "finished":
-        refusal += [p for p in report["blocking"] if p != report["next_problem"]]
-    else:
-        refusal += report["blocking"]
-        if report["next_problem"] and report["next_problem"] not in refusal:
-            refusal.append(report["next_problem"])
-    if kind in WORK:
-        refusal += report["untidy"]
-        if due:
-            refusal.append(f"This cycle had to be a step back ({due}). Do the step back now and "
-                           "close it with `loom done stepback`.")
-    elif kind == "cleanup":
-        refusal += report["budget_problems"]
-        if report["thread_quota_problem"]:
-            refusal.append(report["thread_quota_problem"])
-        base_for_cleanup = cleanup_base if cleanup_base is not None else prev_snap
-        if base_for_cleanup is not None:
-            cdiff = diff_snapshots(base_for_cleanup, cur_snap, thread=thread)
-            empty_host_disk = (
-                base_for_cleanup.get("file_count", 0) == 0
-                and base_for_cleanup.get("scratch_bytes", 0) == 0
-                and base_for_cleanup.get("ignored_bytes", 0) == 0
-                and not base_for_cleanup.get("ignored_capped", False)
-                and base_for_cleanup.get("state_lines", 0) <= config["budget"]["state_lines"]
-                and float(config["resources"]["thread_gb"]) == 0
-                and report["disk"] >= config["resources"]["disk_clean_at"]
-            )
-            extra_added = _non_flatten_additions(base_for_cleanup, cur_snap, cdiff)
-            if extra_added or cdiff.get("added_child_threads"):
-                refusal.append("Cleanup cannot add new files; delete or merge existing ones instead.")
-            elif cur_snap["code_bytes"] > base_for_cleanup.get("code_bytes", 0):
-                refusal.append("Cleanup cannot increase code size; delete or merge code instead.")
-            if cur_snap.get("scratch_bytes", 0) > base_for_cleanup.get("scratch_bytes", 0):
-                refusal.append(
-                    f"Cleanup cannot move or add files into {config['resources']['scratch']}/; "
-                    "delete or merge files instead."
-                )
-            elif _ignored_grew(base_for_cleanup, cur_snap):
-                refusal.append(
-                    "Cleanup cannot move or add files into ignored folders; "
-                    "delete or merge files instead."
-                )
-            disk_only_cleanup = bool(
-                report["disk_problems"] and not report["budget_problems"] and not empty_host_disk
-            )
-            if disk_only_cleanup:
-                space_reduced = [r for r in cdiff["reduced"] if r in SPACE_REDUCTIONS]
-                if not space_reduced:
-                    refusal.append(
-                        "Disk cleanup must actually free space (smaller code, smaller scratch/, "
-                        "less ignored data, less thread disk usage, or less disk used); "
-                        "shortening STATE.md alone is not enough."
-                    )
-            elif not empty_host_disk and not cdiff["reduced"]:
-                refusal.append(
-                    "Cleanup must measurably reduce something (fewer files, shallower folders, "
-                    "shorter STATE.md, smaller code/scratch, or less disk used)."
-                )
-    elif kind in ("stepback", "finished"):
-        refusal += report["untidy"]
-    if kind == "stepback":
-        if diff is None:
-            seal_path = thread.store / "seal.json"
-            seal_has_snap = False
-            if seal_path.is_file():
-                try:
-                    seal_data = json.loads(seal_path.read_text(encoding="utf-8-sig"))
-                    seal_has_snap = bool(isinstance(seal_data, dict) and seal_data.get("snapshot"))
-                except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-                    pass
-            if seal_path.is_file() and (len(cycles) > 0 or seal_has_snap):
-                refusal.append(
-                    f"Cannot verify step-back no-code rule: {STORE}/snapshot.json is missing. "
-                    "Restore it or have the researcher run `loom seal`."
-                )
-        else:
-            changed_code = diff["code_changed_paths"]
-            if changed_code:
-                sample = ", ".join(changed_code[:5]) + ("..." if len(changed_code) > 5 else "")
-                refusal.append(
-                    f"Step-back cycles allow no code changes (only {STATE} and notes may change); "
-                    f"revert code edits first (changed: {sample})."
-                )
-    previous = cycles[-1].get("next") if cycles else \
-        hashlib.sha256(flat(sections(STATE_TEMPLATE)["next"]).encode()).hexdigest()[:12]
-    if kind in (*WORK, "stepback") and report["has_state"] and not report["next_problem"] \
-            and next_step(thread) == previous:
-        refusal.append(f'"## Next" in {STATE} is the same as before this cycle. Write the step '
-                       "that comes after this one, so the next cycle can start without you.")
-    if kind == "waiting" and blank(sections(thread.text(STATE)).get("waiting on the researcher")):
-        refusal.append(f'Write the question under "## Waiting on the researcher" in {STATE} first.')
-    verified = False
-    if not refusal and kind == "finished" and config["cycle"].get("verify_cmd"):
-        ok_verify, verify_err = run_verify_cmd(thread, config)
-        if not ok_verify:
-            refusal.append(verify_err)
-        else:
-            verified = True
-    if refusal:
-        allow_baseline = True
-        if kind == "cleanup" and prev_snap is not None:
-            if not (report["budget_problems"] or report["thread_quota_problem"]):
-                allow_baseline = False
-            elif (
-                cur_snap.get("scratch_bytes", 0) > prev_snap.get("scratch_bytes", 0)
-                or _ignored_grew(prev_snap, cur_snap)
-                or bool(diff and diff.get("added_child_threads"))
-            ):
-                allow_baseline = False
-        if report["untidy"] and allow_baseline:
-            ensure_cleanup_baseline(thread, cur_snap)
-        print("Not recorded.")
-        for line in refusal:
-            print(f"- {line}")
-        return 1
 
     commit_sha, commit_warn = None, None
-    initial_cycle_count = len(cycles)
     done_lock = thread.store / "done.lock"
     with _open_lockfile(done_lock) as done_handle:
         fcntl.flock(done_handle.fileno(), fcntl.LOCK_EX)
         try:
+            report, due = inspect(thread), step_back_due(thread)
             cycles = thread.cycles()
+            prev_snap = load_snapshot(thread)
+            cleanup_base = load_cleanup_baseline(thread)
+            cur_snap = take_snapshot(thread, report=report, cache_text=False)
+            diff = diff_snapshots(prev_snap, cur_snap, thread=thread) if prev_snap is not None else None
+            refusal = []
+            if len(note.split()) < 3:
+                refusal.append("Say in one sentence how this cycle moved toward the goal.")
+            if kind == "finished":
+                refusal += [p for p in report["blocking"] if p != report["next_problem"]]
+            else:
+                refusal += report["blocking"]
+                if report["next_problem"] and report["next_problem"] not in refusal:
+                    refusal.append(report["next_problem"])
+            if kind in WORK:
+                refusal += report["untidy"]
+                if due:
+                    refusal.append(f"This cycle had to be a step back ({due}). Do the step back now and "
+                                   "close it with `loom done stepback`.")
+            elif kind == "cleanup":
+                refusal += report["budget_problems"]
+                if report["thread_quota_problem"]:
+                    refusal.append(report["thread_quota_problem"])
+                base_for_cleanup = cleanup_base if cleanup_base is not None else prev_snap
+                if base_for_cleanup is not None:
+                    cdiff = diff_snapshots(base_for_cleanup, cur_snap, thread=thread)
+                    empty_host_disk = (
+                        base_for_cleanup.get("file_count", 0) == 0
+                        and base_for_cleanup.get("scratch_bytes", 0) == 0
+                        and base_for_cleanup.get("ignored_bytes", 0) == 0
+                        and not base_for_cleanup.get("ignored_capped", False)
+                        and base_for_cleanup.get("state_lines", 0) <= config["budget"]["state_lines"]
+                        and float(config["resources"]["thread_gb"]) == 0
+                        and report["disk"] >= config["resources"]["disk_clean_at"]
+                    )
+                    extra_added = _non_flatten_additions(base_for_cleanup, cur_snap, cdiff)
+                    if extra_added or cdiff.get("added_child_threads"):
+                        refusal.append("Cleanup cannot add new files; delete or merge existing ones instead.")
+                    elif cur_snap["code_bytes"] > base_for_cleanup.get("code_bytes", 0):
+                        refusal.append("Cleanup cannot increase code size; delete or merge code instead.")
+                    if cur_snap.get("scratch_bytes", 0) > base_for_cleanup.get("scratch_bytes", 0):
+                        refusal.append(
+                            f"Cleanup cannot move or add files into {config['resources']['scratch']}/; "
+                            "delete or merge files instead."
+                        )
+                    elif _ignored_grew(base_for_cleanup, cur_snap):
+                        refusal.append(
+                            "Cleanup cannot move or add files into ignored folders; "
+                            "delete or merge files instead."
+                        )
+                    disk_only_cleanup = bool(
+                        report["disk_problems"] and not report["budget_problems"] and not empty_host_disk
+                    )
+                    if disk_only_cleanup:
+                        space_reduced = [r for r in cdiff["reduced"] if r in SPACE_REDUCTIONS]
+                        if not space_reduced:
+                            refusal.append(
+                                "Disk cleanup must actually free space (smaller code, smaller scratch/, "
+                                "less ignored data, less thread disk usage, or less disk used); "
+                                "shortening STATE.md alone is not enough."
+                            )
+                    elif not empty_host_disk and not cdiff["reduced"]:
+                        refusal.append(
+                            "Cleanup must measurably reduce something (fewer files, shallower folders, "
+                            "shorter STATE.md, smaller code/scratch, or less disk used)."
+                        )
+            elif kind in ("stepback", "finished"):
+                refusal += report["untidy"]
+            if kind == "stepback":
+                if diff is None:
+                    seal_path = thread.store / "seal.json"
+                    seal_has_snap = False
+                    if seal_path.is_file():
+                        try:
+                            seal_data = json.loads(seal_path.read_text(encoding="utf-8-sig"))
+                            seal_has_snap = bool(isinstance(seal_data, dict) and seal_data.get("snapshot"))
+                        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                            pass
+                    if seal_path.is_file() and (len(cycles) > 0 or seal_has_snap):
+                        refusal.append(
+                            f"Cannot verify step-back no-code rule: {STORE}/snapshot.json is missing. "
+                            "Restore it or have the researcher run `loom seal`."
+                        )
+                else:
+                    changed_code = diff["code_changed_paths"]
+                    if changed_code:
+                        sample = ", ".join(changed_code[:5]) + ("..." if len(changed_code) > 5 else "")
+                        refusal.append(
+                            f"Step-back cycles allow no code changes (only {STATE} and notes may change); "
+                            f"revert code edits first (changed: {sample})."
+                        )
+            previous = cycles[-1].get("next") if cycles else \
+                hashlib.sha256(flat(sections(STATE_TEMPLATE)["next"]).encode()).hexdigest()[:12]
+            if kind in (*WORK, "stepback") and report["has_state"] and not report["next_problem"] \
+                    and next_step(thread) == previous:
+                refusal.append(f'"## Next" in {STATE} is the same as before this cycle. Write the step '
+                               "that comes after this one, so the next cycle can start without you.")
+            if kind == "waiting" and blank(sections(thread.text(STATE)).get("waiting on the researcher")):
+                refusal.append(f'Write the question under "## Waiting on the researcher" in {STATE} first.')
+            verified = False
+            if not refusal and kind == "finished" and config["cycle"].get("verify_cmd"):
+                ok_verify, verify_err = run_verify_cmd(thread, config)
+                if not ok_verify:
+                    refusal.append(verify_err)
+                else:
+                    verified = True
+            if refusal:
+                allow_baseline = True
+                if kind == "cleanup" and prev_snap is not None:
+                    if not (report["budget_problems"] or report["thread_quota_problem"]):
+                        allow_baseline = False
+                    elif (
+                        cur_snap.get("scratch_bytes", 0) > prev_snap.get("scratch_bytes", 0)
+                        or _ignored_grew(prev_snap, cur_snap)
+                        or bool(diff and diff.get("added_child_threads"))
+                    ):
+                        allow_baseline = False
+                if report["untidy"] and allow_baseline:
+                    ensure_cleanup_baseline(thread, cur_snap)
+                print("Not recorded.")
+                for line in refusal:
+                    print(f"- {line}")
+                return 1
+
             number = len(cycles) + 1
-            snap_to_save = cur_snap
-            diff_to_record = diff
-            disk_to_record = report["disk"]
-            prev_now = load_snapshot(thread)
-            if len(cycles) != initial_cycle_count or prev_now != prev_snap:
-                snap_to_save = take_snapshot(thread, cache_text=False)
-                diff_to_record = (
-                    diff_snapshots(prev_now, snap_to_save, thread=thread)
-                    if prev_now is not None else None
-                )
-                disk_to_record = snap_to_save["disk"]
             entry = {"n": number, "ts": now(), "kind": kind, "note": note,
-                     "disk": disk_to_record, "next": next_step(thread)}
-            if diff_to_record is not None:
+                     "disk": report["disk"], "next": next_step(thread)}
+            if diff is not None:
                 entry["diff"] = {
-                    "added": diff_to_record["added"],
-                    "removed": diff_to_record["removed"],
-                    "modified": diff_to_record["modified"],
-                    "code_changed": diff_to_record["code_changed"],
-                    "loc_delta": diff_to_record["loc_delta"],
-                    "lines_added": diff_to_record["lines_added"],
-                    "lines_deleted": diff_to_record["lines_deleted"],
-                    "bytes_delta": diff_to_record["bytes_delta"],
-                    "state_delta": diff_to_record["state_delta"],
+                    "added": diff["added"],
+                    "removed": diff["removed"],
+                    "modified": diff["modified"],
+                    "code_changed": diff["code_changed"],
+                    "loc_delta": diff["loc_delta"],
+                    "lines_added": diff["lines_added"],
+                    "lines_deleted": diff["lines_deleted"],
+                    "bytes_delta": diff["bytes_delta"],
+                    "state_delta": diff["state_delta"],
                 }
             else:
                 entry["diff"] = {"baseline_missing": True}
@@ -2485,7 +2500,7 @@ def cmd_done(args) -> int:
                 if commit_sha:
                     entry["commit"] = commit_sha
             append_jsonl(thread.store / "cycles.jsonl", entry)
-            save_snapshot(thread, snap_to_save)
+            save_snapshot(thread, cur_snap)
             clear_cleanup_baseline(thread)
             clear_last_run(thread)
         finally:
@@ -2696,7 +2711,7 @@ def describe(thread: Thread, live: dict | None = None) -> list[str]:
     out = [head, f"  goal  {first_line(charter.get('goal'))}"]
     if last:
         via = f" [{last['agent']}]" if last.get("agent") else ""
-        out.append(f"  last  {clip(str(last.get('note') or ''), 110)}{via}")
+        out.append(f"  last  {clip(flat(last.get('note') or ''), 110)}{via}")
     next_line = first_line(state.get("next"))
     if next_line or not report["finished"]:
         out.append(f"  next  {next_line}")
@@ -3044,7 +3059,7 @@ def _sleep_interruptible(seconds: float, stop_file: Path, deadline: float | None
             rem = min(rem, max(0.0, deadline - time.monotonic()))
         if rem <= 0:
             break
-        time.sleep(min(0.5, rem))
+        time.sleep(min(0.25, rem))
     if stop_file.exists():
         return "stop"
     if deadline is not None and time.monotonic() >= deadline:
@@ -4006,14 +4021,15 @@ def render_watch(roots: list[Path], snap: dict | None = None) -> str:
     asks_lines: list[str] = []
     alerts: list[str] = []
     for item in snap["threads"]:
+        name_col = flat(item["name"])
         out.append(
-            f"  {item['name']:<18} {item['state']:<9} {item['cycle']:<13} "
-            f"{clip(item['agent'], 16):<16} {item['gpu']:<9} {clip(item['summary'], 58)}"
+            f"  {name_col:<18} {item['state']:<9} {item['cycle']:<13} "
+            f"{clip(flat(item['agent']), 16):<16} {item['gpu']:<9} {clip(flat(item['summary']), 58)}"
         )
         for ask in item["asks"]:
-            asks_lines.append(f"  {item['name']}: {clip(ask, 90)}")
+            asks_lines.append(f"  {name_col}: {clip(flat(ask), 90)}")
         for prob in item["alerts"]:
-            alerts.append(f"  {item['name']}: {clip(prob, 95)}")
+            alerts.append(f"  {name_col}: {clip(flat(prob), 95)}")
 
     leases = snap["gpu_pool"]
     if leases:

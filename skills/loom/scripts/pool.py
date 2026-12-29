@@ -511,7 +511,19 @@ class GpuPool:
             if wait_deadline is not None:
                 sleep_for = min(sleep_for, max(0.0, wait_deadline - time.monotonic()))
             if sleep_for > 0:
-                time.sleep(sleep_for)
+                sleep_end = time.monotonic() + sleep_for
+                while True:
+                    if stop_check and stop_check():
+                        return None
+                    now_mono = time.monotonic()
+                    if deadline is not None and now_mono >= deadline:
+                        return None
+                    if wait_deadline is not None and now_mono >= wait_deadline:
+                        break
+                    rem = sleep_end - now_mono
+                    if rem <= 0:
+                        break
+                    time.sleep(min(0.2, rem))
             cur_poll = min(max_poll, cur_poll * 1.25)
 
 

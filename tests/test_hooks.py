@@ -2803,6 +2803,14 @@ class TestSubdirAndMonorepoGitTopHooks(HooksTestBase):
         self.assertEqual(data_n["decision"], "block")
         self.assertIn('## Next', data_n["reason"])
 
+        # 2b. Once closed as `finished`, blank `## Next` MUST allow stop cleanly.
+        self.ok("done", "--home", str(t_n), "finished", "Met all charter done-when criteria.")
+        hooks_mod.handle_session_start({"cwd": str(t_n), "session_id": "s_fin_blank"})
+        self.assertEqual(
+            hooks_mod.handle_stop({"cwd": str(t_n), "session_id": "s_fin_blank"}),
+            (0, ""),
+        )
+
         # 3. Unsealed thread with blank ## Next and over-budget files still allows stop cleanly.
         t_unsealed = self.make_thread(
             "t_stop_unsealed", seal=False,
