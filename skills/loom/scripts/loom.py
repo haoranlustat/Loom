@@ -47,7 +47,7 @@ import time
 import tomllib
 from pathlib import Path
 
-__version__ = "1.2.4"
+__version__ = "1.2.5"
 
 STORE = ".loom"
 
@@ -1118,7 +1118,7 @@ def is_code_file(thread_root: Path, rel_path: Path) -> bool:
     if ext in PROSE_EXTENSIONS:
         if _safe_is_file(full) and not _safe_is_symlink(full):
             try:
-                if _read_head_bytes(full, 64).startswith(b"#!"):
+                if _agents._has_shebang_bytes(_read_head_bytes(full, 64)):
                     return True
             except OSError:
                 pass
@@ -1135,7 +1135,7 @@ def is_code_file(thread_root: Path, rel_path: Path) -> bool:
     if _safe_is_file(full) and not _safe_is_symlink(full):
         try:
             head = _read_head_bytes(full, 64)
-            if head.startswith(b"#!") or os.access(full, os.X_OK):
+            if _agents._has_shebang_bytes(head) or os.access(full, os.X_OK):
                 return True
         except OSError:
             pass

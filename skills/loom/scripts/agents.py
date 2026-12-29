@@ -10,7 +10,9 @@ from __future__ import annotations
 import codecs
 import collections
 import datetime as _dt
+import errno
 import fcntl
+import http.client
 import importlib.util
 import json
 import math
@@ -1233,11 +1235,20 @@ TOOL_DEFS = [
 
 
 def _safe_path(root: Path, raw_path: str) -> Path:
-    if not raw_path or not isinstance(raw_path, str) or "\x00" in raw_path:
+    if not isinstance(raw_path, str) or not raw_path or "\x00" in raw_path:
         raise ValueError("path must be a non-empty string")
     root_resolved = root.resolve()
     candidate = Path(raw_path)
-    target = (candidate if candidate.is_absolute() else root_resolved / candidate).resolve()
+    joined = candidate if candidate.is_absolute() else root_resolved / candidate
+    try:
+        target = joined.resolve()
+    except RuntimeError as exc:
+        raise ValueError(f"symlink loop detected: {raw_path}") from exc
+    try:
+        os.stat(joined)
+    except OSError as st_exc:
+        if st_exc.errno == errno.ELOOP:
+            raise ValueError(f"symlink loop detected: {raw_path}") from st_exc
     if not target.is_relative_to(root_resolved):
         raise ValueError(f"path escapes thread folder: {raw_path}")
     return target
@@ -1318,6 +1329,36 @@ def _safe_stepback_scratch(root_resolved: Path, env: dict[str, str]) -> Path | N
         return None
 
 
+def _has_shebang_bytes(data: bytes) -> bool:
+    while data.startswith(b"\xef\xbb\xbf"):
+        data = data[3:]
+    return data.startswith(b"#!")
+
+
+def _open_regular_read(target: Path, rel: str):
+    """Open an existing regular file non-blockingly and verify S_ISREG via fstat."""
+    open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(str(target), open_flags)
+    except FileNotFoundError:
+        return None, None, f"error: file not found: {rel}"
+    except IsADirectoryError:
+        return None, None, f"error: not a regular file: {rel}"
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            os.close(fd)
+            return None, None, f"error: not a regular file: {rel}"
+        os.set_inheritable(fd, False)
+        return os.fdopen(fd, "rb"), st, None
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
 def _validate_write_target(
     cwd: Path,
     raw_path: str,
@@ -1327,6 +1368,17 @@ def _validate_write_target(
     """Validate a target file path and new content against Loom's write and stepback guards."""
     root_resolved = cwd.resolve()
     target = _safe_path(cwd, raw_path)
+    cand = Path(raw_path)
+    lex_base = Path(os.path.normpath(str(cwd)))
+    lex = Path(os.path.normpath(str(cand if cand.is_absolute() else root_resolved / cand)))
+    lex_checks: list[tuple[Path, Path]] = [(lex, root_resolved), (lex, lex_base)]
+    try:
+        lex_checks.append((lex.parent.resolve() / lex.name, root_resolved))
+    except (OSError, RuntimeError):
+        pass
+    for probe, base in lex_checks:
+        if probe.is_relative_to(base) and (lex_prot := _is_protected_rel(probe, base)) is not None:
+            return None, lex_prot, f"error: {lex_prot} is protected by Loom and cannot be edited directly."
     rel = target.relative_to(root_resolved).as_posix()
     if _is_protected_rel(target, root_resolved) is not None:
         return None, rel, f"error: {rel} is protected by Loom and cannot be edited directly."
@@ -1344,13 +1396,14 @@ def _validate_write_target(
         existing_shebang = False
         if target.is_file() and not target.is_symlink():
             try:
-                existing_shebang = target.read_bytes()[:64].startswith(b"#!")
+                with target.open("rb") as fh:
+                    existing_shebang = _has_shebang_bytes(fh.read(64))
             except OSError:
                 pass
         is_plain_prose = (
             Path(rel).name.lower() != "cmakelists.txt"
             and Path(rel).suffix.lower() in PROSE_EXTENSIONS
-            and not new_text.startswith("#!")
+            and not new_text.lstrip("\ufeff").startswith("#!")
             and not existing_shebang
         )
         if not in_scratch and not is_plain_prose:
@@ -1366,6 +1419,8 @@ def _validate_write_target(
 def _exec_tool(name: str, args: dict, cwd: Path, env: dict[str, str],
                cmd_timeout: float, *, track_pgids: list[int] | None = None) -> str:
     try:
+        if not isinstance(args, dict):
+            return "error: tool arguments must be a JSON object"
         if name == "read_file":
             start_line, end_line = args.get("start_line"), args.get("end_line")
             for arg_name, val in (("start_line", start_line), ("end_line", end_line)):
@@ -1374,28 +1429,33 @@ def _exec_tool(name: str, args: dict, cwd: Path, env: dict[str, str],
             if start_line is not None and end_line is not None and end_line < start_line:
                 return "error: end_line must be >= start_line"
             target = _safe_path(cwd, args.get("path", ""))
-            if not target.is_file():
-                return f"error: file not found: {args.get('path', '')}"
-            total_bytes = target.stat().st_size
-            with target.open("rb") as fh:
+            rel = target.relative_to(cwd.resolve()).as_posix()
+            fh, st, open_err = _open_regular_read(target, rel)
+            if open_err is not None:
+                return open_err
+            assert fh is not None and st is not None
+            total_bytes = st.st_size
+            with fh:
+                if start_line is None and end_line is None:
+                    chunk = fh.read(MAX_FILE_BYTES + 1)
+                    if b"\x00" in chunk:
+                        return f"error: binary file ({max(total_bytes, len(chunk))} bytes)"
+                    text = chunk[:MAX_FILE_BYTES].decode("utf-8", errors="replace")
+                    if len(chunk) > MAX_FILE_BYTES or total_bytes > MAX_FILE_BYTES:
+                        text += f"\n...[truncated, {max(total_bytes, len(chunk))} bytes total]"
+                    return text
                 head = fh.read(4096)
                 if b"\x00" in head:
                     return f"error: binary file ({total_bytes} bytes)"
-                if start_line is None and end_line is None:
-                    rest = fh.read(max(0, MAX_FILE_BYTES - len(head)))
-                    chunk = head + rest
-                    text = chunk[:MAX_FILE_BYTES].decode("utf-8", errors="replace")
-                    if total_bytes > MAX_FILE_BYTES:
-                        text += f"\n...[truncated, {total_bytes} bytes total]"
-                    return text
                 fh.seek(0)
-                rel = target.relative_to(cwd.resolve()).as_posix()
                 s = 1 if start_line is None else start_line
                 collected: list[bytes] = []
                 collected_bytes = 0
                 truncated_slice = False
                 total = 0
                 for idx, raw_line in enumerate(fh, 1):
+                    if b"\x00" in raw_line:
+                        return f"error: binary file ({total_bytes} bytes)"
                     total = idx
                     if idx < s:
                         continue
@@ -1417,6 +1477,8 @@ def _exec_tool(name: str, args: dict, cwd: Path, env: dict[str, str],
                             buf = fh.read(65536)
                             if not buf:
                                 break
+                            if b"\x00" in buf:
+                                return f"error: binary file ({total_bytes} bytes)"
                             rem_bytes += len(buf)
                             rem_newlines += buf.count(b"\n")
                             last_byte = buf[-1:]
@@ -1453,18 +1515,23 @@ def _exec_tool(name: str, args: dict, cwd: Path, env: dict[str, str],
                 return "error: old_string must be a non-empty string"
             if not isinstance(new_string, str):
                 return "error: new_string must be a string"
+            if old_string == new_string:
+                return "error: new_string must differ from old_string"
+            if "\x00" in new_string:
+                return "error: new_string must not contain NUL bytes"
             target, rel, err = _validate_write_target(cwd, args.get("path", ""), "", env)
             if err is not None:
                 return err
             assert target is not None
-            if not target.exists():
-                return f"error: file not found: {rel}"
-            if not target.is_file():
-                return f"error: not a regular file: {rel}"
-            size = target.stat().st_size
-            if size > MAX_EDIT_BYTES:
-                return f"error: {rel} is too large to edit ({size} bytes; max {MAX_EDIT_BYTES} bytes)"
-            blob = target.read_bytes()
+            fh, st, open_err = _open_regular_read(target, rel)
+            if open_err is not None:
+                return open_err
+            assert fh is not None and st is not None
+            existing_mode = stat.S_IMODE(st.st_mode)
+            with fh:
+                if st.st_size > MAX_EDIT_BYTES:
+                    return f"error: {rel} is too large to edit ({st.st_size} bytes; max {MAX_EDIT_BYTES} bytes)"
+                blob = fh.read(MAX_EDIT_BYTES + 1)
             if len(blob) > MAX_EDIT_BYTES:
                 return f"error: {rel} is too large to edit ({len(blob)} bytes; max {MAX_EDIT_BYTES} bytes)"
             if b"\x00" in blob:
@@ -1486,10 +1553,6 @@ def _exec_tool(name: str, args: dict, cwd: Path, env: dict[str, str],
             if err is not None:
                 return err
             assert target is not None
-            try:
-                existing_mode = stat.S_IMODE(target.stat().st_mode)
-            except OSError:
-                existing_mode = None
             _atomic_write_bytes(target, updated.encode("utf-8"), mode=existing_mode)
             return f"edited {rel} (replaced 1 occurrence; {len(updated)} chars)"
         if name == "run_shell":
@@ -1594,12 +1657,24 @@ def _http_post_json(url: str, payload: dict, headers: dict[str, str], timeout: f
     # Never route loopback requests (Ollama, vLLM, local mocks) through HTTP_PROXY.
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({})) \
         if _is_local_url(url) else urllib.request.build_opener()
-    budget = max(1.0, float(timeout))
+    budget = max(0.05, float(timeout))
     deadline = time.monotonic() + budget
     max_retries = len(DEFAULT_API_RETRY_BACKOFFS)
 
+    def _wait_retry(attempt: int) -> bool:
+        if attempt >= max_retries:
+            return False
+        rem_after = deadline - time.monotonic()
+        delay = _retry_backoff(attempt)
+        min_after_sleep = 0.5 if delay > 0 else 0.05
+        if rem_after > delay + min_after_sleep:
+            if delay > 0:
+                time.sleep(delay)
+            return (deadline - time.monotonic()) > 0.05
+        return False
+
     for attempt in range(max_retries + 1):
-        req_timeout = budget if attempt == 0 else max(0.5, deadline - time.monotonic())
+        req_timeout = budget if attempt == 0 else max(0.05, deadline - time.monotonic())
         req = urllib.request.Request(url, data=data, headers=headers, method="POST")
         try:
             with opener.open(req, timeout=req_timeout) as resp:
@@ -1620,31 +1695,28 @@ def _http_post_json(url: str, payload: dict, headers: dict[str, str], timeout: f
         except urllib.error.HTTPError as exc:
             body = ""
             try:
-                body = exc.read().decode("utf-8", errors="replace").strip()[:240]
-            except OSError:
+                try:
+                    raw_err = exc.read(4096)
+                except TypeError:
+                    raw_err = exc.read()
+                body = raw_err.decode("utf-8", errors="replace").strip()[:240]
+            except (OSError, AttributeError, http.client.HTTPException):
                 pass
+            finally:
+                try:
+                    exc.close()
+                except (OSError, AttributeError):
+                    pass
             msg = f"HTTP {exc.code}: {body or exc.reason}"
             if exc.code in (429, 503, 529) or is_rate_limit_error(msg):
                 retry_header = exc.headers.get("Retry-After") if exc.headers else None
                 raise RateLimitError(msg, retry_after=parse_retry_after(retry_header)) from exc
-            if exc.code in TRANSIENT_HTTP_CODES and attempt < max_retries:
-                rem_after = deadline - time.monotonic()
-                delay = _retry_backoff(attempt)
-                min_after_sleep = 0.5 if delay > 0 else 0.0
-                if rem_after > delay and (rem_after - delay) >= min_after_sleep:
-                    if delay > 0:
-                        time.sleep(delay)
-                    continue
+            if exc.code in TRANSIENT_HTTP_CODES and _wait_retry(attempt):
+                continue
             raise AgentError(msg) from exc
-        except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
-            if attempt < max_retries:
-                rem_after = deadline - time.monotonic()
-                delay = _retry_backoff(attempt)
-                min_after_sleep = 0.5 if delay > 0 else 0.0
-                if rem_after > delay and (rem_after - delay) >= min_after_sleep:
-                    if delay > 0:
-                        time.sleep(delay)
-                    continue
+        except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException) as exc:
+            if _wait_retry(attempt):
+                continue
             raise AgentError(f"request failed: {exc}") from exc
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise AgentError(f"request failed: {exc}") from exc
@@ -1817,12 +1889,21 @@ def _loop_openai(
             if raw_tool_calls is not None and not isinstance(raw_tool_calls, list):
                 raise AgentError("invalid API response: tool_calls must be a list")
             tool_calls = raw_tool_calls or []
+            if any(not isinstance(c, dict) for c in tool_calls):
+                raise AgentError("invalid API response: tool_calls entries must be JSON objects")
         except (RateLimitError, AgentError, KeyError, IndexError, TypeError) as exc:
             return _api_error_result(spec, exc, totals)
 
         _sync_token_env(tool_env, totals, prior_tokens)
 
-        assistant_entry: dict = {"role": "assistant", "content": msg.get("content") or ""}
+        raw_content = msg.get("content")
+        if isinstance(raw_content, str):
+            content_val: str | None = raw_content
+        elif raw_content is None:
+            content_val = None if tool_calls else ""
+        else:
+            content_val = str(raw_content)
+        assistant_entry: dict = {"role": "assistant", "content": content_val}
         if tool_calls:
             assistant_entry["tool_calls"] = tool_calls
         if msg.get("reasoning_content") is not None:
@@ -1838,30 +1919,33 @@ def _loop_openai(
         for call in tool_calls:
             if deadline is not None and time.monotonic() >= deadline:
                 return RunResult(ok=False, reason=f"{spec.label} timed out", tokens_in=totals[0], tokens_out=totals[1])
-            if not isinstance(call, dict):
-                continue
+            raw_id = call.get("id")
+            call_id = raw_id if isinstance(raw_id, str) else ("" if raw_id is None else str(raw_id))
             fn = call.get("function") if isinstance(call.get("function"), dict) else {}
-            name = str(fn.get("name", ""))
-            raw_args = fn.get("arguments")
-            try:
-                if raw_args is None or raw_args == "":
-                    parsed: dict = {}
-                elif isinstance(raw_args, dict):
-                    parsed = raw_args
-                elif isinstance(raw_args, str):
-                    parsed = json.loads(raw_args)
-                else:
-                    raise ValueError("tool arguments must be a JSON object")
-                if not isinstance(parsed, dict):
-                    raise ValueError("tool arguments must be a JSON object")
-                result = _exec_tool(
-                    name, parsed, cwd, tool_env, min(300.0, remaining()), track_pgids=spawned_pgids,
-                )
-            except (json.JSONDecodeError, ValueError, TypeError) as exc:
-                result = f"error: invalid tool arguments: {exc}"
+            raw_name = fn.get("name")
+            if not isinstance(raw_name, str) or not raw_name.strip():
+                result = "error: invalid tool call: missing tool name"
+            else:
+                raw_args = fn.get("arguments")
+                try:
+                    if isinstance(raw_args, dict):
+                        parsed: dict = raw_args
+                    elif isinstance(raw_args, str):
+                        if not raw_args.strip():
+                            raise ValueError("tool arguments must be a JSON object")
+                        parsed = json.loads(raw_args)
+                    else:
+                        raise ValueError("tool arguments must be a JSON object")
+                    if not isinstance(parsed, dict):
+                        raise ValueError("tool arguments must be a JSON object")
+                    result = _exec_tool(
+                        raw_name, parsed, cwd, tool_env, min(300.0, remaining()), track_pgids=spawned_pgids,
+                    )
+                except (json.JSONDecodeError, ValueError, TypeError, RecursionError) as exc:
+                    result = f"error: invalid tool arguments: {exc}"
             messages.append({
                 "role": "tool",
-                "tool_call_id": str(call.get("id", "")),
+                "tool_call_id": call_id,
                 "content": result,
             })
             added_tool_msgs += 1
@@ -1913,9 +1997,10 @@ def _loop_anthropic(
                 "output_tokens",
                 totals,
             )
-            blocks = data.get("content") or []
-            if not isinstance(blocks, list):
+            raw_blocks = data.get("content")
+            if raw_blocks is not None and not isinstance(raw_blocks, list):
                 raise ValueError("missing content blocks")
+            blocks = raw_blocks or []
         except (RateLimitError, AgentError, ValueError, TypeError) as exc:
             return _api_error_result(spec, exc, totals)
 
@@ -1934,14 +2019,22 @@ def _loop_anthropic(
         for block in uses:
             if deadline is not None and time.monotonic() >= deadline:
                 return RunResult(ok=False, reason=f"{spec.label} timed out", tokens_in=totals[0], tokens_out=totals[1])
-            args = block.get("input") if isinstance(block.get("input"), dict) else {}
-            output = _exec_tool(
-                str(block.get("name", "")), args, cwd, tool_env,
-                min(300.0, remaining()), track_pgids=spawned_pgids,
-            )
+            raw_id = block.get("id")
+            tool_use_id = raw_id if isinstance(raw_id, str) else ("" if raw_id is None else str(raw_id))
+            raw_name = block.get("name")
+            raw_input = block.get("input")
+            if not isinstance(raw_name, str) or not raw_name.strip():
+                output = "error: invalid tool call: missing tool name"
+            elif not isinstance(raw_input, dict):
+                output = "error: invalid tool arguments: tool input must be a JSON object"
+            else:
+                output = _exec_tool(
+                    raw_name, raw_input, cwd, tool_env,
+                    min(300.0, remaining()), track_pgids=spawned_pgids,
+                )
             results.append({
                 "type": "tool_result",
-                "tool_use_id": str(block.get("id", "")),
+                "tool_use_id": tool_use_id,
                 "content": output,
             })
             if cycle_closed():

@@ -35,6 +35,7 @@ from pathlib import Path
 
 MAX_HOOK_SESSIONS = 16
 MAX_HOOK_STDIN_BYTES = 16 * 1024 * 1024
+MAX_HOOK_PREVIEW_BYTES = 256 * 1024
 MAX_SHELL_DEPTH = 6
 MAX_BRACE_EXPANSIONS = 32
 
@@ -1888,8 +1889,14 @@ def _check_stage_tokens(
             full_targets.append((em, False))
         is_del = cmd_name in DESTRUCTIVE_DIR_CMDS
         is_create = cmd_name not in ("rm", "rmdir", "unlink", "shred", "srm")
+        writes_shebang = cmd_name in ("tee", "sponge") and (
+            "#!" in prev_stage
+            or "#!" in stage
+            or (_find_unquoted(stage, "<<") != -1 and any("#!" in s for s in (rest_segments or [])))
+        )
         for arg, allow_dash in full_targets:
             for cand in _expand_token_candidates(arg, local_vars, loop_vars, stage_cwd):
+                before_len = len(mutating_out) if mutating_out is not None else 0
                 if r := _check_shell_target(
                     cand, stage_cwd, root, is_sealed, protect_root=is_del,
                     allow_safe_device=(cmd_name in ("tee", "cp", "dd")), allow_dash_prefix=allow_dash,
@@ -1897,6 +1904,9 @@ def _check_stage_tokens(
                     mutating_out=mutating_out, creating=is_create, deleting=is_del,
                 ):
                     return r
+                if writes_shebang and force_code_out is not None and mutating_out is not None:
+                    for resolved_t, _c, _d in mutating_out[before_len:]:
+                        force_code_out.add(resolved_t)
         for arg, allow_dash in prot_targets:
             for cand in _expand_token_candidates(arg, local_vars, loop_vars, stage_cwd):
                 if r := _check_shell_target(cand, stage_cwd, root, is_sealed, contain_in_root=False, allow_dash_prefix=allow_dash):
@@ -1905,10 +1915,15 @@ def _check_stage_tokens(
 
     inplace_targets = _extract_inplace_targets(cmd_name, raw_args)
     if inplace_targets is not None:
+        inplace_shebang = "#!" in stage
         for arg in inplace_targets + (_extract_sub_emitted_paths(stage) if stage else []):
             for cand in _expand_token_candidates(arg, local_vars, loop_vars, stage_cwd):
+                before_len = len(mutating_out) if mutating_out is not None else 0
                 if r := _check_shell_target(cand, stage_cwd, root, is_sealed, mutating_out=mutating_out, creating=True):
                     return r
+                if inplace_shebang and force_code_out is not None and mutating_out is not None:
+                    for resolved_t, _c, _d in mutating_out[before_len:]:
+                        force_code_out.add(resolved_t)
         if cmd_name in ("perl", "ruby"):
             code_str = _extract_inline_code(cmd_name, raw_args, stage, rest_segments or [], prev_stage, stage_cwd)
             if code_str:
@@ -1931,7 +1946,18 @@ def _check_stage_tokens(
             depth=depth, shell_vars=local_vars, loop_vars=loop_vars, mutating_out=mutating_out,
         )
     if cmd_name in ("dd", "rsync", "tar", "unzip", "curl", "wget", "patch", "ed", "ex"):
-        return _extra_cmd_protected_reason(cmd_name, _expand_args(raw_args), stage_cwd, root, is_sealed, mutating_out)
+        before_len = len(mutating_out) if mutating_out is not None else 0
+        reason = _extra_cmd_protected_reason(cmd_name, _expand_args(raw_args), stage_cwd, root, is_sealed, mutating_out)
+        if reason:
+            return reason
+        if cmd_name == "dd" and force_code_out is not None and mutating_out is not None and (
+            "#!" in prev_stage
+            or "#!" in stage
+            or (_find_unquoted(stage, "<<") != -1 and any("#!" in s for s in (rest_segments or [])))
+        ):
+            for resolved_t, _c, _d in mutating_out[before_len:]:
+                force_code_out.add(resolved_t)
+        return None
 
     if code_str := _extract_inline_code(cmd_name, raw_args, stage, rest_segments or [], prev_stage, stage_cwd):
         return _inline_script_protected_reason(
@@ -2017,13 +2043,20 @@ def _bash_protected_reason(
             ):
                 return r
 
+        seg_has_shebang = "#!" in seg or (
+            _find_unquoted(seg, "<<") != -1 and any("#!" in s for s in segments[seg_idx + 1:])
+        )
         for target in _extract_redirect_targets(seg):
             for cand in _expand_token_candidates(target, shell_vars, loop_vars, cur_cwd):
+                before_len = len(_mutating_out) if _mutating_out is not None else 0
                 if r := _check_shell_target(
                     cand, cur_cwd, root, is_sealed, allow_safe_device=True,
                     mutating_out=_mutating_out, creating=True,
                 ):
                     return r
+                if seg_has_shebang and _force_code_out is not None and _mutating_out is not None:
+                    for resolved_t, _c, _d in _mutating_out[before_len:]:
+                        _force_code_out.add(resolved_t)
 
         if (inner := _strip_outer_group(seg)) is not None:
             if r := _bash_protected_reason(
@@ -2257,25 +2290,27 @@ def _extract_session_id(payload: dict) -> str:
     return ""
 
 
+def _parse_tool_input_obj(raw) -> dict | str | None:
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                return parsed
+        except (json.JSONDecodeError, ValueError, RecursionError):
+            pass
+        return raw
+    return raw if isinstance(raw, dict) else None
+
+
 def _extract_tool_call(payload: dict) -> tuple[str, dict | str | None]:
     tool_call = payload.get("toolCall")
     if isinstance(tool_call, dict):
         raw_name = tool_call.get("name")
         name = raw_name.strip().lower() if isinstance(raw_name, str) else ""
-        args = tool_call.get("args")
-        if isinstance(args, str):
-            try:
-                parsed = json.loads(args)
-                if isinstance(parsed, dict):
-                    return name, parsed
-            except (json.JSONDecodeError, ValueError, RecursionError):
-                pass
-            return name, args
-        return name, args if isinstance(args, dict) else None
+        return name, _parse_tool_input_obj(tool_call.get("args"))
     raw_name = payload.get("tool_name")
     name = raw_name.strip().lower() if isinstance(raw_name, str) else ""
-    tool_input = payload.get("tool_input")
-    return name, tool_input if isinstance(tool_input, (dict, str)) else None
+    return name, _parse_tool_input_obj(payload.get("tool_input"))
 
 
 def _extract_apply_patch_info(
@@ -2366,6 +2401,154 @@ def _has_shebang_payload(tool_input: dict) -> bool:
         if isinstance(k, str) and k.lower() in ("edits", "replacementchunks") and isinstance(v, list)
         for item in v
     )
+
+
+def _read_small_regular_text(path: Path) -> str | None:
+    open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(str(path), open_flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_HOOK_PREVIEW_BYTES:
+            return None
+        os.set_inheritable(fd, False)
+        fh = os.fdopen(fd, "rb")
+        fd = -1
+        with fh:
+            blob = fh.read(MAX_HOOK_PREVIEW_BYTES + 1)
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    if len(blob) > MAX_HOOK_PREVIEW_BYTES or b"\x00" in blob:
+        return None
+    try:
+        return blob.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def _edit_introduces_shebang(target: Path, tool_input: dict, cwd: Path) -> bool:
+    """Return True if applying edit/append operations turns `target` into a `#!` script."""
+    pair_keys = (
+        ("old_string", "new_string"),
+        ("targetcontent", "replacementcontent"),
+        ("target", "replacement"),
+    )
+
+    def _extract_op(m: dict) -> tuple[str, str, bool] | None:
+        low = {k.lower(): v for k, v in m.items() if isinstance(k, str)}
+        explicit_all = low.get("replace_all") is True or low.get("allowmultiple") is True
+        for old_k, new_k in pair_keys:
+            old_v, new_v = low.get(old_k), low.get(new_k)
+            if isinstance(old_v, str) and old_v and isinstance(new_v, str):
+                return old_v, new_v, (old_k == "target") or explicit_all
+        return None
+
+    ops: list[tuple[str, str, bool]] = []
+    if (top_op := _extract_op(tool_input)) is not None:
+        ops.append(top_op)
+    for k, v in tool_input.items():
+        if isinstance(k, str) and k.lower() in ("edits", "replacementchunks") and isinstance(v, list):
+            for item in v:
+                if not isinstance(item, dict):
+                    continue
+                item_targets = _extract_file_targets(item)
+                if item_targets and not any(_resolve_target(cwd, raw) == target for raw in item_targets):
+                    continue
+                if (op := _extract_op(item)) is not None:
+                    ops.append(op)
+
+    low_top = {k.lower(): v for k, v in tool_input.items() if isinstance(k, str)}
+    append_content = (
+        low_top.get("content")
+        if low_top.get("append") is True and isinstance(low_top.get("content"), str)
+        else None
+    )
+    if not ops and append_content is None:
+        return False
+    text = _read_small_regular_text(target)
+    if text is None:
+        return False
+    for old_s, new_s, replace_all in ops:
+        if old_s in text:
+            text = text.replace(old_s, new_s) if replace_all else text.replace(old_s, new_s, 1)
+    if append_content is not None:
+        text += append_content
+    return text.lstrip("\ufeff").startswith("#!")
+
+
+def _apply_patch_exposes_shebang(target: Path, tool_input: dict | str, cwd: Path) -> bool:
+    """Return True if an `apply_patch` Update deletes leading line(s) to expose `#!` at line 1."""
+    blobs: list[str] = []
+    if isinstance(tool_input, str):
+        blobs.append(tool_input)
+    elif isinstance(tool_input, dict):
+        for key, val in tool_input.items():
+            if isinstance(key, str) and isinstance(val, str) and (key.lower() in APPLY_PATCH_TEXT_KEYS_LOWER or "*** " in val):
+                blobs.append(val)
+    text = _read_small_regular_text(target)
+    if text is None:
+        return False
+    orig_lines = text.lstrip("\ufeff").splitlines()
+    if not orig_lines:
+        return False
+    for blob in blobs:
+        active = False
+        in_hunk = False
+        orig_idx = 0
+        matched_top = False
+        first_added: str | None = None
+        def _check_exposed() -> bool:
+            if not (active and matched_top):
+                return False
+            first = first_added if first_added is not None else (
+                orig_lines[orig_idx] if orig_idx < len(orig_lines) else ""
+            )
+            return first.lstrip("\ufeff").startswith("#!")
+
+        for line in blob.splitlines():
+            if match := _APPLY_PATCH_HEADER_RE.match(line):
+                if _check_exposed():
+                    return True
+                verb = " ".join(match.group(1).lower().split())
+                active = verb == "update file" and _resolve_target(cwd, match.group(2).strip().strip("'\"")) == target
+                in_hunk, orig_idx, matched_top, first_added = False, 0, False, None
+                continue
+            if not active:
+                continue
+            if line.startswith("*** "):
+                if _check_exposed():
+                    return True
+                active = False
+                continue
+            if line.startswith("@@"):
+                in_hunk = True
+                continue
+            if not in_hunk:
+                continue
+            if line.startswith("-"):
+                if orig_idx < len(orig_lines) and line[1:] == orig_lines[orig_idx]:
+                    orig_idx += 1
+                    matched_top = True
+                else:
+                    in_hunk = False
+            elif line.startswith("+"):
+                if first_added is None and (matched_top or orig_idx == 0):
+                    first_added = line[1:]
+            else:
+                if _check_exposed():
+                    return True
+                in_hunk = False
+        if _check_exposed():
+            return True
+    return False
 
 
 def _extract_shell_command(tool_input: dict) -> str:
@@ -2520,6 +2703,7 @@ def _check_cycle_guards(
     force_code_paths: set[Path] | None = None,
     added_paths: set[Path] | None = None,
     include_session_root: bool = True,
+    shebang_checker=None,
 ) -> tuple[int, str]:
     """Enforce Layer 1-2 cycle-mode guards (seal integrity, disk stop, stepback, cleanup)."""
     roots_to_targets: dict[Path, list[tuple[Path, bool, bool]]] = {}
@@ -2559,14 +2743,15 @@ def _check_cycle_guards(
             )
 
         ignored_dirs = loom._normalized_ignores(config)
+        scratch_clean = scratch_name.strip("/")
         for target, creating, _deleting in t_entries:
             rel = target.relative_to(t_root)
             rel_posix = rel.as_posix()
             if rel_posix.lower() == "state.md":
                 continue
-            if rel.parts and (
-                rel.parts[0] == scratch_name
-                or any(Path(*rel.parts[:i]).as_posix() in ignored_dirs for i in range(1, len(rel.parts) + 1))
+            if (
+                (scratch_clean and (rel_posix == scratch_clean or rel_posix.startswith(scratch_clean + "/")))
+                or (rel.parts and any(Path(*rel.parts[:i]).as_posix() in ignored_dirs for i in range(1, len(rel.parts) + 1)))
             ):
                 continue
             try:
@@ -2579,7 +2764,12 @@ def _check_cycle_guards(
                 and Path(rel_posix).suffix == ""
                 and not target_exists
             )
-            if mode == "stepback" and (loom.is_code_file(t_root, rel) or is_forced or is_new_extless):
+            if mode == "stepback" and (
+                loom.is_code_file(t_root, rel)
+                or is_forced
+                or is_new_extless
+                or (shebang_checker is not None and shebang_checker(target))
+            ):
                 return 0, _deny_json(
                     f"Loom guard: this cycle is a step back ({loom.step_back_due(thread)}). "
                     f"No code edits allowed ({rel_posix}); update STATE.md and run `loom done stepback`.",
@@ -2599,6 +2789,7 @@ def _check_file_write(
     payload: dict, resolved_client: str, allow_out: str,
     *, force_code_paths: set[Path] | None = None, added_paths: set[Path] | None = None,
     deleted_paths: set[Path] | None = None, protect_root: bool = False,
+    shebang_checker=None,
 ) -> tuple[int, str]:
     entries: list[tuple[Path, bool, bool]] = []
     for raw_target in targets:
@@ -2613,6 +2804,7 @@ def _check_file_write(
     return _check_cycle_guards(
         entries, root, is_sealed, payload, resolved_client, allow_out,
         force_code_paths=force_code_paths, added_paths=added_paths,
+        shebang_checker=shebang_checker,
     )
 
 
@@ -2636,6 +2828,7 @@ def handle_pre_tool_use(payload: dict, *, client: str = "auto") -> tuple[int, st
             added_paths={p for r in raw_added if (p := _resolve_target(cwd, r)) is not None},
             deleted_paths={p for r in raw_deleted if (p := _resolve_target(cwd, r)) is not None},
             protect_root=bool(raw_deleted),
+            shebang_checker=lambda p: _apply_patch_exposes_shebang(p, tool_input, cwd),
         )
 
     if not isinstance(tool_input, dict):
@@ -2658,6 +2851,7 @@ def handle_pre_tool_use(payload: dict, *, client: str = "auto") -> tuple[int, st
             added_paths=added,
             deleted_paths=set(resolved) if tool_name in FILE_DELETE_TOOLS else None,
             protect_root=(tool_name in FILE_DELETE_TOOLS or tool_name in ("move_file", "rename_file")),
+            shebang_checker=lambda p: _edit_introduces_shebang(p, tool_input, cwd),
         )
 
     if tool_name in SHELL_TOOLS:

@@ -11,6 +11,7 @@ and malformed HTTP response safety.
 from __future__ import annotations
 
 import contextlib
+import http.client
 import http.server
 import io
 import json
@@ -2806,6 +2807,333 @@ class TestRealWorldRateLimitDetectionAndNoFalsePositives(LoomTestBase):
         self.assertEqual((rc_tee, to_tee), (1, False))
         self.assertIn("HTTP 429 Too Many Requests", tail_tee)
         self.assertTrue(agents_mod.is_rate_limit_error(tail_tee))
+
+
+class TestDirectApiToolsAndProtocolHardening(LoomTestBase):
+    def test_stepback_shebang_bom_and_noop_nul_edit_file_guards(self):
+        t = self.make_thread("t_sb_v125", config_text=self.limits + "[cycle]\nstep_back_every = 2\n")
+        env = dict(os.environ)
+        sb_env = {**env, "LOOM_CYCLE_MODE": "stepback", "LOOM_SCRATCH": str(t / "scratch")}
+
+        (t / "notes.txt").write_text("# Notes\nhello world\n", encoding="utf-8")
+        (t / "plain_extless").write_text("hello\n", encoding="utf-8")
+        (t / "bom_script.txt").write_bytes(b"\xef\xbb\xbf#!/usr/bin/env python3\nprint(1)\n")
+        (t / "exec_script.py").write_text("x = 1\n", encoding="utf-8")
+        (t / "exec_script.py").chmod(0o755)
+
+        # BOM-prefixed shebang injection via write_file and edit_file blocked in stepback.
+        res_bom_w = agents_mod._exec_tool(
+            "write_file", {"path": "bom_new.txt", "content": "\ufeff#!/usr/bin/env python3\nprint(1)\n"},
+            t, sb_env, 5.0,
+        )
+        self.assertIn("step back; no code edits allowed", res_bom_w)
+        self.assertFalse((t / "bom_new.txt").exists())
+
+        for path, old_s, new_s in (
+            ("notes.txt", "# Notes", "\ufeff#!/usr/bin/env python3"),
+            ("notes.txt", " Notes", "!/usr/bin/env python3"),
+            ("plain_extless", "hello", "#!/usr/bin/env python3\nhello"),
+            ("bom_script.txt", "print(1)", "print(2)"),
+        ):
+            res = agents_mod._exec_tool(
+                "edit_file", {"path": path, "old_string": old_s, "new_string": new_s},
+                t, sb_env, 5.0,
+            )
+            self.assertIn("step back; no code edits allowed", res, f"{path}: {res}")
+        self.assertEqual((t / "notes.txt").read_text(encoding="utf-8"), "# Notes\nhello world\n")
+
+        # Lexical symlink inside .loom/ pointing to notes.txt is blocked on write_file & edit_file,
+        # including via symlinked cwd + absolute path and symlinked subdir -> .loom.
+        dotloom_sym = t / ".loom" / "alias_notes.txt"
+        dotloom_sym.symlink_to(t / "notes.txt")
+        link_t = self.env_dir / "link_t_sb_v125"
+        link_t.symlink_to(t)
+        sub_loom = t / "sub_loom_alias"
+        sub_loom.symlink_to(t / ".loom")
+        try:
+            self.assertIn("protected by Loom", agents_mod._exec_tool(
+                "write_file", {"path": ".loom/alias_notes.txt", "content": "hack"}, t, env, 5.0,
+            ))
+            self.assertIn("protected by Loom", agents_mod._exec_tool(
+                "edit_file", {"path": ".loom/alias_notes.txt", "old_string": "hello", "new_string": "bye"},
+                t, env, 5.0,
+            ))
+            self.assertIn("protected by Loom", agents_mod._exec_tool(
+                "write_file", {"path": str(link_t / ".loom" / "alias_notes.txt"), "content": "hack"},
+                link_t, env, 5.0,
+            ))
+            self.assertIn("protected by Loom", agents_mod._exec_tool(
+                "write_file", {"path": "sub_loom_alias/alias_notes.txt", "content": "hack"},
+                t, env, 5.0,
+            ))
+            self.assertEqual((t / "notes.txt").read_text(encoding="utf-8"), "# Notes\nhello world\n")
+        finally:
+            dotloom_sym.unlink(missing_ok=True)
+            link_t.unlink(missing_ok=True)
+            sub_loom.unlink(missing_ok=True)
+
+        # edit_file rejects old_string == new_string, NUL bytes in new_string, and preserves mode bits.
+        res_noop = agents_mod._exec_tool(
+            "edit_file", {"path": "exec_script.py", "old_string": "x = 1", "new_string": "x = 1"},
+            t, env, 5.0,
+        )
+        self.assertIn("must differ from old_string", res_noop)
+        res_nul = agents_mod._exec_tool(
+            "edit_file", {"path": "exec_script.py", "old_string": "x = 1", "new_string": "x = \x002"},
+            t, env, 5.0,
+        )
+        self.assertIn("NUL", res_nul)
+        res_ok = agents_mod._exec_tool(
+            "edit_file", {"path": "exec_script.py", "old_string": "x = 1", "new_string": "x = 2"},
+            t, env, 5.0,
+        )
+        self.assertTrue(res_ok.startswith("edited exec_script.py"), res_ok)
+        self.assertEqual((t / "exec_script.py").stat().st_mode & 0o777, 0o755)
+
+    def test_read_file_full_buffer_nul_fifo_symlink_loop_and_malformed_args(self):
+        t = self.make_thread("t_tools_v125")
+        env = dict(os.environ)
+
+        # Late NUL byte past 4096B is rejected on BOTH whole-file and line-range read_file!
+        (t / "late_nul.bin").write_bytes((b"A" * 5000) + b"\n" + (b"B" * 100) + b"\x00BIN\n")
+        self.assertIn("binary file", agents_mod._exec_tool("read_file", {"path": "late_nul.bin"}, t, env, 5.0))
+        self.assertIn("binary file", agents_mod._exec_tool(
+            "read_file", {"path": "late_nul.bin", "start_line": 2, "end_line": 2}, t, env, 5.0,
+        ))
+        self.assertIn("binary file", agents_mod._exec_tool(
+            "read_file", {"path": "late_nul.bin", "start_line": 1, "end_line": 1}, t, env, 5.0,
+        ))
+
+        # Directory, FIFO, escaping symlink, and symlink loop fail cleanly without hanging!
+        (t / "subdir").mkdir()
+        self.assertIn("not a regular file", agents_mod._exec_tool("read_file", {"path": "subdir"}, t, env, 5.0))
+        if hasattr(os, "mkfifo"):
+            fifo = t / "p.fifo"
+            os.mkfifo(fifo)
+            self.assertIn("not a regular file", agents_mod._exec_tool("read_file", {"path": "p.fifo"}, t, env, 2.0))
+            fifo.unlink()
+
+        loop_a, loop_b = t / "loop_a", t / "loop_b"
+        loop_a.symlink_to(loop_b)
+        loop_b.symlink_to(loop_a)
+        try:
+            for tool, targs in (
+                ("read_file", {"path": "loop_a"}),
+                ("write_file", {"path": "loop_a", "content": "x"}),
+                ("edit_file", {"path": "loop_a", "old_string": "a", "new_string": "b"}),
+            ):
+                res = agents_mod._exec_tool(tool, targs, t, env, 5.0)
+                self.assertIn("symlink loop", res, f"{tool}: {res}")
+            self.assertTrue(loop_a.is_symlink())
+        finally:
+            loop_a.unlink(missing_ok=True)
+            loop_b.unlink(missing_ok=True)
+
+        # Malformed / non-string / non-dict args across all tools return clean "error: ..." strings.
+        for tool, bad_args in (
+            ("read_file", "not-a-dict"),
+            ("read_file", None),
+            ("read_file", {"path": None}),
+            ("read_file", {"path": 123}),
+            ("read_file", {"path": ["a.py"]}),
+            ("read_file", {"path": {"a": 1}}),
+            ("write_file", {"path": 123, "content": "x"}),
+            ("write_file", {"path": "a.py", "content": ["x"]}),
+            ("edit_file", {"path": ["a.py"], "old_string": "a", "new_string": "b"}),
+            ("edit_file", {"path": "a.py", "old_string": None, "new_string": "b"}),
+            ("run_shell", {"command": None}),
+            ("run_shell", {"command": 123}),
+            ("run_shell", {"command": ["ls"]}),
+            ("run_shell", {"command": {"cmd": "ls"}}),
+        ):
+            res = agents_mod._exec_tool(tool, bad_args, t, env, 5.0)
+            self.assertTrue(res.startswith("error:"), f"{tool}({bad_args!r}) -> {res!r}")
+            self.assertNotIn("AttributeError", res)
+            self.assertNotIn("has no attribute", res)
+
+    def test_openai_deepseek_reasoning_malformed_args_and_anthropic_multi_tool_use_protocol(self):
+        t = self.make_thread("t_proto_v125")
+        (t / "ok.txt").write_text("hello\n", encoding="utf-8")
+
+        # 1. DeepSeek-Reasoner / OpenAI: preserves reasoning_content & content:null, feeds clean
+        #    tool errors on "", "null", "[1,2]", "{invalid", missing id/name, and rejects non-dict tool_calls.
+        ds_spec = agents_mod.AgentSpec(
+            label="deepseek-reasoner@deepseek", kind="api", provider="deepseek",
+            api_base="https://api.deepseek.com/v1", api_model="deepseek-reasoner",
+            api_key="sk-ds", api_style="openai", max_turns=3,
+        )
+        oa_seen: list[list[dict]] = []
+
+        def fake_ds(url, payload, headers, timeout):
+            oa_seen.append(json.loads(json.dumps(payload["messages"])))
+            if len(oa_seen) == 1:
+                return {"choices": [{"message": {
+                    "role": "assistant",
+                    "content": None,
+                    "reasoning_content": "Step 1: inspect ok.txt and recover from bad tool calls.",
+                    "tool_calls": [
+                        {"id": None, "type": "function", "function": {"name": None, "arguments": "{}"}},
+                        {"id": "c_empty", "type": "function", "function": {"name": "read_file", "arguments": ""}},
+                        {"id": "c_null", "type": "function", "function": {"name": "read_file", "arguments": "null"}},
+                        {"id": "c_list", "type": "function", "function": {"name": "read_file", "arguments": "[1,2]"}},
+                        {"id": "c_bad", "type": "function", "function": {"name": "read_file", "arguments": "{invalid"}},
+                        {"id": "c_ok", "type": "function", "function": {"name": "read_file", "arguments": '{"path":"ok.txt"}'}},
+                    ],
+                }}]}
+            return {"choices": [{"message": {"role": "assistant", "content": "finished"}}]}
+
+        with mock.patch.object(agents_mod, "_http_post_json", side_effect=fake_ds), \
+                contextlib.redirect_stdout(io.StringIO()):
+            res_ds = agents_mod._run_api(ds_spec, "go", t, dict(os.environ), 5.0, lambda: False)
+        self.assertTrue(res_ds.ok, res_ds.reason)
+        self.assertEqual(len(oa_seen), 2)
+        sent_asst = oa_seen[1][1]
+        self.assertIsNone(sent_asst["content"])
+        self.assertEqual(sent_asst["reasoning_content"], "Step 1: inspect ok.txt and recover from bad tool calls.")
+        tool_msgs = oa_seen[1][2:]
+        self.assertEqual(len(tool_msgs), 6)
+        self.assertEqual(tool_msgs[0]["tool_call_id"], "")  # never "None"
+        self.assertIn("missing tool name", tool_msgs[0]["content"])
+        for idx in (1, 2, 3, 4):
+            self.assertIn("error: invalid tool arguments:", tool_msgs[idx]["content"], tool_msgs[idx])
+        self.assertEqual(tool_msgs[5]["tool_call_id"], "c_ok")
+        self.assertEqual(tool_msgs[5]["content"], "hello\n")
+
+        # Non-dict item in tool_calls fails cleanly as AgentError (never corrupts history).
+        with mock.patch.object(
+            agents_mod, "_http_post_json",
+            return_value={"choices": [{"message": {"role": "assistant", "content": None, "tool_calls": ["bad"]}}]},
+        ):
+            res_bad_tc = agents_mod._run_api(ds_spec, "go", t, dict(os.environ), 5.0, lambda: False)
+        self.assertFalse(res_bad_tc.ok)
+        self.assertIn("tool_calls entries", res_bad_tc.reason)
+
+        # 2. Anthropic multi-tool_use: ALL tool_use blocks (including missing id/name & non-dict input)
+        #    get matching tool_result blocks in a SINGLE user turn; falsy non-list content is rejected.
+        an_spec = agents_mod.AgentSpec(
+            label="anthropic", kind="api", provider="anthropic",
+            api_base="https://api.anthropic.com/v1", api_model="claude-sonnet",
+            api_key="sk-an", api_style="anthropic", max_turns=3,
+        )
+        an_seen: list[list[dict]] = []
+
+        def fake_an(url, payload, headers, timeout):
+            an_seen.append(json.loads(json.dumps(payload["messages"])))
+            if len(an_seen) == 1:
+                return {"content": [
+                    {"type": "text", "text": "Calling multiple tools."},
+                    {"type": "tool_use", "id": None, "name": None, "input": {}},
+                    {"type": "tool_use", "id": "u_bad_in", "name": "read_file", "input": [1, 2]},
+                    {"type": "tool_use", "id": "u_ok", "name": "read_file", "input": {"path": "ok.txt"}},
+                ]}
+            return {"content": [{"type": "text", "text": "all good"}]}
+
+        with mock.patch.object(agents_mod, "_http_post_json", side_effect=fake_an), \
+                contextlib.redirect_stdout(io.StringIO()):
+            res_an = agents_mod._run_api(an_spec, "go", t, dict(os.environ), 5.0, lambda: False)
+        self.assertTrue(res_an.ok, res_an.reason)
+        self.assertEqual(len(an_seen[1]), 3)  # initial user, assistant, single user with 3 tool_results
+        user_turn = an_seen[1][2]
+        self.assertEqual(user_turn["role"], "user")
+        results = user_turn["content"]
+        self.assertEqual(len(results), 3)
+        self.assertEqual([r["tool_use_id"] for r in results], ["", "u_bad_in", "u_ok"])
+        self.assertIn("missing tool name", results[0]["content"])
+        self.assertIn("invalid tool arguments", results[1]["content"])
+        self.assertEqual(results[2]["content"], "hello\n")
+
+        for falsy_bad in (False, 0, ""):
+            with mock.patch.object(agents_mod, "_http_post_json", return_value={"content": falsy_bad}):
+                res_falsy = agents_mod._run_api(an_spec, "go", t, dict(os.environ), 5.0, lambda: False)
+            self.assertFalse(res_falsy.ok, f"falsy content={falsy_bad!r} must not succeed")
+
+    def test_http_post_json_strict_deadline_timeout_and_incomplete_read_retry(self):
+        # 1. Sub-second timeout is honored directly (not inflated to 1.0s), and retry never overshoots deadline.
+        os.environ["LOOM_API_RETRY_DELAY"] = "0"
+        seen_to: list[float] = []
+        clock = [100.0]
+
+        class _ClockOpener:
+            def open(self, req, timeout=None):
+                seen_to.append(timeout)
+                clock[0] += 0.95  # leaves only 0.05s of 1.0s budget -> must NOT fire a 0.5s retry!
+                raise urllib.error.HTTPError(req.full_url, 500, "err", {}, io.BytesIO(b"fail"))
+
+        with mock.patch.object(agents_mod.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch("urllib.request.build_opener", return_value=_ClockOpener()):
+            with self.assertRaises(agents_mod.AgentError):
+                agents_mod._http_post_json("https://api.example/v1/chat", {}, {}, timeout=1.0)
+        self.assertEqual(seen_to, [1.0])
+
+        seen_sub: list[float] = []
+
+        class _SubsecOpener:
+            def open(self, req, timeout=None):
+                seen_sub.append(timeout)
+                return _fake_http_response({"ok": True})
+
+        with mock.patch("urllib.request.build_opener", return_value=_SubsecOpener()):
+            res_sub = agents_mod._http_post_json("https://api.example/v1/chat", {}, {}, timeout=0.2)
+        self.assertEqual(res_sub, {"ok": True})
+        self.assertEqual(seen_sub, [0.2])
+
+        # 2. Overslept retry delay past deadline does NOT fire a post-deadline request.
+        os.environ["LOOM_API_RETRY_DELAY"] = "0.5"
+        clock2 = [200.0]
+        calls2: list[float] = []
+
+        class _OversleepOpener:
+            def open(self, req, timeout=None):
+                calls2.append(clock2[0])
+                clock2[0] += 0.1
+                raise urllib.error.HTTPError(req.full_url, 502, "bad gw", {}, io.BytesIO(b"gw"))
+
+        def _oversleep(_secs):
+            clock2[0] += 5.0  # simulated scheduling stall past deadline
+
+        with mock.patch.object(agents_mod.time, "monotonic", side_effect=lambda: clock2[0]), \
+                mock.patch.object(agents_mod.time, "sleep", side_effect=_oversleep), \
+                mock.patch("urllib.request.build_opener", return_value=_OversleepOpener()):
+            with self.assertRaises(agents_mod.AgentError):
+                agents_mod._http_post_json("https://api.example/v1/chat", {}, {}, timeout=2.0)
+        self.assertEqual(len(calls2), 1)
+
+        # 3. http.client.IncompleteRead / HTTPException retries cleanly and raises AgentError on exhaustion.
+        os.environ["LOOM_API_RETRY_DELAY"] = "0"
+        inc_opener = mock.MagicMock()
+        inc_opener.open.side_effect = [
+            http.client.IncompleteRead(b"part"),
+            _fake_http_response({"recovered": True}),
+        ]
+        with mock.patch("urllib.request.build_opener", return_value=inc_opener):
+            self.assertEqual(
+                agents_mod._http_post_json("https://api.example/v1/chat", {}, {}, timeout=5.0),
+                {"recovered": True},
+            )
+        self.assertEqual(inc_opener.open.call_count, 2)
+
+        inc_fail = mock.MagicMock()
+        inc_fail.open.side_effect = http.client.IncompleteRead(b"part")
+        with mock.patch("urllib.request.build_opener", return_value=inc_fail):
+            with self.assertRaises(agents_mod.AgentError):
+                agents_mod._http_post_json("https://api.example/v1/chat", {}, {}, timeout=5.0)
+        self.assertEqual(inc_fail.open.call_count, 3)
+
+        # 4. Truncated HTTPError body raising IncompleteRead during exc.read(4096) raises AgentError cleanly.
+        class _TruncErrBody:
+            def read(self, n=-1):
+                raise http.client.IncompleteRead(b"err")
+
+            def close(self):
+                pass
+
+        trunc_opener = mock.MagicMock()
+        trunc_opener.open.side_effect = urllib.error.HTTPError(
+            "https://api.example/v1/chat", 400, "Bad Request", {}, _TruncErrBody(),
+        )
+        with mock.patch("urllib.request.build_opener", return_value=trunc_opener):
+            with self.assertRaisesRegex(agents_mod.AgentError, "HTTP 400"):
+                agents_mod._http_post_json("https://api.example/v1/chat", {}, {}, timeout=5.0)
 
 
 if __name__ == "__main__":

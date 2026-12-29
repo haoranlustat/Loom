@@ -3355,15 +3355,15 @@ class TestFormatDiffAndLiteralAutoCommit(LoomTestBase):
 
 
 class TestVersionCurrent(LoomTestBase):
-    def test_version_is_1_2_4_in_cli_and_plugin_manifest(self):
-        self.assertEqual(loom.__version__, "1.2.4")
+    def test_version_is_1_2_5_in_cli_and_plugin_manifest(self):
+        self.assertEqual(loom.__version__, "1.2.5")
         res = subprocess.run(
             [sys.executable, str(LOOM_SCRIPT), "--version"],
             capture_output=True, text=True, check=True,
         )
-        self.assertEqual(res.stdout.strip(), "loom 1.2.4")
+        self.assertEqual(res.stdout.strip(), "loom 1.2.5")
         plugin = json.loads((REPO_ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
-        self.assertEqual(plugin["version"], "1.2.4")
+        self.assertEqual(plugin["version"], "1.2.5")
 
 
 class TestBriefErgonomicsAndSharedPrimitives(LoomTestBase):

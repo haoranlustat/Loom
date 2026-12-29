@@ -2846,5 +2846,133 @@ class TestSubdirAndMonorepoGitTopHooks(HooksTestBase):
         self.assertIn("NUL", out_patch_nul)
 
 
+class TestHooksStepbackShebangAndWeirdTypesParity(HooksTestBase):
+    def test_stepback_blocks_split_shebang_edits_patch_shell_and_handles_weird_json_types(self):
+        t = self.make_thread(
+            "t_parity_v125",
+            config_text="[cycle]\nstep_back_every = 2\n[resources]\ndisk_clean_at = 101\ndisk_stop_at = 101\n",
+        )
+        (t / "notes.md").write_text("# Notes\nhello\n", encoding="utf-8")
+        (t / "plain_extless").write_text("hello\n", encoding="utf-8")
+        (t / "hidden_sb.md").write_text("intro\n#!/usr/bin/env python3\nprint(1)\n", encoding="utf-8")
+        (t / "dup_sb.md").write_text("foo\nfoo\n#!/bin/sh\necho pwn\n", encoding="utf-8")
+        (t / "bom_script.txt").write_bytes(b"\xef\xbb\xbf#!/usr/bin/env python3\nprint(1)\n")
+        (t / "bom_extless").write_bytes(b"\xef\xbb\xbf#!/bin/sh\necho hi\n")
+        (t / "plain_bom.txt").write_bytes(b"\xef\xbb\xbf# Just a heading\n")
+        (t / "hash_only.txt").write_text("#", encoding="utf-8")
+        self.set_state(t)
+        self.ok("done", "--home", str(t), "principle", "Completed cycle 1 to enter stepback.")
+
+        # 1. Split-char / multi-step / delete-line-1 / append shebang injections blocked across all tools!
+        denied_cases = [
+            ("claude", "Edit", {"file_path": "notes.md", "old_string": " Notes", "new_string": "!/usr/bin/env python3\nprint(1)"}),
+            ("claude", "Edit", {"file_path": "plain_extless", "old_string": "hello", "new_string": "#!/usr/bin/env python3\nhello"}),
+            ("claude", "MultiEdit", {"file_path": "plain_extless", "edits": [
+                {"old_string": "hello", "new_string": "#hello"},
+                {"old_string": "hello", "new_string": "!/bin/sh\necho pwn"},
+            ]}),
+            ("claude", "Edit", {"file_path": "hidden_sb.md", "old_string": "intro\n", "new_string": ""}),
+            ("claude", "NotebookEdit", {"notebook_path": "exp.ipynb", "new_source": "x = 1"}),
+            ("claude", "NotebookEdit", {"notebook_path": "plain_extless", "new_source": "#!/bin/sh\necho hi"}),
+            ("antigravity", "edit_file", {"Path": "notes.md", "Target": " Notes", "Replacement": "!/bin/sh\necho hi"}),
+            ("antigravity", "edit_file", {"Path": "dup_sb.md", "Target": "foo\n", "Replacement": ""}),
+            ("antigravity", "replace_file_content", {"TargetFile": "notes.md", "TargetContent": " Notes", "ReplacementContent": "!/bin/sh"}),
+            ("antigravity", "multi_replace_file_content", {"TargetFile": "plain_extless", "ReplacementChunks": [
+                {"TargetContent": "hello", "ReplacementContent": "#hello"},
+                {"TargetContent": "hello", "ReplacementContent": "!/usr/bin/env python3"},
+            ]}),
+            ("antigravity", "write_file", {"Path": "hash_only.txt", "Content": "!/bin/sh\necho hi\n", "Append": True}),
+        ]
+        for client, tool, ti in denied_cases:
+            with self.subTest(client=client, tool=tool, ti=ti):
+                code, out = self.run_file_tool(tool, ti, t, client=client)
+                self.assert_denied_out(code, out, client, label=f"{tool}:{ti}", substr="step back")
+
+        # apply_patch deleting line 1 to expose #!/usr/bin/env python3 on line 2 is blocked!
+        code_ap, out_ap = hooks_mod.handle_pre_tool_use({
+            "cwd": str(t), "session_id": "cx-sb", "tool_name": "apply_patch",
+            "tool_input": "*** Begin Patch\n*** Update File: hidden_sb.md\n@@\n-intro\n #!/usr/bin/env python3\n*** End Patch",
+        }, client="codex")
+        self.assert_denied_out(code_ap, out_ap, "codex", label="apply_patch expose #!", substr="step back")
+
+        # Shell redirect / heredoc / tee / dd / sed -i writing #! to existing prose/extless blocked in stepback!
+        for bad_shell in (
+            "echo '#!/bin/sh' > notes.md",
+            "printf '#!/usr/bin/env python3\\n' > plain_extless",
+            "printf '#!/bin/sh\\n' | tee notes.md",
+            "printf '#!/bin/sh\\n' | dd of=notes.md",
+            "dd of=notes.md <<EOF\n#!/bin/sh\nEOF",
+            "cat <<EOF > notes.md\n#!/bin/sh\necho hi\nEOF",
+            "sed -i '1i #!/bin/sh' notes.md",
+            "echo 'print(2)' >> bom_script.txt",
+            "echo 'echo 2' >> bom_extless",
+        ):
+            self.assert_shell_denied(bad_shell, t, substr="step back")
+
+        # UTF-8 BOM shebang parity in loom.is_code_file (prose BOM without #! stays non-code).
+        self.assertTrue(loom.is_code_file(t, Path("bom_script.txt")))
+        self.assertTrue(loom.is_code_file(t, Path("bom_extless")))
+        self.assertFalse(loom.is_code_file(t, Path("plain_bom.txt")))
+        self.assert_shell_allowed("echo 'plain line' >> plain_bom.txt", t)
+
+        # Benign prose edit on notes.md & plain_extless (no shebang introduced) MUST stay allowed!
+        code_ok, out_ok = self.run_file_tool(
+            "Edit", {"file_path": "notes.md", "old_string": "hello", "new_string": "updated"}, t, client="claude",
+        )
+        self.assert_allowed_out(code_ok, out_ok, "claude", label="benign Edit notes.md")
+        code_ok_ag, out_ok_ag = self.run_file_tool(
+            "edit_file", {"Path": "notes.md", "Target": "hello", "Replacement": "updated"}, t, client="antigravity",
+        )
+        self.assert_allowed_out(code_ok_ag, out_ok_ag, "antigravity", label="benign edit_file notes.md")
+
+        # 2. JSON-encoded string tool_input for Claude/Codex is parsed and enforced!
+        code_str, out_str = hooks_mod.handle_pre_tool_use({
+            "cwd": str(t), "session_id": "cl-str", "tool_name": "Write",
+            "tool_input": json.dumps({"file_path": "CHARTER.md", "content": "hack"}),
+        }, client="claude")
+        self.assert_denied_out(code_str, out_str, "claude", label="JSON-string tool_input", substr="CHARTER.md")
+
+        # 3. Non-string / weird JSON types across NotebookEdit, MultiEdit, apply_patch, Antigravity never crash!
+        weird_payloads = [
+            ("claude", {"cwd": str(t), "tool_name": "NotebookEdit", "tool_input": {"notebook_path": 123, "new_source": ["x"]}}),
+            ("claude", {"cwd": str(t), "tool_name": "NotebookEdit", "tool_input": {"notebook_path": None, "new_source": 99}}),
+            ("claude", {"cwd": str(t), "tool_name": "MultiEdit", "tool_input": {"file_path": ["notes.md"], "edits": "not-a-list"}}),
+            ("claude", {"cwd": str(t), "tool_name": "MultiEdit", "tool_input": {"file_path": "notes.md", "edits": [None, 123, {"old_string": 1, "new_string": None}]}}),
+            ("codex", {"cwd": str(t), "tool_name": "apply_patch", "tool_input": {"patch": [1, 2], "input": None}}),
+            ("codex", {"cwd": str(t), "tool_name": "apply_patch", "tool_input": 12345}),
+            ("antigravity", {"cwd": str(t), "conversationId": "ag-w", "toolCall": {"name": "edit_file", "args": {"Path": ["notes.md"], "Edits": [123, None]}}}),
+            ("antigravity", {"cwd": str(t), "conversationId": "ag-w", "toolCall": {"name": "multi_replace_file_content", "args": {"TargetFile": None, "ReplacementChunks": "bad"}}}),
+        ]
+        for client, payload in weird_payloads:
+            with self.subTest(weird_client=client, payload=payload):
+                code, out = hooks_mod.handle_pre_tool_use(payload, client=client)
+                self.assert_allowed_out(code, out, client, label=str(payload))
+
+        # Valid protected target alongside malformed sibling items in MultiEdit STILL denies!
+        code_mix, out_mix = self.run_file_tool(
+            "MultiEdit",
+            {"file_path": 123, "edits": [None, 456, {"file_path": "CHARTER.md", "old_string": "a", "new_string": "b"}]},
+            t, client="claude",
+        )
+        self.assert_denied_out(code_mix, out_mix, "claude", label="MultiEdit mixed valid+bad", substr="CHARTER.md")
+
+        # NotebookEdit on CHARTER.md & escaping path MUST deny!
+        code_nb1, out_nb1 = self.run_file_tool("NotebookEdit", {"notebook_path": "CHARTER.md", "new_source": "x"}, t, client="claude")
+        self.assert_denied_out(code_nb1, out_nb1, "claude", label="NotebookEdit CHARTER.md", substr="CHARTER.md")
+        code_nb2, out_nb2 = self.run_file_tool("NotebookEdit", {"notebook_path": "../escape.ipynb", "new_source": "x"}, t, client="claude")
+        self.assert_denied_out(code_nb2, out_nb2, "claude", label="NotebookEdit escape", substr="escapes thread root")
+
+        # Nested scratch directory (`tmp/scratch`) is honored during stepback!
+        t_nest = self.make_thread(
+            "t_nest_scratch",
+            config_text="[cycle]\nstep_back_every = 2\n[resources]\nscratch = \"tmp/scratch\"\ndisk_clean_at = 101\ndisk_stop_at = 101\n",
+        )
+        (t_nest / "tmp" / "scratch").mkdir(parents=True, exist_ok=True)
+        self.set_state(t_nest)
+        self.ok("done", "--home", str(t_nest), "principle", "Cycle 1 before stepback with nested scratch.")
+        code_ns, out_ns = self.run_file_tool("Write", {"file_path": "tmp/scratch/probe.py", "content": "x = 1\n"}, t_nest, client="claude")
+        self.assert_allowed_out(code_ns, out_ns, "claude", label="nested scratch Write")
+
+
 if __name__ == "__main__":
     unittest.main()
