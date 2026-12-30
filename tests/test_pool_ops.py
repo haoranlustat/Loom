@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import csv
+import fcntl
 import io
 import json
 import math
@@ -3916,6 +3917,472 @@ class TestUpGpuMixAndWatchNonTty(LoomOpsTestBase):
 
         pool_stop = pool_mod.GpuPool(["0"], self.env_dir / "p08_pool")
         self.assertIsNone(pool_stop.acquire(1, {"thread": "t_watch_clean"}, stop_check=lambda: True))
+
+
+class TestV128OpsAndInstallHardening(LoomOpsTestBase):
+    def _run_install(self, *args: str, env_override: dict[str, str] | None = None, cwd: Path | None = None):
+        env = dict(os.environ)
+        env["HOME"] = str(self.fake_home)
+        if env_override:
+            env.update(env_override)
+        return subprocess.run(
+            ["bash", str(INSTALL_SH), *args],
+            cwd=str(cwd or REPO_ROOT), env=env, capture_output=True, text=True,
+        )
+
+    def test_answer_fifo_dir_nul_ctrl_fences_and_done_lock(self):
+        os.environ["LOOM_NOW"] = "2026-12-30T15:00:00Z"
+        t = self.make_thread("t_ans_v128")
+
+        # 1. NUL and ASCII control chars rejected in both message and --next.
+        for bad in ("ok\x00bad", "ok\x1b[31mred", "bell\x07", "del\x7f"):
+            rc, _, err = self.run_loom("answer", "--home", str(t), bad)
+            self.assertEqual(rc, 2, f"message={bad!r}: {err}")
+            self.assertIn("control characters", err)
+            rc2, _, err2 = self.run_loom("answer", "--home", str(t), "--next", bad, "Valid answer.")
+            self.assertEqual(rc2, 2, f"--next={bad!r}: {err2}")
+            self.assertIn("control characters", err2)
+
+        # 2. CommonMark fenced code blocks containing `## Waiting on the researcher` / `## Next` stay intact!
+        fenced_state = (
+            "# State\n\n"
+            "## Notes\n"
+            "```markdown\n"
+            "## Waiting on the researcher\n"
+            "DO_NOT_TOUCH_BACKTICK_FENCE\n"
+            "## Next\n"
+            "FAKE_NEXT_IN_FENCE\n"
+            "```\n\n"
+            "~~~markdown\n"
+            "## Big picture\n"
+            "DO_NOT_TOUCH_TILDE_FENCE\n"
+            "~~~\n\n"
+            "## Big picture\n"
+            "Real big picture.\n\n"
+            "## Next\n"
+            "Real next step.\n\n"
+            "## Waiting on the researcher\n"
+            "Real question?\n"
+        )
+        (t / "STATE.md").write_text(fenced_state, encoding="utf-8")
+        self.ok("done", "--home", str(t), "waiting", "Blocked on real question.")
+
+        # Fence injection in --next (` ```python ` / `~~~sh`) is neutralized with `- `.
+        self.ok("answer", "--home", str(t), "--next", "```python\nrun()", "Approved lr=1e-4.")
+        updated = (t / "STATE.md").read_text(encoding="utf-8")
+        self.assertIn("DO_NOT_TOUCH_BACKTICK_FENCE", updated)
+        self.assertIn("FAKE_NEXT_IN_FENCE", updated)
+        self.assertIn("DO_NOT_TOUCH_TILDE_FENCE", updated)
+        secs = loom.sections(updated)
+        self.assertEqual(secs["waiting on the researcher"], "Nothing.")
+        self.assertTrue(secs["next"].startswith("- ```python"))
+        self.assertIn("Approved lr=1e-4.", secs["big picture"])
+        self.assertFalse(loom.is_thread_waiting(loom.Thread(str(t))))
+
+        self.ok("answer", "--home", str(t), "--next", "~~~sh\nrun()", "Second decision.")
+        secs_tilde = loom.sections((t / "STATE.md").read_text(encoding="utf-8"))
+        self.assertEqual(secs_tilde["waiting on the researcher"], "Nothing.")
+        self.assertTrue(secs_tilde["next"].startswith("- ~~~sh"))
+
+        # 3. Unclosed dangling fence in STATE.md (both in Big picture and custom section before missing standard
+        #    sections) is closed before appending decision / missing standard sections.
+        (t / "STATE.md").write_text("# State\n\n## Big picture\n```text\nunclosed snippet\n", encoding="utf-8")
+        self.ok("answer", "--home", str(t), "Recover unclosed fence.")
+        secs_unclosed = loom.sections((t / "STATE.md").read_text(encoding="utf-8"))
+        self.assertIn("Recover unclosed fence.", secs_unclosed["big picture"])
+        self.assertIn("Recover unclosed fence.", secs_unclosed["next"])
+        self.assertEqual(secs_unclosed["waiting on the researcher"], "Nothing.")
+
+        (t / "STATE.md").write_text("# State\n\n## Notes\n```text\nunclosed custom note\n", encoding="utf-8")
+        self.ok("answer", "--home", str(t), "Recover custom unclosed fence.")
+        secs_custom_unclosed = loom.sections((t / "STATE.md").read_text(encoding="utf-8"))
+        self.assertIn("Recover custom unclosed fence.", secs_custom_unclosed["big picture"])
+        self.assertIn("Recover custom unclosed fence.", secs_custom_unclosed["next"])
+        self.assertEqual(secs_custom_unclosed["waiting on the researcher"], "Nothing.")
+
+        # 3b. Hash collision while-loop: when both `X` and `X (answered)` are in forbidden_hashes, appends `(<date>-2)`.
+        t_col = self.make_thread("t_ans_collision")
+        self.set_state(t_col, big="Col.", next_step="Step X", asks="Pending?")
+        loom.append_jsonl(t_col / ".loom" / "cycles.jsonl", {
+            "n": 1, "ts": "2026-12-30T14:59:00Z", "kind": "waiting", "note": "Waiting on X.",
+            "disk": 40, "next": loom._ops._next_step_hash("Step X (answered)", loom),
+        })
+        self.ok("answer", "--home", str(t_col), "--next", "Step X", "Go forward.")
+        secs_col = loom.sections((t_col / "STATE.md").read_text(encoding="utf-8"))
+        self.assertEqual(secs_col["next"], "Step X (answered) (2026-12-30-2)")
+
+        # 4. FIFO, directory, and NUL-byte STATE.md are refused pre-lock (even if ThreadLock is held for NUL).
+        for kind, maker, expected in (
+            ("fifo", lambda p: os.mkfifo(p), "regular file"),
+            ("dir", lambda p: p.mkdir(), "regular file"),
+            ("nul", lambda p: p.write_bytes(b"## Big picture\nbin\x00data\n"), "STATE.md could not be read: contains NUL bytes"),
+        ):
+            with self.subTest(state_kind=kind):
+                sp = t / "STATE.md"
+                if sp.is_dir() and not sp.is_symlink():
+                    sp.rmdir()
+                else:
+                    sp.unlink(missing_ok=True)
+                maker(sp)
+                held = loom.ThreadLock(loom.Thread(str(t))) if kind == "nul" else None
+                if held is not None:
+                    held.acquire({"pid": os.getpid(), "agent": "claude"})
+                try:
+                    t0 = time.monotonic()
+                    rc, _, err = self.run_loom("answer", "--home", str(t), "Proceed cleanly.")
+                    self.assertEqual(rc, 2, err)
+                    self.assertIn(expected, err)
+                    self.assertLess(time.monotonic() - t0, 2.0)
+                finally:
+                    if held is not None:
+                        held.release()
+                if sp.is_dir() and not sp.is_symlink():
+                    sp.rmdir()
+                else:
+                    sp.unlink()
+
+        # 5. cmd_answer serializes on .loom/done.lock (strictly ThreadLock -> done.lock).
+        self.set_state(t, big="Ready.", next_step="Step 1.", asks="Pending?")
+        lock_acquired = threading.Event()
+        release_lock = threading.Event()
+        answer_done = threading.Event()
+
+        def _hold_done_lock():
+            with pool_mod._exclusive_lock(t / ".loom" / "done.lock"):
+                lock_acquired.set()
+                release_lock.wait(timeout=5.0)
+
+        holder = threading.Thread(target=_hold_done_lock)
+        holder.start()
+        self.assertTrue(lock_acquired.wait(timeout=2.0))
+        res_box: list[tuple[int, str, str]] = []
+
+        def _run_answer():
+            res_box.append(self.run_loom("answer", "--home", str(t), "Unblock after done.lock."))
+            answer_done.set()
+
+        worker = threading.Thread(target=_run_answer)
+        worker.start()
+        self.assertFalse(answer_done.wait(timeout=0.15), "cmd_answer should wait for .loom/done.lock")
+        release_lock.set()
+        worker.join(timeout=5.0)
+        holder.join(timeout=5.0)
+        self.assertEqual(len(res_box), 1)
+        self.assertEqual(res_box[0][0], 0, res_box[0][2])
+        self.assertIn("Unblock after done.lock.", (t / "STATE.md").read_text(encoding="utf-8"))
+
+    def test_history_symlink_fifo_corrupt_nan_and_gpu_zero(self):
+        t = self.make_thread("t_hist_v128")
+        ext = self.env_dir / "external_cycles.jsonl"
+        ext.write_text(json.dumps({"n": 1, "ts": "2026-12-30T00:00:00Z", "kind": "principle", "note": "SECRET_EXT"}) + "\n", encoding="utf-8")
+
+        cyc = t / ".loom" / "cycles.jsonl"
+        # Symlink, FIFO, directory, corrupt JSON, non-UTF-8, NUL, and non-standard NaN are all refused cleanly.
+        for kind, maker, expected in (
+            ("symlink", lambda p: p.symlink_to(ext), "symlink"),
+            ("fifo", lambda p: os.mkfifo(p), "regular file"),
+            ("dir", lambda p: p.mkdir(), "regular file"),
+            ("bad_json", lambda p: p.write_text("{broken\n", encoding="utf-8"), "corrupted"),
+            ("bad_utf8", lambda p: p.write_bytes(b"\xff\xfe\n"), "corrupted"),
+            ("nul", lambda p: p.write_bytes(b'{"n":1}\x00\n'), "corrupted"),
+            ("nan", lambda p: p.write_text('{"n": 1, "duration_s": NaN}\n', encoding="utf-8"), "corrupted"),
+        ):
+            with self.subTest(cycles_kind=kind):
+                if cyc.is_dir() and not cyc.is_symlink():
+                    cyc.rmdir()
+                else:
+                    cyc.unlink(missing_ok=True)
+                maker(cyc)
+                t0 = time.monotonic()
+                rc, out, err = self.run_loom("history", "--home", str(t))
+                self.assertEqual(rc, 2, out + err)
+                self.assertIn(expected, err)
+                self.assertNotIn("SECRET_EXT", out + err)
+                self.assertNotIn("Traceback", out + err)
+                self.assertLess(time.monotonic() - t0, 2.0)
+                if cyc.is_dir() and not cyc.is_symlink():
+                    cyc.rmdir()
+                else:
+                    cyc.unlink()
+
+        # Falsy integer gpu=0, n=None, n=0, gpu="none", and multiline note render cleanly in text and valid JSON.
+        cyc.write_text(
+            "\n".join([
+                json.dumps({
+                    "n": None, "ts": "2026-12-30T01:00:00Z", "kind": "principle",
+                    "gpu": 0, "duration_s": 5.0, "note": "Line one\nLine two",
+                }),
+                json.dumps({
+                    "n": 0, "ts": "2026-12-30T01:01:00Z", "kind": "detail",
+                    "gpu": "none", "note": "Zero index none gpu.",
+                }),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        out_txt = self.ok("history", "--home", str(t))
+        lines_h = [ln for ln in out_txt.splitlines() if ln.strip()]
+        self.assertEqual(len(lines_h), 2)
+        self.assertIn("c?", lines_h[0])
+        self.assertNotIn("cNone", lines_h[0])
+        self.assertIn("gpu:0", lines_h[0])
+        self.assertIn("Line one Line two", lines_h[0])
+        self.assertTrue(lines_h[1].startswith("c0  "), lines_h[1])
+        self.assertNotIn("gpu:none", lines_h[1])
+        parsed = json.loads(self.ok("history", "--home", str(t), "--json"))
+        self.assertEqual(len(parsed), 2)
+        self.assertEqual(parsed[0]["gpu"], 0)
+        self.assertEqual(parsed[1]["n"], 0)
+
+    def test_report_fifo_binary_symlink_csv_escaping_and_gpu_zero(self):
+        pf = self.root / "pf_v128"
+        pf.mkdir()
+        t_good = self.make_thread("t_good", parent=pf)
+        loom.append_jsonl(t_good / ".loom" / "cycles.jsonl", {
+            "n": 1, "ts": "2026-12-30T01:00:00Z", "kind": "principle",
+            "agent": "claude\nagent", "duration_s": 12.0, "gpu": 0,
+            "note": "Ran GPU 0 baseline.", "disk": 40, "next": "n1",
+        })
+        (t_good / ".loom" / "last_run.json").write_text(
+            json.dumps({
+                "ts": "2026-12-30T01:01:00Z", "exit_code": 1,
+                "reason": 'err, "quoted"\nsecond line', "last_cycle_n": 1,
+            }) + "\n",
+            encoding="utf-8",
+        )
+        t_comma = self.make_thread("t,comma", parent=pf)
+        t_fifo_state = self.make_thread("t_fifo_state", parent=pf)
+        (t_fifo_state / "STATE.md").unlink()
+        os.mkfifo(t_fifo_state / "STATE.md")
+
+        t_fifo_charter = self.make_thread("t_fifo_charter", parent=pf)
+        (t_fifo_charter / "CHARTER.md").unlink()
+        os.mkfifo(t_fifo_charter / "CHARTER.md")
+
+        t_dang = self.make_thread("t_dangling_charter", parent=pf)
+        (t_dang / "CHARTER.md").unlink()
+        (t_dang / "CHARTER.md").symlink_to(self.env_dir / "nonexistent_charter.md")
+
+        t_bin = self.make_thread("t_bin_charter", parent=pf)
+        (t_bin / "CHARTER.md").write_bytes(b"\xff\xfe\x00binary")
+
+        t_nul = self.make_thread("t_nul_state", parent=pf)
+        (t_nul / "STATE.md").write_bytes(b"## Big picture\n\x00nul\n")
+
+        t_sym_cyc = self.make_thread("t_sym_cycles", parent=pf)
+        (t_sym_cyc / ".loom" / "cycles.jsonl").symlink_to(t_good / ".loom" / "cycles.jsonl")
+
+        # Symlinked subdirectory inside portfolio is skipped (not duplicated).
+        (pf / "link_to_good").symlink_to(t_good)
+
+        t0 = time.monotonic()
+        rc_j, out_j, err_j = self.run_loom("report", str(pf), "--json")
+        self.assertEqual(rc_j, 1, err_j)
+        self.assertLess(time.monotonic() - t0, 3.0)
+        data = json.loads(out_j)
+        by_name = {r["thread"]: r for r in data["threads"]}
+        self.assertNotIn("link_to_good", by_name)
+        self.assertEqual(by_name["t_good"]["total_gpu_seconds"], 12.0)
+        self.assertEqual(by_name["t_good"]["agents"], ["claude agent"])
+        self.assertEqual(by_name["t_good"]["last_stop_reason"], 'err, "quoted"\nsecond line')
+        self.assertEqual(by_name["t,comma"]["status"], "idle")
+        self.assertEqual(by_name["t_fifo_state"]["status"], "idle")
+        for bad_name in ("t_fifo_charter", "t_dangling_charter", "t_bin_charter", "t_nul_state", "t_sym_cycles"):
+            self.assertEqual(by_name[bad_name]["status"], "error", f"{bad_name}: {by_name[bad_name]}")
+
+        # CSV RFC 4180 escaping round-trips commas, quotes, and embedded newlines cleanly.
+        rc_c, out_c, err_c = self.run_loom("report", str(pf), "--csv")
+        self.assertEqual(rc_c, 1, err_c)
+        parsed_csv = list(csv.DictReader(io.StringIO(out_c)))
+        self.assertEqual(len(parsed_csv), len(data["threads"]))
+        csv_by_name = {r["thread"]: r for r in parsed_csv}
+        self.assertIn("t,comma", csv_by_name)
+        self.assertEqual(csv_by_name["t_good"]["last_stop_reason"], 'err, "quoted"\nsecond line')
+        self.assertEqual(loom._ops._concrete_gpu_count(0, loom), 1)
+
+        # Rollback resets work_nexts oscillation tracking in _collect_thread_metrics.
+        t_rb_osc = self.make_thread("t_rb_osc", parent=pf)
+        for rec in (
+            {"n": 1, "ts": "2026-12-30T02:00:00Z", "kind": "principle", "next": "hashA", "note": "A1"},
+            {"n": 2, "ts": "2026-12-30T02:01:00Z", "kind": "rollback", "rollback_to": 1, "next": "hashA", "note": "RB"},
+            {"n": 3, "ts": "2026-12-30T02:02:00Z", "kind": "principle", "next": "hashA", "note": "A2"},
+        ):
+            loom.append_jsonl(t_rb_osc / ".loom" / "cycles.jsonl", rec)
+        rep_rb = json.loads(self.ok("report", str(t_rb_osc), "--json"))
+        self.assertEqual(rep_rb["threads"][0]["oscillations"], 0)
+
+        # `loom doctor --home` on FIFO or dangling-symlink CHARTER.md fails thread_config (never silently skips).
+        for bad_dir in (t_fifo_charter, t_dang):
+            rc_doc, out_doc, _ = self.run_loom("doctor", "--home", str(bad_dir), "--json")
+            self.assertEqual(rc_doc, 1, out_doc)
+            doc = json.loads(out_doc)
+            self.assertFalse(doc["ok"])
+            self.assertEqual({c["name"]: c for c in doc["checks"]}["thread_config"]["status"], "fail")
+
+    def test_rollback_fifo_at_restore_path_never_deadlocks(self):
+        repo = self.root / "rb_fifo_repo"
+        repo.mkdir()
+        self.init_git_repo(repo)
+        auto_cfg = "[cycle]\nauto_commit = true\n" + self.limits
+        t = self.make_thread("t_rb_fifo", parent=repo, config_text=auto_cfg)
+
+        (t / "model.py").write_text("v = 1\n", encoding="utf-8")
+        self.set_state(t, next_step="Step 2.")
+        self.ok("done", "--home", str(t), "principle", "Committed baseline model.py.")
+
+        (t / "model.py").unlink()
+        os.mkfifo(t / "model.py")
+
+        t0 = time.monotonic()
+        dry = self.ok("rollback", "--home", str(t), "1", "--dry-run")
+        self.assertLess(time.monotonic() - t0, 2.0)
+        self.assertIn("model.py", dry)
+
+        t1 = time.monotonic()
+        rb = self.ok("rollback", "--home", str(t), "1")
+        self.assertLess(time.monotonic() - t1, 2.0)
+        self.assertIn("restored 1", rb)
+        self.assertTrue((t / "model.py").is_file())
+        self.assertEqual((t / "model.py").read_text(encoding="utf-8"), "v = 1\n")
+
+        # Direct _validate_restore_symlink checks: empty/NUL targets and resolved protected target via in-tree symlink.
+        t_res = t.resolve()
+        sealed_low = {"charter.md", "loom.toml"}
+        for bad_link in ("", "a\x00b"):
+            with self.assertRaises(loom._ops.OpsError) as cm_bad:
+                loom._ops._validate_restore_symlink("link", bad_link, t_res / "link", t_res, sealed_low, set(), False)
+            self.assertIn("invalid symlink", str(cm_bad.exception))
+        (t / "sub_dot").symlink_to(".")
+        try:
+            with self.assertRaises(loom._ops.OpsError) as cm_prot:
+                loom._ops._validate_restore_symlink(
+                    "link", "sub_dot/CHARTER.md", t_res / "link", t_res, sealed_low, set(), False,
+                )
+            self.assertIn("protected file", str(cm_prot.exception))
+        finally:
+            (t / "sub_dot").unlink()
+
+        # Pool primitive guards: _probe_lock/_read_json nofollow, _valid_gpu_id regex, _finite_nonneg bool, empty acquire_static.
+        pdir = self.env_dir / "pool_v128_guards"
+        pdir.mkdir()
+        ext_lock = self.env_dir / "ext_held.lock"
+        ext_lock.write_text('{"pid": 123}\n', encoding="utf-8")
+        sym_lock = pdir / "gpu-0.lock"
+        sym_lock.symlink_to(ext_lock)
+        with ext_lock.open("r+", encoding="utf-8") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                self.assertIsNotNone(pool_mod._probe_lock(ext_lock, {"pid": "?"}))
+                self.assertIsNone(pool_mod._probe_lock(sym_lock, {"pid": "?"}))
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        self.assertEqual(pool_mod._read_json(ext_lock), {"pid": 123})
+        self.assertEqual(pool_mod._read_json(sym_lock), {})
+        self.assertFalse(pool_mod._valid_gpu_id("0;rm"))
+        self.assertFalse(pool_mod._valid_gpu_id("gpu 0"))
+        self.assertTrue(pool_mod._valid_gpu_id("GPU-0_a:1.0"))
+        self.assertEqual(pool_mod._finite_nonneg(True), 0.0)
+        self.assertEqual(pool_mod._finite_nonneg(False), 0.0)
+        with self.assertRaises(pool_mod.PoolError):
+            pool_mod.acquire_static("", pdir, {})
+
+    def test_install_sh_v128_flags_symlinks_spaces_ordering_and_missing_python(self):
+        # 1. --help / -h exits 0 with usage; 0 agents or `--hooks` alone exits non-zero with usage.
+        for hflag in ("-h", "--help"):
+            res_h = self._run_install(hflag)
+            self.assertEqual(res_h.returncode, 0, res_h.stderr)
+            self.assertIn("usage:", res_h.stdout)
+        for empty_args in ((), ("--hooks",)):
+            res_e = self._run_install(*empty_args)
+            self.assertNotEqual(res_e.returncode, 0)
+            self.assertIn("usage:", res_e.stderr)
+        self.assertFalse((self.fake_home / ".claude").exists())
+
+        # 2. Unknown flags starting with '-' report "unknown option" (not "unknown agent") before mutating disk.
+        for bad_opt in ("--bogus", "-x", "--bogus/dir"):
+            res_opt = self._run_install("claude", bad_opt)
+            self.assertNotEqual(res_opt.returncode, 0)
+            self.assertIn("unknown option", res_opt.stderr)
+            self.assertNotIn("unknown agent", res_opt.stderr)
+        self.assertFalse((self.fake_home / ".claude").exists())
+
+        # 3. Pre-validation prevents partial install on invalid later agent, and unset HOME prints clean single error.
+        res_partial = self._run_install("claude", "not_an_agent")
+        self.assertNotEqual(res_partial.returncode, 0)
+        self.assertIn("unknown agent", res_partial.stderr)
+        self.assertFalse((self.fake_home / ".claude").exists())
+
+        res_nohome = self._run_install("claude", env_override={"HOME": ""})
+        self.assertNotEqual(res_nohome.returncode, 0)
+        self.assertIn("HOME must be set", res_nohome.stderr)
+        self.assertNotIn("unknown agent", res_nohome.stderr)
+
+        # 4. Missing python3 with --hooks fails cleanly up front BEFORE installing files.
+        no_py_bin = self.env_dir / "no_py_bin"
+        no_py_bin.mkdir()
+        for tool in ("bash", "dirname", "mkdir", "chmod", "cp", "find", "rm", "mv", "mktemp"):
+            found = shutil.which(tool)
+            if found:
+                (no_py_bin / tool).symlink_to(found)
+        res_nopy = self._run_install("claude", "--hooks", env_override={"PATH": str(no_py_bin)})
+        self.assertNotEqual(res_nopy.returncode, 0)
+        self.assertIn("python3 not found", res_nopy.stderr)
+        self.assertFalse((self.fake_home / ".claude" / "skills" / "loom").exists())
+
+        # Without --hooks, custom install succeeds even without python3 in PATH.
+        spaced_dir = self.env_dir / "my custom skills dir"
+        res_space = self._run_install(str(spaced_dir), env_override={"PATH": str(no_py_bin)})
+        self.assertEqual(res_space.returncode, 0, res_space.stderr)
+        self.assertTrue((spaced_dir / "loom" / "scripts" / "loom.py").is_file())
+
+        # 5. --hooks before agent name (`--hooks claude`) installs both skill and hooks cleanly.
+        res_order = self._run_install("--hooks", "claude")
+        self.assertEqual(res_order.returncode, 0, res_order.stderr)
+        self.assertTrue((self.fake_home / ".claude" / "skills" / "loom" / "scripts" / "loom.py").is_file())
+        self.assertTrue((self.fake_home / ".claude" / "settings.json").is_file())
+
+        # 6. Symlinked $target (valid or dangling), non-dir $target, dangling symlink $dir, and file $dir are refused.
+        outside_keep = self.env_dir / "outside_keep"
+        outside_keep.mkdir()
+        (outside_keep / "important.txt").write_text("KEEP\n", encoding="utf-8")
+
+        sym_parent = self.env_dir / "sym_target_parent"
+        sym_parent.mkdir()
+        (sym_parent / "loom").symlink_to(outside_keep)
+        res_sym_t = self._run_install(str(sym_parent))
+        self.assertNotEqual(res_sym_t.returncode, 0)
+        self.assertIn("symlink install target", res_sym_t.stderr)
+        self.assertEqual((outside_keep / "important.txt").read_text(encoding="utf-8"), "KEEP\n")
+
+        (sym_parent / "loom").unlink()
+        (sym_parent / "loom").symlink_to(self.env_dir / "dangling_target")
+        res_dang_t = self._run_install(str(sym_parent))
+        self.assertNotEqual(res_dang_t.returncode, 0)
+        self.assertIn("symlink install target", res_dang_t.stderr)
+
+        (sym_parent / "loom").unlink()
+        (sym_parent / "loom").write_text("not a dir\n", encoding="utf-8")
+        res_file_t = self._run_install(str(sym_parent))
+        self.assertNotEqual(res_file_t.returncode, 0)
+        self.assertIn("non-directory install target", res_file_t.stderr)
+
+        dang_dir = self.env_dir / "dangling_install_dir"
+        dang_dir.symlink_to(self.env_dir / "missing_install_dest")
+        res_dang_d = self._run_install(str(dang_dir))
+        self.assertNotEqual(res_dang_d.returncode, 0)
+        self.assertIn("dangling symlink", res_dang_d.stderr)
+
+        file_dir = self.env_dir / "regular_file_as_dir"
+        file_dir.write_text("x\n", encoding="utf-8")
+        res_file_d = self._run_install(str(file_dir))
+        self.assertNotEqual(res_file_d.returncode, 0)
+        self.assertIn("not a directory", res_file_d.stderr)
+
+        # 7. `--` terminates options so a dash-prefixed relative path works cleanly.
+        dash_base = self.env_dir / "dash_base"
+        dash_base.mkdir()
+        res_dash = self._run_install("--", "-weird/skills", cwd=dash_base)
+        self.assertEqual(res_dash.returncode, 0, res_dash.stderr)
+        self.assertTrue((dash_base / "-weird" / "skills" / "loom" / "scripts" / "loom.py").is_file())
 
 
 if __name__ == "__main__":

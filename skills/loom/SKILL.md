@@ -131,24 +131,25 @@ When a provider hits a rate limit or quota error, Loom records an atomic cooldow
 fallback:
 
 ```bash
-loom run --agent sonnet@claude,codex,deepseek --stepback-agent opus@claude
+loom run --agent sonnet@claude,codex,deepseek --stepback-agent opus@claude --cleanup-agent deepseek
 ```
 
 To run many threads without interference, each thread acquires an exclusive lock
 (`.loom/run.lock`), isolates its own `scratch/` (with optional `thread_gb` disk limit),
-and can either pin a GPU (`--gpu 0`) or lease free GPU(s) per work cycle from a shared
-OS-`flock` pool (`--gpu pool`, `--gpu pool:2`, `--gpu auto`, `--gpu-pool 0,1,2,3`):
+and can either pin a GPU (`--gpu 0`, `--gpu none`) or lease free GPU(s) per work cycle
+from a shared OS-`flock` pool (`--gpu pool`, `--gpu pool:2`, `--gpu auto`, `--gpu-pool 0,1,2,3`,
+`--gpu-wait S`):
 
 ```bash
-loom up ~/research --agent claude,codex,deepseek --gpu-pool 0,1,2,3
-loom watch ~/research            # live threads, GPU leases, cooldowns (--once / --json)
+loom up ~/research --agent claude,codex,deepseek --gpu-pool 0,1,2,3  # --max-parallel K, --dry-run, or -- <cmd>
+loom watch ~/research            # live threads, GPU leases, cooldowns (--interval 2 / --once / --json)
 loom stop ~/research             # clean stop after current cycle (--force for SIGTERM)
 ```
 
 For interactive Claude Code, Codex, or Antigravity sessions, install native
-`PreToolUse` and `Stop` hooks so workspace containment, sealed files (including
-shell, patch, and destructive `git` commands), and cycle-closure reminders are
-enforced live:
+`PreToolUse` and `Stop` hooks (plus `SessionStart` for Codex) so workspace containment,
+sealed files (including shell, patch, and destructive `git` commands), and cycle-closure
+reminders are enforced live (`loom hooks show|status|uninstall`, optional `--settings FILE`):
 
 ```bash
 loom hooks install                        # Claude Code (.claude/settings.json, or --scope user)
@@ -156,10 +157,12 @@ loom hooks install --client codex         # OpenAI Codex CLI (.codex/hooks.json,
 loom hooks install --client antigravity   # Antigravity (.agents/hooks.json, or --scope user)
 ```
 
-`loom run` stops after `--max-cycles` (default 20), `--hours`, or per-cycle `--timeout`,
-when the thread is `finished` or `waiting`, when the disk reaches its stop mark, when
-`loom stop` writes `.loom/STOP`, or when the agent ends three times without closing a
-cycle (with an automatic nudge on retry).
+`loom run` stops after `--max-cycles` (default 20) or `--hours` (with `--pause` default
+5s, `--bg` for background `.loom/run.log`, and per-cycle attempt `--timeout` defaulting
+to `cycle.timeout_seconds` = 1800s from `loom.toml`, 0 = unlimited), when the thread is
+`finished` or `waiting`, when the disk reaches its stop mark, when `loom stop` writes
+`.loom/STOP`, or when the agent ends three times without closing a cycle (with an
+automatic nudge on retry).
 
 `loom threads FOLDER` prints a few lines per thread: live running status, the goal,
 the last cycle, the next step, what it is asking the researcher, GPU conflicts, and
@@ -169,8 +172,8 @@ For operational recovery, unblocking waiting threads, metrics, and environment c
 
 ```bash
 loom answer "Use lr=1e-4"        # record decision in STATE.md and unblock waiting thread (--next STEP)
-loom history --last 20           # chronological cycle timeline (alias: loom log; --json)
+loom history --last 20           # chronological cycle timeline (alias: loom log; 0 = all; --json)
 loom rollback 3 --dry-run        # preview or execute thread-scoped restore to cycle 3
-loom report ~/research --json    # portfolio metrics table, JSON, or CSV
-loom doctor                      # check Python, git, GPUs, agents, hooks, and thread health
+loom report ~/research --json    # portfolio metrics table, --json, or --csv
+loom doctor                      # check Python, git, GPUs, agents, hooks, and thread health (--json)
 ```

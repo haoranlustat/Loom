@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import contextlib
 import datetime as _dt
+import errno
 import fcntl
 import json
 import math
 import os
 import random
 import re
+import stat
 import threading
 import time
 from dataclasses import dataclass, field
@@ -152,6 +154,45 @@ def _finite_nonneg(val) -> float:
     return num if math.isfinite(num) and num >= 0.0 else 0.0
 
 
+def _open_regular_read(path: Path, *, nofollow: bool = True):
+    """Open an existing regular file non-blockingly and verify S_ISREG via fstat.
+
+    Returns `(file_obj, stat_result, err_kind)` where `err_kind` is None on success
+    or one of `'missing'`, `'symlink'`, `'nonregular'`.
+    """
+    flags = (
+        os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+        | (getattr(os, "O_NOFOLLOW", 0) if nofollow else 0)
+    )
+    try:
+        fd = os.open(str(path), flags)
+    except FileNotFoundError:
+        return None, None, "missing"
+    except IsADirectoryError:
+        return None, None, "nonregular"
+    except OSError as exc:
+        if nofollow and exc.errno == errno.ELOOP:
+            return None, None, "symlink"
+        if exc.errno == errno.ENOTDIR:
+            return None, None, "missing"
+        if exc.errno == errno.ENXIO:
+            return None, None, "nonregular"
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            os.close(fd)
+            return None, None, "nonregular"
+        os.set_inheritable(fd, False)
+        return os.fdopen(fd, "rb"), st, None
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
 def _open_lockfile(path: Path):
     path.parent.mkdir(parents=True, exist_ok=True)
     flags = (
@@ -183,18 +224,11 @@ def _exclusive_lock(path: Path):
 
 def _probe_lock(path: Path, fallback: dict) -> dict | None:
     """Return holder JSON if `path` is currently exclusively locked, else None."""
-    read_flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
-        if path.is_symlink() or not path.is_file():
-            return None
-        fd = os.open(str(path), read_flags)
-        try:
-            os.set_inheritable(fd, False)
-            handle = os.fdopen(fd, "r", encoding="utf-8")
-        except BaseException:
-            os.close(fd)
-            raise
+        handle, _st, kind = _open_regular_read(path, nofollow=True)
     except OSError:
+        return None
+    if kind is not None or handle is None:
         return None
     try:
         fcntl.flock(handle.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
@@ -248,7 +282,11 @@ def _atomic_write_json(path: Path, data: dict) -> None:
 
 def _read_json(path: Path) -> dict:
     try:
-        text = path.read_text(encoding="utf-8-sig").strip()
+        fh, _st, kind = _open_regular_read(path, nofollow=True)
+        if kind is not None or fh is None:
+            return {}
+        with fh:
+            text = fh.read().decode("utf-8-sig").strip()
         if not text:
             return {}
         try:

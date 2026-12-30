@@ -15,6 +15,7 @@ import io
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -3284,6 +3285,55 @@ class TestV126HooksInstallUpgradeContainment(HooksTestBase):
         self.assertIn("symlink", out_hi.lower())
         with self.assertRaises(hooks_mod.HookError):
             hooks_mod._validate_settings_path(t_inlink / "bad\x00settings.json", scope_root=t_inlink)
+
+        # 6. PreToolUse protects thread root on delete_file/move_file/rename_file, and shell tool running
+        #    with cwd in a sealed child thread inside an unsealed parent denies editing child's CHARTER.md.
+        for root_tool, t_in in (
+            ("delete_file", {"path": str(t)}),
+            ("move_file", {"path": str(t), "destination": str(t / "moved")}),
+            ("rename_file", {"path": str(t), "new_path": str(t / "renamed")}),
+        ):
+            rc_rt, out_rt = self.run_file_tool(root_tool, t_in, t, client="claude")
+            self.assert_denied_out(rc_rt, out_rt, "claude", label=f"{root_tool} on thread root")
+
+        parent_unsealed = self.make_thread("t_parent_unsealed_v128", seal=False)
+        child_sealed = self.make_thread(
+            "t_parent_unsealed_v128/child_sealed",
+            config_text="[cycle]\nstep_back_every = 2\n[resources]\ndisk_clean_at = 101\ndisk_stop_at = 101\n",
+            seal=True,
+        )
+        (child_sealed / "STATE.md").write_text(
+            "# State\n\n## Big picture\nBaseline done.\n\n## Next\nStep back now.\n\n## Waiting on the researcher\nNothing.\n",
+            encoding="utf-8",
+        )
+        self.ok("done", "--home", str(child_sealed), "principle", "Completed cycle 1 so stepback is due.")
+        rc_sc, out_sc = hooks_mod.handle_pre_tool_use(
+            {
+                "cwd": str(parent_unsealed),
+                "tool_name": "Bash",
+                "tool_input": {"command": "echo hack >> CHARTER.md", "cwd": str(child_sealed)},
+            },
+            client="claude",
+        )
+        self.assert_denied_out(rc_sc, out_sc, "claude", substr="CHARTER.md", label="sealed child CHARTER inside unsealed parent")
+        rc_sb, out_sb = hooks_mod.handle_pre_tool_use(
+            {
+                "cwd": str(parent_unsealed),
+                "tool_name": "Bash",
+                "tool_input": {"command": "echo 'x = 1' > train.py", "cwd": str(child_sealed)},
+            },
+            client="claude",
+        )
+        self.assert_denied_out(rc_sb, out_sb, "claude", substr="step back", label="sealed child stepback inside unsealed parent")
+        rc_gr, out_gr = hooks_mod.handle_pre_tool_use(
+            {
+                "cwd": str(parent_unsealed),
+                "tool_name": "Bash",
+                "tool_input": {"command": f"git -C {shlex.quote(str(parent_unsealed))} reset --hard", "cwd": str(child_sealed)},
+            },
+            client="claude",
+        )
+        self.assert_denied_out(rc_gr, out_gr, "claude", substr="reset", label="sealed child git reset --hard inside unsealed parent")
 
 
 if __name__ == "__main__":

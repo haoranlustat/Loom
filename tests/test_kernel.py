@@ -10,6 +10,7 @@ auto-commit, strict TOML config validation, run loop, and version parity.
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
 import hashlib
 import importlib.util
@@ -3355,15 +3356,15 @@ class TestFormatDiffAndLiteralAutoCommit(LoomTestBase):
 
 
 class TestVersionCurrent(LoomTestBase):
-    def test_version_is_1_2_7_in_cli_and_plugin_manifest(self):
-        self.assertEqual(loom.__version__, "1.2.7")
+    def test_version_is_1_2_8_in_cli_and_plugin_manifest(self):
+        self.assertEqual(loom.__version__, "1.2.8")
         res = subprocess.run(
             [sys.executable, str(LOOM_SCRIPT), "--version"],
             capture_output=True, text=True, check=True,
         )
-        self.assertEqual(res.stdout.strip(), "loom 1.2.7")
+        self.assertEqual(res.stdout.strip(), "loom 1.2.8")
         plugin = json.loads((REPO_ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
-        self.assertEqual(plugin["version"], "1.2.7")
+        self.assertEqual(plugin["version"], "1.2.8")
 
 
 class TestBriefErgonomicsAndSharedPrimitives(LoomTestBase):
@@ -4672,6 +4673,206 @@ class TestStopSymlinkAndConfigAgentsHardening(LoomOpsTestBase):
         self.assertEqual(stop_p.read_text(encoding="utf-8"), "fresh stop\n")
         loom._clear_stale_stop(stop_p, (st_new.st_dev, st_new.st_ino, st_new.st_mtime_ns))
         self.assertFalse(stop_p.exists())
+
+
+class TestV128CoreSurfaceHardening(LoomOpsTestBase):
+    def test_status_threads_init_brief_check_symlink_fifo_and_nonregular_hardening(self):
+        # 1. `loom status` refuses regular-file/FIFO --home and never swallows symlink/FIFO CHARTER.md or .loom.
+        plain_file = self.root / "not_a_dir.txt"
+        plain_file.write_text("hi\n", encoding="utf-8")
+        rc_sf, _, err_sf = self.run_loom("status", "--home", str(plain_file))
+        self.assertEqual(rc_sf, 2, err_sf)
+        self.assertIn("not a directory", err_sf)
+
+        t_fifo_ch = self.make_thread("t_status_fifo_ch")
+        (t_fifo_ch / "CHARTER.md").unlink()
+        os.mkfifo(t_fifo_ch / "CHARTER.md")
+        rc_sch, _, err_sch = self.run_loom("status", "--home", str(t_fifo_ch))
+        self.assertEqual(rc_sch, 2, err_sch)
+        self.assertIn("regular file", err_sch)
+
+        t_dang_ch = self.make_thread("t_status_dang_ch")
+        (t_dang_ch / "CHARTER.md").unlink()
+        (t_dang_ch / "CHARTER.md").symlink_to(self.env_dir / "missing_ch.md")
+        rc_sd, _, err_sd = self.run_loom("status", "--home", str(t_dang_ch))
+        self.assertEqual(rc_sd, 2, err_sd)
+        self.assertIn("symlink", err_sd)
+
+        t_file_store = self.make_thread("t_file_store")
+        shutil.rmtree(t_file_store / ".loom")
+        (t_file_store / ".loom").write_text("not a dir\n", encoding="utf-8")
+        rc_st, _, err_st = self.run_loom("status", "--home", str(t_file_store))
+        self.assertEqual(rc_st, 2, err_st)
+        self.assertIn("directory", err_st)
+
+        # 2. `loom init` refuses symlinked root (valid & dangling) and stays atomic if STATE.md is a FIFO.
+        outside_init = self.env_dir / "outside_init_dir"
+        outside_init.mkdir()
+        link_init = self.root / "init_link_dir"
+        link_init.symlink_to(outside_init)
+        rc_li, _, err_li = self.run_loom("init", str(link_init))
+        self.assertEqual(rc_li, 2, err_li)
+        self.assertIn("symlink", err_li)
+        self.assertFalse((outside_init / "CHARTER.md").exists())
+
+        dang_init = self.root / "init_dang_link"
+        dang_target = self.env_dir / "never_create_me"
+        dang_init.symlink_to(dang_target)
+        rc_di, _, err_di = self.run_loom("init", str(dang_init))
+        self.assertEqual(rc_di, 2, err_di)
+        self.assertIn("symlink", err_di)
+        self.assertFalse(dang_target.exists())
+
+        atomic_dir = self.root / "init_atomic_fifo"
+        atomic_dir.mkdir()
+        os.mkfifo(atomic_dir / "STATE.md")
+        rc_ai, _, err_ai = self.run_loom("init", str(atomic_dir))
+        self.assertEqual(rc_ai, 2, err_ai)
+        self.assertIn("regular file", err_ai)
+        self.assertFalse((atomic_dir / "CHARTER.md").exists())
+        self.assertFalse((atomic_dir / "loom.toml").exists())
+        self.assertFalse((atomic_dir / ".loom").exists())
+
+        # 3. `loom check` & `loom brief` distinguish FIFO/dir STATE.md without blocking, and refuse
+        #    symlinked/FIFO seal.json, snapshot.json, cycles.jsonl, and NUL-byte text files.
+        t_chk = self.make_thread("t_chk_v128")
+        (t_chk / "STATE.md").unlink()
+        os.mkfifo(t_chk / "STATE.md")
+        t0 = time.monotonic()
+        rc_c, out_c, err_c = self.run_loom("check", "--home", str(t_chk))
+        self.assertEqual(rc_c, 1, out_c + err_c)
+        self.assertIn("STATE.md must be a regular file.", out_c)
+        self.assertLess(time.monotonic() - t0, 2.0)
+
+        t1 = time.monotonic()
+        brief_out = self.ok("brief", "--home", str(t_chk))
+        self.assertLess(time.monotonic() - t1, 2.0)
+        self.assertIn("STATE.md must be a regular file.", brief_out)
+        (t_chk / "STATE.md").unlink()
+        self.set_state(t_chk, big="Ok.", next_step="Next.", asks="Nothing.")
+
+        # Symlinked / FIFO seal.json & snapshot.json refused cleanly; symlinked / FIFO last_run.json safely ignored.
+        ext_json = self.env_dir / "ext_fake.json"
+        ext_json.write_text('{"sha": "00", "files": {}, "exit_code": 99}\n', encoding="utf-8")
+        for store_file in ("seal.json", "snapshot.json"):
+            sp = t_chk / ".loom" / store_file
+            orig = sp.read_bytes()
+            for kind, maker, expected in (
+                ("symlink", lambda p: p.symlink_to(ext_json), "symlink"),
+                ("fifo", lambda p: os.mkfifo(p), "regular file"),
+            ):
+                sp.unlink(missing_ok=True)
+                maker(sp)
+                with self.assertRaises(loom.LoomError) as cm:
+                    if store_file == "seal.json":
+                        loom.Thread(str(t_chk)).seal()
+                    else:
+                        loom.load_snapshot(loom.Thread(str(t_chk)))
+                self.assertIn(expected, str(cm.exception))
+                sp.unlink()
+            sp.write_bytes(orig)
+
+        lr = t_chk / ".loom" / "last_run.json"
+        lr.symlink_to(ext_json)
+        self.assertIsNone(loom.load_last_run(loom.Thread(str(t_chk))))
+        lr.unlink()
+        os.mkfifo(lr)
+        self.assertIsNone(loom.load_last_run(loom.Thread(str(t_chk))))
+        lr.unlink()
+
+        # append_jsonl refuses symlinked and FIFO cycles.jsonl (exact EINVAL / regular-file check).
+        cyc_p = t_chk / ".loom" / "cycles.jsonl"
+        cyc_p.symlink_to(ext_json)
+        with self.assertRaises(OSError):
+            loom.append_jsonl(cyc_p, {"n": 1})
+        cyc_p.unlink()
+        os.mkfifo(cyc_p)
+        with self.assertRaises(OSError) as fifo_cm:
+            loom.append_jsonl(cyc_p, {"n": 1})
+        self.assertEqual(fifo_cm.exception.errno, errno.EINVAL)
+        self.assertIn("regular file", str(fifo_cm.exception))
+        cyc_p.unlink()
+
+        # Direct _read_regular_text reject_nul=True vs False, symlinked .loom, _parse_utc date-only,
+        # AUTO_COMMIT_EXCLUDED_NAMES .git, direct start_thread(symlink), and atomic init on file scratch/.loom.
+        nul_probe = self.root / "nul_probe.txt"
+        nul_probe.write_bytes(b"hello\x00world\n")
+        self.assertEqual(loom._read_regular_text(nul_probe, reject_nul=False), "hello\x00world\n")
+        with self.assertRaises(loom.LoomError) as nul_cm:
+            loom._read_regular_text(nul_probe, reject_nul=True)
+        self.assertIn("contains NUL bytes", str(nul_cm.exception))
+
+        t_sym_store = self.make_thread("t_sym_store_msg")
+        shutil.rmtree(t_sym_store / ".loom")
+        ext_store = self.env_dir / "ext_store_dir"
+        ext_store.mkdir()
+        (t_sym_store / ".loom").symlink_to(ext_store)
+        with self.assertRaises(loom.LoomError) as sym_store_cm:
+            loom.Thread(str(t_sym_store))
+        self.assertIn("symlink", str(sym_store_cm.exception))
+
+        self.assertIsNone(loom._parse_utc("2026-01-01"))
+        self.assertIsNotNone(loom._parse_utc("2026-01-01T00:00:00Z"))
+        self.assertTrue(loom._path_is_excluded_for_commit(".git/config", loom.Thread(str(t_chk)), loom.Thread(str(t_chk)).config()))
+
+        with self.assertRaises(loom.LoomError) as direct_sym_cm:
+            loom.start_thread(link_init)
+        self.assertIn("symlink", str(direct_sym_cm.exception))
+
+        for bad_sub in ("scratch", ".loom"):
+            fdir = self.root / f"init_file_{bad_sub.strip('.')}"
+            fdir.mkdir()
+            (fdir / bad_sub).write_text("file\n", encoding="utf-8")
+            rc_fs, _, err_fs = self.run_loom("init", str(fdir))
+            self.assertEqual(rc_fs, 2, err_fs)
+            self.assertIn("must be a directory", err_fs)
+            self.assertFalse((fdir / "CHARTER.md").exists())
+            self.assertFalse((fdir / "STATE.md").exists())
+            self.assertFalse((fdir / "loom.toml").exists())
+
+        # NUL bytes in CHARTER.md / STATE.md refused cleanly.
+        t_nul = self.make_thread("t_nul_v128")
+        (t_nul / "STATE.md").write_bytes(b"## Big picture\nok\x00bad\n")
+        rc_nul, _, err_nul = self.run_loom("check", "--home", str(t_nul))
+        self.assertEqual(rc_nul, 2, err_nul)
+        self.assertIn("NUL", err_nul)
+
+        # 4. `loom threads` & `loom watch --once --json` isolate FIFO/dangling/file-store threads without traceback.
+        pf = self.root / "pf_threads_v128"
+        pf.mkdir()
+        self.make_thread("t_ok", parent=pf)
+        bad_fifo = self.make_thread("t_bad_fifo", parent=pf)
+        (bad_fifo / "CHARTER.md").unlink()
+        os.mkfifo(bad_fifo / "CHARTER.md")
+        bad_dang = self.make_thread("t_bad_dang", parent=pf)
+        (bad_dang / "CHARTER.md").unlink()
+        (bad_dang / "CHARTER.md").symlink_to(self.env_dir / "nope.md")
+        bad_store = self.make_thread("t_bad_store", parent=pf)
+        shutil.rmtree(bad_store / ".loom")
+        (bad_store / ".loom").write_text("file\n", encoding="utf-8")
+
+        rc_th, out_th, err_th = self.run_loom("threads", str(pf))
+        self.assertEqual(rc_th, 1, out_th + err_th)
+        self.assertIn("t_ok:", out_th)
+        for bad_n in ("t_bad_fifo", "t_bad_dang", "t_bad_store"):
+            self.assertIn(f"{bad_n}: ERROR", out_th)
+        self.assertNotIn("Traceback", out_th + err_th)
+
+        watch_data = json.loads(self.ok("watch", str(pf), "--once", "--json"))
+        w_states = {r["name"]: r["state"] for r in watch_data["threads"]}
+        self.assertEqual(w_states["t_ok"], "IDLE")
+        for bad_n in ("t_bad_fifo", "t_bad_dang", "t_bad_store"):
+            self.assertEqual(w_states[bad_n], "ERROR")
+
+        # 5. Falsy integer gpu=0 in live runner metadata is tracked in _record_live_gpu_owners,
+        #    and SKILL.md documents synced v1.2.8 CLI flags and defaults.
+        owners: dict[str, list[str]] = {}
+        loom._record_live_gpu_owners({"gpu": 0}, "t_zero", owners)
+        self.assertEqual(owners, {"0": ["t_zero"]})
+
+        skill = (REPO_ROOT / "skills" / "loom" / "SKILL.md").read_text(encoding="utf-8")
+        for expected_tok in ("--cleanup-agent", "--max-parallel", "SessionStart", "--csv", "1800s", "0 = all"):
+            self.assertIn(expected_tok, skill)
 
 
 if __name__ == "__main__":

@@ -16,45 +16,67 @@
 # available in every project. Run it again to update.
 set -euo pipefail
 
-src="$(cd "$(dirname "$0")" && pwd -P)/skills/loom"
+usage() {
+  echo "usage: ./install.sh claude|codex|antigravity|grok|all|/path/to/skills [...] [--hooks]"
+}
+
+src="$(cd -- "$(dirname -- "$0")" && pwd -P)/skills/loom"
 if [ ! -d "$src" ] || [ ! -f "$src/scripts/loom.py" ]; then
   echo "error: Loom skill source directory not found: $src" >&2
   exit 1
 fi
-src_real="$(cd "$src" && pwd -P)"
+src_real="$(cd -- "$src" && pwd -P)"
 
 require_home() {
   if [ -z "${HOME:-}" ] || [ "$HOME" = "/" ]; then
     echo "error: HOME must be set to a valid user directory" >&2
-    exit 1
+    return 2
   fi
 }
 
 skills_dir() {
   case "$1" in
-    claude)      require_home; echo "$HOME/.claude/skills" ;;
-    codex)       require_home; echo "$HOME/.agents/skills" ;;
-    antigravity) require_home; echo "$HOME/.gemini/config/skills" ;;
-    grok)        require_home; echo "$HOME/.grok/skills" ;;
-    '~/'*)       require_home; echo "$HOME/${1#"~/"}" ;;
-    '~')         require_home; echo "$HOME" ;;
-    */*)         echo "$1" ;;
+    claude)      require_home || return $?; printf '%s\n' "$HOME/.claude/skills" ;;
+    codex)       require_home || return $?; printf '%s\n' "$HOME/.agents/skills" ;;
+    antigravity) require_home || return $?; printf '%s\n' "$HOME/.gemini/config/skills" ;;
+    grok)        require_home || return $?; printf '%s\n' "$HOME/.grok/skills" ;;
+    '~/'*)       require_home || return $?; printf '%s\n' "$HOME/${1#"~/"}" ;;
+    '~')         require_home || return $?; printf '%s\n' "$HOME" ;;
+    */*)         printf '%s\n' "$1" ;;
     *)           return 1 ;;
   esac
 }
 
 install_hooks=0
+end_opts=0
 raw_agents=()
 for arg in "$@"; do
-  if [ "$arg" = "--hooks" ]; then
-    install_hooks=1
-  else
-    raw_agents+=("$arg")
+  if [ "$end_opts" -eq 0 ]; then
+    case "$arg" in
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      --hooks)
+        install_hooks=1
+        continue
+        ;;
+      --)
+        end_opts=1
+        continue
+        ;;
+      -*)
+        echo "error: unknown option: $arg" >&2
+        usage >&2
+        exit 1
+        ;;
+    esac
   fi
+  raw_agents+=("$arg")
 done
 
 if [ ${#raw_agents[@]} -eq 0 ]; then
-  echo "usage: ./install.sh claude|codex|antigravity|grok|all|/path/to/skills [...] [--hooks]" >&2
+  usage >&2
   exit 1
 fi
 
@@ -74,10 +96,52 @@ for item in "${raw_agents[@]}"; do
   done
 done
 
+# Pre-validate every requested target and runtime requirement before mutating disk.
+dirs=()
+needs_hook_python=0
+for agent in "${agents[@]}"; do
+  rc=0
+  dir="$(skills_dir "$agent")" || rc=$?
+  if [ "$rc" -eq 2 ]; then
+    exit 1
+  elif [ "$rc" -ne 0 ]; then
+    echo "unknown agent: $agent (expected claude, codex, antigravity, grok, all, or a path)" >&2
+    exit 1
+  fi
+  if [ -z "$dir" ] || [ -z "${dir//\//}" ]; then
+    echo "error: refusing unsafe install directory: $dir" >&2
+    exit 1
+  fi
+  if [ -L "$dir" ] && [ ! -e "$dir" ]; then
+    echo "error: refusing dangling symlink install directory: $dir" >&2
+    exit 1
+  fi
+  if [ -e "$dir" ] && [ ! -d "$dir" ]; then
+    echo "error: install path is not a directory: $dir" >&2
+    exit 1
+  fi
+  dirs+=("$dir")
+  case "$agent" in
+    claude|codex|antigravity) needs_hook_python=1 ;;
+  esac
+done
+
+if [ "$install_hooks" -eq 1 ] && [ "$needs_hook_python" -eq 1 ]; then
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "error: python3 not found in PATH (required for --hooks)" >&2
+    exit 1
+  fi
+fi
+
+home_real=""
+if [ -n "${HOME:-}" ] && [ -d "$HOME" ]; then
+  home_real="$(cd -- "$HOME" && pwd -P)"
+fi
+
 stage_dir=""
 cleanup_stage() {
   if [ -n "$stage_dir" ] && [ -e "$stage_dir" ]; then
-    rm -rf "$stage_dir"
+    rm -rf -- "$stage_dir"
   fi
 }
 trap cleanup_stage EXIT
@@ -86,23 +150,17 @@ claude_installed=""
 codex_installed=""
 antigravity_installed=""
 last_target=""
-for agent in "${agents[@]}"; do
-  if ! dir="$(skills_dir "$agent")"; then
-    echo "unknown agent: $agent (expected claude, codex, antigravity, grok, all, or a path)" >&2
-    exit 1
-  fi
-  if [ -z "$dir" ] || [ -z "${dir%/}" ]; then
-    echo "error: refusing unsafe install directory: $dir" >&2
-    exit 1
-  fi
-  mkdir -p "$dir"
-  dir_real="$(cd "$dir" && pwd -P)"
+for i in "${!agents[@]}"; do
+  agent="${agents[$i]}"
+  dir="${dirs[$i]}"
+  mkdir -p -- "$dir"
+  dir_real="$(cd -- "$dir" && pwd -P)"
   if [ "$dir_real" = "/" ]; then
     echo "error: refusing to install directly under /" >&2
     exit 1
   fi
   target="$dir_real/loom"
-  if [ "$target" = "${HOME:-}" ] || [ "$target" = "$src_real" ]; then
+  if [ "$target" = "${HOME:-}" ] || { [ -n "$home_real" ] && [ "$target" = "$home_real" ]; } || [ "$target" = "$src_real" ]; then
     echo "error: refusing unsafe install target: $target" >&2
     exit 1
   fi
@@ -118,13 +176,21 @@ for agent in "${agents[@]}"; do
       exit 1
       ;;
   esac
-  stage_dir="$dir_real/.loom.install.$$"
-  rm -rf "$stage_dir"
-  cp -R "$src_real" "$stage_dir"
+  if [ -L "$target" ]; then
+    echo "error: refusing to overwrite symlink install target: $target" >&2
+    exit 1
+  fi
+  if [ -e "$target" ] && [ ! -d "$target" ]; then
+    echo "error: refusing to overwrite non-directory install target: $target" >&2
+    exit 1
+  fi
+  stage_dir="$(mktemp -d "$dir_real/.loom.install.XXXXXX")"
+  chmod 755 "$stage_dir"
+  cp -R "$src_real/." "$stage_dir/"
   find "$stage_dir" -name '__pycache__' -type d -exec rm -rf {} + 2>/dev/null || true
   find "$stage_dir" -name '*.pyc' -type f -delete 2>/dev/null || true
-  rm -rf "$target"
-  mv "$stage_dir" "$target"
+  rm -rf -- "$target"
+  mv -- "$stage_dir" "$target"
   stage_dir=""
   last_target="$target"
   echo "Loom installed for $agent: $target"

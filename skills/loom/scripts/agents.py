@@ -244,20 +244,21 @@ _atomic_write_json = _pool._atomic_write_json
 
 
 def _read_cooldown_entries(path: Path) -> dict[str, dict]:
-    if not path.is_file():
-        return {}
     try:
-        raw = json.loads(path.read_text(encoding="utf-8-sig"))
-        if not isinstance(raw, dict):
+        fh, _st, kind = _pool._open_regular_read(path, nofollow=True)
+        if kind is not None or fh is None:
             return {}
-        entries = raw.get("entries") if isinstance(raw.get("entries"), dict) else raw
-        out: dict[str, dict] = {}
-        for key, entry in entries.items():
-            if isinstance(key, str) and isinstance(entry, dict) and "until" in entry:
-                out[key] = entry
-        return out
+        with fh:
+            raw = json.loads(fh.read().decode("utf-8-sig"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return {}
+    if not isinstance(raw, dict):
+        return {}
+    entries = raw.get("entries") if isinstance(raw.get("entries"), dict) else raw
+    return {
+        key: entry for key, entry in entries.items()
+        if isinstance(key, str) and isinstance(entry, dict) and "until" in entry
+    }
 
 
 def _finite_number(value) -> float | None:
@@ -1316,35 +1317,17 @@ def _has_shebang_bytes(data: bytes) -> bool:
     return data.startswith(b"#!")
 
 
+_OPEN_ERR = {
+    "missing": "error: file not found: {rel}",
+    "symlink": "error: symlink not allowed: {rel}",
+    "nonregular": "error: not a regular file: {rel}",
+}
+
+
 def _open_regular_read(target: Path, rel: str, *, nofollow: bool = False):
     """Open an existing regular file non-blockingly and verify S_ISREG via fstat."""
-    open_flags = (
-        os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
-        | (getattr(os, "O_NOFOLLOW", 0) if nofollow else 0)
-    )
-    try:
-        fd = os.open(str(target), open_flags)
-    except FileNotFoundError:
-        return None, None, f"error: file not found: {rel}"
-    except IsADirectoryError:
-        return None, None, f"error: not a regular file: {rel}"
-    except OSError as exc:
-        if nofollow and exc.errno == errno.ELOOP:
-            return None, None, f"error: symlink not allowed: {rel}"
-        raise
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            os.close(fd)
-            return None, None, f"error: not a regular file: {rel}"
-        os.set_inheritable(fd, False)
-        return os.fdopen(fd, "rb"), st, None
-    except BaseException:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-        raise
+    fh, st, kind = _pool._open_regular_read(target, nofollow=nofollow)
+    return (fh, st, None) if kind is None else (None, None, _OPEN_ERR[kind].format(rel=rel))
 
 
 def _validate_write_target(

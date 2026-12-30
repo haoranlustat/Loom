@@ -3390,6 +3390,19 @@ class TestAliasesAndAppHandoffHardening(LoomOpsTestBase):
         self.assertIn("previous attempt ended without closing", out_m)
         self.assertIn("stopped: stopped by you.", out_m)
 
+        # 8. _read_cooldown_entries ignores symlinked cooldown files, reads flat legacy JSON, and _retry_backoff accepts 0.
+        now_ts = time.time()
+        ext_cd = self.env_dir / "ext_cooldown.json"
+        ext_cd.write_text(json.dumps({"openai": {"until": now_ts + 120.0, "hits": 2, "reason": "legacy 429"}}), encoding="utf-8")
+        sym_cd = self.env_dir / "sym_cooldown.json"
+        sym_cd.symlink_to(ext_cd)
+        self.assertEqual(agents_mod._read_cooldown_entries(sym_cd), {})
+        with mock.patch.dict(os.environ, {"LOOM_COOLDOWN_FILE": str(ext_cd), "LOOM_API_RETRY_DELAY": "0"}):
+            active = agents_mod.active_cooldowns(now_ts=now_ts)
+            self.assertIn("openai", active)
+            self.assertEqual(active["openai"]["reason"], "legacy 429")
+            self.assertEqual(agents_mod._retry_backoff(0), 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

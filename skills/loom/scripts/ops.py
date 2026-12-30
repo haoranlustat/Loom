@@ -10,7 +10,6 @@ Standard library only, Python 3.11+. Implements:
 from __future__ import annotations
 
 import csv
-import datetime as _dt
 import hashlib
 import json
 import math
@@ -77,38 +76,34 @@ def _format_cycle_tokens(cycle: dict) -> str | None:
 def cmd_history(args, core) -> int:
     if isinstance(args.last, bool) or not isinstance(args.last, int) or args.last < 0:
         raise OpsError("--last must be >= 0")
-    thread = core.Thread(args.home)
-    cycles = thread.cycles()
+    cycles = core.Thread(args.home).cycles()
     shown = cycles if args.last == 0 else cycles[-args.last:]
     if args.json:
-        print(json.dumps(shown, indent=2, ensure_ascii=False))
+        print(json.dumps(shown, indent=2, ensure_ascii=False, allow_nan=False))
         return 0
     if not shown:
         print("No cycles recorded yet.")
         return 0
     for cycle in shown:
-        cyc_tag = f"c{cycle.get('n', '?')}"
-        ts = str(cycle.get("ts") or "-")
-        kind = str(cycle.get("kind") or "?")
+        cyc_tag = f"c{'?' if cycle.get('n') is None else cycle.get('n')}"
+        ts = core.flat(str(cycle.get("ts") or "-")) or "-"
+        kind = core.flat(str(cycle.get("kind") or "?")) or "?"
         parts = [f"{cyc_tag:<4}", ts, f"{kind:<9}"]
         if cycle.get("agent"):
-            parts.append(f"[{cycle['agent']}]")
-        dur_tag = _format_cycle_duration(cycle.get("duration_s"))
-        if dur_tag:
+            parts.append(f"[{core.flat(str(cycle['agent']))}]")
+        if dur_tag := _format_cycle_duration(cycle.get("duration_s")):
             parts.append(dur_tag)
-        gpu_raw = str(cycle.get("gpu") or "").strip()
+        raw_gpu = cycle.get("gpu")
+        gpu_raw = "" if (raw_gpu is None or isinstance(raw_gpu, bool)) else core.flat(str(raw_gpu))
         if gpu_raw and gpu_raw.lower() != "none":
             parts.append(f"gpu:{gpu_raw}")
-        tok_tag = _format_cycle_tokens(cycle)
-        if tok_tag:
+        if tok_tag := _format_cycle_tokens(cycle):
             parts.append(tok_tag)
-        diff_str = core.format_diff(cycle.get("diff"))
-        if diff_str:
+        if diff_str := core.format_diff(cycle.get("diff")):
             parts.append(diff_str)
         if cycle.get("commit"):
-            parts.append(f"[{cycle['commit']}]")
-        note = str(cycle.get("note") or "").strip()
-        if note:
+            parts.append(f"[{core.flat(str(cycle['commit']))}]")
+        if note := core.flat(str(cycle.get("note") or "")):
             parts.append(core.clip(note, 120))
         print("  ".join(parts))
     return 0
@@ -118,15 +113,7 @@ def cmd_history(args, core) -> int:
 # loom rollback <N> [--dry-run]
 # ---------------------------------------------------------------------------
 
-def _run_git(
-    core,
-    git_bin: str,
-    cwd: Path,
-    git_args: list[str],
-    *,
-    text: bool = True,
-    input_data: bytes | str | None = None,
-) -> subprocess.CompletedProcess:
+def _run_git(core, git_bin: str, cwd: Path, git_args: list[str], *, text: bool = True, input_data=None):
     try:
         return core._run_git(git_bin, cwd, git_args, text=text, input_data=input_data)
     except (OSError, subprocess.SubprocessError) as exc:
@@ -145,24 +132,11 @@ def _resolve_git_context(git_bin: str, thread, core) -> tuple[Path, Path, Path, 
     return ctx
 
 
-def _has_hidden_part(rel: str) -> bool:
-    return any(part.startswith(".") for part in Path(rel).parts)
-
-
-def _is_git_or_env_path(rel: str) -> bool:
-    for part in Path(rel).parts:
-        low = part.lower()
-        if low == ".git" or low == ".env" or low.startswith(".env."):
-            return True
-    return False
-
-
 def _is_inside_child_dirs(rel: str, child_dirs: set[str]) -> bool:
     if not child_dirs:
         return False
-    parts = Path(rel).parts
     cur = Path(".")
-    for part in parts[:-1]:
+    for part in Path(rel).parts[:-1]:
         cur = cur / part
         if cur.as_posix() in child_dirs:
             return True
@@ -206,27 +180,17 @@ def _parse_ls_tree_z(raw: bytes) -> list[tuple[str, str, str, str]]:
     """Parse `git ls-tree -r -z` output into (mode, obj_type, sha, repo_rel) tuples."""
     entries: list[tuple[str, str, str, str]] = []
     for rec in raw.split(b"\x00"):
-        if not rec:
-            continue
         tab = rec.find(b"\t")
         if tab == -1:
             continue
         header = rec[:tab].decode("ascii", errors="replace").split()
-        if len(header) < 3:
-            continue
-        mode, obj_type, obj_sha = header[0], header[1], header[2]
-        repo_rel = rec[tab + 1:].decode("utf-8", errors="surrogateescape")
-        entries.append((mode, obj_type, obj_sha, repo_rel))
+        if len(header) >= 3:
+            entries.append((header[0], header[1], header[2], rec[tab + 1:].decode("utf-8", errors="surrogateescape")))
     return entries
 
 
-def _rel_under_prefix(repo_rel: str, thread_prefix: Path) -> str | None:
-    if thread_prefix == Path("."):
-        return repo_rel
-    try:
-        return Path(repo_rel).relative_to(thread_prefix).as_posix()
-    except ValueError:
-        return None
+def _join_repo_rel(rel: str, thread_prefix: Path) -> str:
+    return rel if thread_prefix == Path(".") else (thread_prefix / rel).as_posix()
 
 
 def _check_clean_index(git_bin: str, toplevel: Path, core) -> bool:
@@ -238,10 +202,6 @@ def _check_clean_index(git_bin: str, toplevel: Path, core) -> bool:
     if not clean:
         raise OpsError("cannot rollback: git index has pre-existing staged changes")
     return has_head
-
-
-def _atomic_write_bytes(dest: Path, data: bytes, *, executable: bool, core) -> None:
-    core._pool._atomic_write_bytes(dest, data, executable=executable)
 
 
 def _atomic_replace_symlink(dest: Path, link_target: str) -> None:
@@ -266,14 +226,11 @@ def _dir_blockers(dir_path: Path, thread_root_resolved: Path, remove_set: set[st
                 for entry in it:
                     entry_path = Path(entry.path)
                     rel = entry_path.relative_to(thread_root_resolved).as_posix()
-                    if entry.is_symlink():
+                    if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
                         if rel not in remove_set:
                             blockers.append(rel)
-                    elif entry.is_dir(follow_symlinks=False):
-                        stack.append(entry_path)
                     else:
-                        if rel not in remove_set:
-                            blockers.append(rel)
+                        stack.append(entry_path)
         except OSError:
             blockers.append(cur.relative_to(thread_root_resolved).as_posix())
     return sorted(blockers)
@@ -291,51 +248,73 @@ def _remove_empty_dir_tree(dir_path: Path, thread_root_resolved: Path) -> None:
             cur.rmdir()
 
 
+def _validate_restore_symlink(
+    rel: str,
+    link_target: str,
+    dest: Path,
+    thread_root_resolved: Path,
+    sealed_files_lower: set[str],
+    remove_set: set[str],
+    ancestor_removed: bool,
+) -> None:
+    if "\x00" in link_target or not link_target:
+        raise OpsError(f"refusing to restore invalid symlink {rel} -> {link_target!r}")
+    link_path = Path(link_target)
+    if link_path.is_absolute():
+        raise OpsError(f"refusing to restore absolute symlink {rel} -> {link_target}")
+    rel_parent = Path(rel).parent.as_posix()
+    lex = posixpath.normpath(link_target if rel_parent == "." else f"{rel_parent}/{link_target}")
+    if lex == ".." or lex.startswith(("../", "/")):
+        raise OpsError(f"refusing to restore escaping symlink {rel} -> {link_target}")
+
+    def _hits_protected(rel_str: str) -> bool:
+        return rel_str.lower() in sealed_files_lower or ".loom" in [p.lower() for p in Path(rel_str).parts]
+
+    if _hits_protected(lex):
+        raise OpsError(f"refusing to restore symlink targeting protected file {rel} -> {link_target}")
+    target_hits_removed = ancestor_removed
+    if not target_hits_removed:
+        probe_cur = dest.parent
+        for part in link_path.parts:
+            if part == ".":
+                continue
+            probe_cur = probe_cur.parent if part == ".." else (probe_cur / part)
+            if part != ".." and probe_cur.is_symlink() and probe_cur.is_relative_to(thread_root_resolved):
+                if probe_cur.relative_to(thread_root_resolved).as_posix() in remove_set:
+                    target_hits_removed = True
+                    break
+    if not target_hits_removed:
+        resolved_target = (dest.parent / link_path).resolve()
+        if not resolved_target.is_relative_to(thread_root_resolved):
+            raise OpsError(f"refusing to restore escaping symlink {rel} -> {link_target}")
+        if _hits_protected(resolved_target.relative_to(thread_root_resolved).as_posix()):
+            raise OpsError(f"refusing to restore symlink targeting protected file {rel} -> {link_target}")
+
+
 def _compute_rollback_plan(
-    git_bin: str,
-    toplevel: Path,
-    thread_prefix: Path,
-    thread,
-    config: dict,
-    commit_sha: str,
-    short_sha: str,
-    has_head: bool,
-    core,
+    git_bin: str, toplevel: Path, thread_prefix: Path, thread, config: dict,
+    commit_sha: str, short_sha: str, has_head: bool, core,
 ) -> dict:
     thread_root_resolved = thread.root.resolve()
     prefix_arg = "." if thread_prefix == Path(".") else thread_prefix.as_posix()
-
-    ls_res = _run_git(
-        core,
-        git_bin,
-        toplevel,
-        ["ls-tree", "-r", "-z", commit_sha, "--", prefix_arg],
-        text=False,
-    )
+    ls_res = _run_git(core, git_bin, toplevel, ["ls-tree", "-r", "-z", commit_sha, "--", prefix_arg], text=False)
     if ls_res.returncode != 0:
-        err = ls_res.stderr.decode("utf-8", errors="replace").strip()
-        raise OpsError(f"failed to inspect commit {short_sha}: {err}")
+        raise OpsError(f"failed to inspect commit {short_sha}: {ls_res.stderr.decode('utf-8', errors='replace').strip()}")
 
-    raw_entries = _parse_ls_tree_z(ls_res.stdout)
-    scoped_entries: list[tuple[str, str, str, str, str]] = []
-    for mode, obj_type, obj_sha, repo_rel in raw_entries:
-        rel = _rel_under_prefix(repo_rel, thread_prefix)
-        if rel is not None:
-            scoped_entries.append((mode, obj_type, obj_sha, repo_rel, rel))
-
+    scoped_entries = [
+        (mode, obj_type, obj_sha, repo_rel, rel)
+        for mode, obj_type, obj_sha, repo_rel in _parse_ls_tree_z(ls_res.stdout)
+        if (rel := core._rel_under_prefix(repo_rel, thread_prefix)) is not None
+    ]
     if not scoped_entries:
-        raise OpsError(
-            f"commit {short_sha} has zero entries under thread path '{prefix_arg}'; "
-            "refusing rollback"
-        )
+        raise OpsError(f"commit {short_sha} has zero entries under thread path '{prefix_arg}'; refusing rollback")
 
     # Identify nested child threads recorded in the target tree itself.
-    tree_child_dirs: set[str] = set()
-    for _mode, obj_type, _obj_sha, _repo_rel, rel in scoped_entries:
-        rel_p = Path(rel)
-        if obj_type == "blob" and rel_p.name.lower() == core.CHARTER.lower() and len(rel_p.parts) >= 2:
-            tree_child_dirs.add(rel_p.parent.as_posix())
-
+    tree_child_dirs = {
+        Path(rel).parent.as_posix()
+        for _mode, obj_type, _obj_sha, _repo_rel, rel in scoped_entries
+        if obj_type == "blob" and Path(rel).name.lower() == core.CHARTER.lower() and len(Path(rel).parts) >= 2
+    }
     sealed_files_lower = {core.CHARTER.lower(), core.CONFIG.lower()}
     state_lower = core.STATE.lower()
     preserved_sealed: list[str] = []
@@ -356,11 +335,7 @@ def _compute_rollback_plan(
                 if cur_bytes != cat.stdout:
                     preserved_sealed.append(canonical_name)
             continue
-        if _is_git_or_env_path(rel):
-            continue
-        if _is_inside_child_dirs(rel, tree_child_dirs):
-            continue
-        if core._path_is_excluded_for_commit(rel, thread, config):
+        if _is_inside_child_dirs(rel, tree_child_dirs) or core._path_is_excluded_for_commit(rel, thread, config):
             continue
         _verify_lexical_thread_path(thread_root_resolved, rel, core)
         target_map[rel] = (repo_rel, mode)
@@ -373,39 +348,26 @@ def _compute_rollback_plan(
             for part in Path(rel).parts[:-1]:
                 cur_anc = cur_anc / part
                 if cur_anc.as_posix() in symlink_entries:
-                    raise OpsError(
-                        f"refusing to traverse symlink directory during rollback: {cur_anc.as_posix()}"
-                    )
+                    raise OpsError(f"refusing to traverse symlink directory during rollback: {cur_anc.as_posix()}")
 
     # Collect current tracked files under thread_prefix from HEAD, plus budget-counted files.
     head_files: set[str] = set()
     if has_head:
         head_res = _run_git(
-            core,
-            git_bin,
-            toplevel,
-            ["ls-tree", "-r", "-z", "--name-only", "HEAD", "--", prefix_arg],
-            text=False,
+            core, git_bin, toplevel, ["ls-tree", "-r", "-z", "--name-only", "HEAD", "--", prefix_arg], text=False,
         )
         if head_res.returncode == 0:
-            for tok in head_res.stdout.split(b"\x00"):
-                if not tok:
-                    continue
-                repo_rel = tok.decode("utf-8", errors="surrogateescape")
-                rel = _rel_under_prefix(repo_rel, thread_prefix)
-                if rel is not None:
-                    head_files.add(rel)
+            head_files = {
+                rel for tok in head_res.stdout.split(b"\x00") if tok
+                and (rel := core._rel_under_prefix(tok.decode("utf-8", errors="surrogateescape"), thread_prefix)) is not None
+            }
 
-    budget_files = {p.as_posix() for p in thread.files()}
-    current_candidates = head_files | budget_files
-
+    current_candidates = head_files | {p.as_posix() for p in thread.files()}
     remove_candidates: list[str] = []
     for rel in sorted(current_candidates - set(target_map)):
         if rel.lower() in sealed_files_lower or rel.lower() == state_lower:
             continue
-        if _has_hidden_part(rel) or _is_git_or_env_path(rel):
-            continue
-        if _is_inside_child_dirs(rel, tree_child_dirs):
+        if any(p.startswith(".") for p in Path(rel).parts) or _is_inside_child_dirs(rel, tree_child_dirs):
             continue
         if core._path_is_excluded_for_commit(rel, thread, config):
             continue
@@ -416,25 +378,16 @@ def _compute_rollback_plan(
     untracked_remove = [rel for rel in remove_candidates if rel not in head_files]
     git_ignored: set[str] = set()
     if untracked_remove:
-        repo_rels = [
-            rel if thread_prefix == Path(".") else (thread_prefix / rel).as_posix()
-            for rel in untracked_remove
-        ]
+        repo_rels = [_join_repo_rel(rel, thread_prefix) for rel in untracked_remove]
         ign_res = _run_git(
-            core,
-            git_bin,
-            toplevel,
-            ["check-ignore", "-z", "--stdin"],
-            text=False,
+            core, git_bin, toplevel, ["check-ignore", "-z", "--stdin"], text=False,
             input_data=b"\x00".join(p.encode("utf-8", errors="surrogateescape") for p in repo_rels) + b"\x00",
         )
         if ign_res.returncode == 0 and ign_res.stdout:
-            for tok in ign_res.stdout.split(b"\x00"):
-                if not tok:
-                    continue
-                ign_rel = _rel_under_prefix(tok.decode("utf-8", errors="surrogateescape"), thread_prefix)
-                if ign_rel is not None:
-                    git_ignored.add(ign_rel)
+            git_ignored = {
+                ign_rel for tok in ign_res.stdout.split(b"\x00") if tok
+                and (ign_rel := core._rel_under_prefix(tok.decode("utf-8", errors="surrogateescape"), thread_prefix)) is not None
+            }
     remove_list = [rel for rel in remove_candidates if rel not in git_ignored]
     remove_set = set(remove_list)
     remove_lower = {rel.lower() for rel in remove_list}
@@ -457,76 +410,32 @@ def _compute_rollback_plan(
                 if cur_rel in remove_set:
                     ancestor_removed = True
                     break
-                raise OpsError(
-                    f"cannot restore {rel}: existing file blocks parent directory ({cur_rel})"
-                )
+                raise OpsError(f"cannot restore {rel}: existing file blocks parent directory ({cur_rel})")
         if ancestor_removed:
             removed_ancestors.add(rel)
 
         cat = _run_git(core, git_bin, toplevel, ["cat-file", "-p", f"{commit_sha}:{repo_rel}"], text=False)
         if cat.returncode != 0:
-            err = cat.stderr.decode("utf-8", errors="replace").strip()
-            raise OpsError(f"failed to read {repo_rel} from {short_sha}: {err}")
+            raise OpsError(f"failed to read {repo_rel} from {short_sha}: {cat.stderr.decode('utf-8', errors='replace').strip()}")
         target_bytes = cat.stdout
         if mode == "120000":
             link_target = target_bytes.decode("utf-8", errors="surrogateescape")
-            if "\x00" in link_target or not link_target:
-                raise OpsError(f"refusing to restore invalid symlink {rel} -> {link_target!r}")
-            link_path = Path(link_target)
-            if link_path.is_absolute():
-                raise OpsError(f"refusing to restore absolute symlink {rel} -> {link_target}")
-            # Verify lexical normalization never climbs above thread_root (e.g. `../thread_name/x`).
-            rel_parent = Path(rel).parent.as_posix()
-            lex = posixpath.normpath(
-                link_target if rel_parent == "." else f"{rel_parent}/{link_target}"
+            _validate_restore_symlink(
+                rel, link_target, dest, thread_root_resolved, sealed_files_lower, remove_set, ancestor_removed,
             )
-            if lex == ".." or lex.startswith("../") or lex.startswith("/"):
-                raise OpsError(f"refusing to restore escaping symlink {rel} -> {link_target}")
-            def _hits_protected_rel(rel_str: str) -> bool:
-                return rel_str.lower() in sealed_files_lower or ".loom" in [p.lower() for p in Path(rel_str).parts]
-
-            if _hits_protected_rel(lex):
-                raise OpsError(f"refusing to restore symlink targeting protected file {rel} -> {link_target}")
-            target_hits_removed = ancestor_removed
-            if not target_hits_removed:
-                probe_cur = dest.parent
-                for part in link_path.parts:
-                    if part == ".":
-                        continue
-                    if part == "..":
-                        probe_cur = probe_cur.parent
-                        continue
-                    probe_cur = probe_cur / part
-                    if probe_cur.is_symlink() and probe_cur.is_relative_to(thread_root_resolved):
-                        if probe_cur.relative_to(thread_root_resolved).as_posix() in remove_set:
-                            target_hits_removed = True
-                            break
-            if not target_hits_removed:
-                resolved_target = (dest.parent / link_path).resolve()
-                if not resolved_target.is_relative_to(thread_root_resolved):
-                    raise OpsError(f"refusing to restore escaping symlink {rel} -> {link_target}")
-                if _hits_protected_rel(resolved_target.relative_to(thread_root_resolved).as_posix()):
-                    raise OpsError(f"refusing to restore symlink targeting protected file {rel} -> {link_target}")
             needs = (
-                ancestor_removed
-                or rel.lower() in remove_lower
-                or not (
-                    dest.is_symlink()
-                    and os.readlink(dest) == link_target
-                    and _has_exact_case_path(thread_root_resolved, rel)
-                )
+                ancestor_removed or rel.lower() in remove_lower
+                or not (dest.is_symlink() and os.readlink(dest) == link_target and _has_exact_case_path(thread_root_resolved, rel))
             )
         else:
             want_exec = mode == "100755"
-            if ancestor_removed or rel.lower() in remove_lower or dest.is_symlink() or not dest.exists() or dest.is_dir():
+            if ancestor_removed or rel.lower() in remove_lower or dest.is_symlink() or not dest.is_file():
                 needs = True
             else:
                 try:
-                    cur_bytes = dest.read_bytes()
-                    cur_exec = bool(dest.stat().st_mode & 0o111)
                     needs = (
-                        (cur_bytes != target_bytes)
-                        or (cur_exec != want_exec)
+                        dest.read_bytes() != target_bytes
+                        or bool(dest.stat().st_mode & 0o111) != want_exec
                         or not _has_exact_case_path(thread_root_resolved, rel)
                     )
                 except OSError:
@@ -539,33 +448,19 @@ def _compute_rollback_plan(
         if rel not in removed_ancestors:
             dest = thread_root_resolved / rel
             if not dest.is_symlink() and dest.is_dir():
-                blockers = _dir_blockers(dest, thread_root_resolved, remove_set)
-                if blockers:
+                if blockers := _dir_blockers(dest, thread_root_resolved, remove_set):
                     sample = ", ".join(blockers[:4]) + ("..." if len(blockers) > 4 else "")
-                    raise OpsError(
-                        f"cannot restore file {rel}: non-empty directory exists at path ({sample})"
-                    )
+                    raise OpsError(f"cannot restore file {rel}: non-empty directory exists at path ({sample})")
 
     return {
-        "restore": restore_list,
-        "remove": remove_list,
-        "preserved_sealed": sorted(set(preserved_sealed)),
-        "head_files": head_files,
+        "restore": restore_list, "remove": remove_list,
+        "preserved_sealed": sorted(set(preserved_sealed)), "head_files": head_files,
     }
 
 
 def _forward_commit_rollback(
-    git_bin: str,
-    toplevel: Path,
-    thread_prefix: Path,
-    thread,
-    config: dict,
-    cycle_num: int,
-    short_sha: str,
-    restore_repo_paths: set[str],
-    remove_repo_paths: set[str],
-    has_head: bool,
-    core,
+    git_bin: str, toplevel: Path, thread_prefix: Path, thread, config: dict, cycle_num: int,
+    short_sha: str, restore_repo_paths: set[str], remove_repo_paths: set[str], has_head: bool, core,
 ) -> tuple[str | None, str | None]:
     """Create a scoped forward git commit for rollback changes (caller holds loom-commit.lock)."""
     if not restore_repo_paths and not remove_repo_paths:
@@ -577,50 +472,42 @@ def _forward_commit_rollback(
     if entries is None:
         return None, "rollback forward commit skipped: git status failed"
 
-    stage_add_paths: list[str] = []
-    stage_rm_paths: list[str] = []
-
     def _allowed(repo_rel: str) -> bool:
-        rel_to_thread = _rel_under_prefix(repo_rel, thread_prefix)
-        if rel_to_thread is None or rel_to_thread.lower() in (core.CHARTER.lower(), core.CONFIG.lower()):
-            return False
-        return not core._path_is_excluded_for_commit(rel_to_thread, thread, config)
+        rel_to_thread = core._rel_under_prefix(repo_rel, thread_prefix)
+        return (
+            rel_to_thread is not None
+            and rel_to_thread.lower() not in (core.CHARTER.lower(), core.CONFIG.lower())
+            and not core._path_is_excluded_for_commit(rel_to_thread, thread, config)
+        )
 
-    for repo_rel in sorted(remove_repo_paths):
-        if _allowed(repo_rel):
-            stage_rm_paths.append(repo_rel)
-
+    stage_rm_paths = [p for p in sorted(remove_repo_paths) if _allowed(p)]
+    stage_add_paths: list[str] = []
     for _x, y, repo_rel in entries:
-        if repo_rel not in restore_repo_paths:
-            continue
-        if not _allowed(repo_rel):
-            continue
-        if y == "D":
-            stage_rm_paths.append(repo_rel)
-        else:
-            stage_add_paths.append(repo_rel)
-
+        if repo_rel in restore_repo_paths and _allowed(repo_rel):
+            (stage_rm_paths if y == "D" else stage_add_paths).append(repo_rel)
     if not stage_add_paths and not stage_rm_paths:
         return None, None
     return core._git_stage_and_commit(
         git_bin, toplevel, thread_prefix, stage_add_paths, has_head,
         ["-m", f"loom: rollback to cycle {cycle_num} ({short_sha})"],
-        prefix="rollback forward commit",
-        remove_repo_paths=stage_rm_paths,
+        prefix="rollback forward commit", remove_repo_paths=stage_rm_paths,
     )
+
+
+def _print_preserved_sealed(names: list[str], cycle_num: int) -> None:
+    if names:
+        print(f"Note: preserved sealed {', '.join(names)} (differs from cycle {cycle_num}; seal kept intact).")
 
 
 def cmd_rollback(args, core) -> int:
     thread = core.Thread(args.home)
-    config = thread.config()
-    cycles = thread.cycles()
+    config, cycles = thread.config(), thread.cycles()
     if not cycles:
         raise OpsError("no cycles recorded yet; nothing to roll back to")
     if isinstance(args.cycle, bool) or not isinstance(args.cycle, int) or args.cycle < 1 or args.cycle > len(cycles):
         raise OpsError(f"cycle {args.cycle} out of range (1..{len(cycles)})")
 
-    target_cycle = cycles[args.cycle - 1]
-    commit_sha = str(target_cycle.get("commit") or "").strip()
+    commit_sha = str(cycles[args.cycle - 1].get("commit") or "").strip()
     if not commit_sha:
         raise OpsError(
             f"cycle {args.cycle} has no recorded git commit; "
@@ -632,24 +519,20 @@ def cmd_rollback(args, core) -> int:
     git_bin = shutil.which("git")
     if not git_bin:
         raise OpsError("git not found in PATH")
-
     toplevel, _git_dir, common_dir, thread_prefix = _resolve_git_context(git_bin, thread, core)
 
-    verify_res = _run_git(core, git_bin, toplevel, ["cat-file", "-e", f"{commit_sha}^{{commit}}"])
-    if verify_res.returncode != 0:
+    if _run_git(core, git_bin, toplevel, ["cat-file", "-e", f"{commit_sha}^{{commit}}"]).returncode != 0:
         raise OpsError(f"commit {commit_sha} does not exist in git repository")
     short_res = _run_git(core, git_bin, toplevel, ["rev-parse", "--short", f"{commit_sha}^{{commit}}"])
     short_sha = short_res.stdout.strip() if short_res.returncode == 0 else commit_sha[:7]
 
     if args.dry_run:
         has_head = _check_clean_index(git_bin, toplevel, core)
-        plan = _compute_rollback_plan(
-            git_bin, toplevel, thread_prefix, thread, config, commit_sha, short_sha, has_head, core,
-        )
+        plan = _compute_rollback_plan(git_bin, toplevel, thread_prefix, thread, config, commit_sha, short_sha, has_head, core)
         print(f"Dry run: rollback {thread.root.name} to cycle {args.cycle} ({short_sha})")
         if plan["restore"]:
             print(f"Would restore ({len(plan['restore'])}):")
-            for rel, _repo_rel, _mode, _data in plan["restore"]:
+            for rel, *_ in plan["restore"]:
                 print(f"  {rel}")
         if plan["remove"]:
             print(f"Would remove ({len(plan['remove'])}):")
@@ -657,40 +540,25 @@ def cmd_rollback(args, core) -> int:
                 print(f"  {rel}")
         if not plan["restore"] and not plan["remove"]:
             print(f"No thread file changes needed (already matches cycle {args.cycle}).")
-        if plan["preserved_sealed"]:
-            names = ", ".join(plan["preserved_sealed"])
-            print(f"Note: preserved sealed {names} (differs from cycle {args.cycle}; seal kept intact).")
+        _print_preserved_sealed(plan["preserved_sealed"], args.cycle)
         return 0
 
     # Strict lock hierarchy: ThreadLock -> .loom/done.lock -> <common_dir>/loom-commit.lock
     thread_root_resolved = thread.root.resolve()
     lock = core.ThreadLock(thread)
-    lock.acquire({
-        "pid": os.getpid(),
-        "agent": "rollback",
-        "started": core.now(),
-        "cycle": len(cycles) + 1,
-        "gpu": "",
-        "gpu_mode": "",
-    })
+    lock.acquire({"pid": os.getpid(), "agent": "rollback", "started": core.now(), "cycle": len(cycles) + 1, "gpu": "", "gpu_mode": ""})
     try:
         with core._pool._exclusive_lock(thread.store / "done.lock"), \
              core._pool._exclusive_lock(common_dir / "loom-commit.lock"):
             has_head = _check_clean_index(git_bin, toplevel, core)
-
             # Re-read cycles under locks to prevent TOCTOU.
             cycles = thread.cycles()
             if args.cycle > len(cycles):
                 raise OpsError(f"cycle {args.cycle} out of range (1..{len(cycles)})")
             if str(cycles[args.cycle - 1].get("commit") or "").strip() != commit_sha:
                 raise OpsError(f"cycle {args.cycle} commit changed concurrently; retry rollback")
-            plan = _compute_rollback_plan(
-                git_bin, toplevel, thread_prefix, thread, config,
-                commit_sha, short_sha, has_head, core,
-            )
-            restore_list = plan["restore"]
-            remove_list = plan["remove"]
-            preserved_sealed = plan["preserved_sealed"]
+            plan = _compute_rollback_plan(git_bin, toplevel, thread_prefix, thread, config, commit_sha, short_sha, has_head, core)
+            restore_list, remove_list, preserved_sealed = plan["restore"], plan["remove"], plan["preserved_sealed"]
 
             # 1. Unlink post-N files and prune empty dirs strictly below thread.root.
             for rel in remove_list:
@@ -706,17 +574,15 @@ def cmd_rollback(args, core) -> int:
                     parent = parent.parent
 
             # 2. Extract target bytes directly to worktree (never mutating .git/index).
-            for rel, _repo_rel, mode, data in restore_list:
+            for rel, _repo_rel_p, mode, data in restore_list:
                 dest = _verify_safe_thread_path(thread_root_resolved, rel, core)
                 cur = thread_root_resolved
                 for part in Path(rel).parts[:-1]:
                     cur = cur / part
                     if cur.is_symlink():
-                        bad = cur.relative_to(thread_root_resolved).as_posix()
-                        raise OpsError(f"refusing to write through symlink directory: {bad}")
+                        raise OpsError(f"refusing to write through symlink directory: {cur.relative_to(thread_root_resolved).as_posix()}")
                     if cur.exists() and not cur.is_dir():
-                        bad = cur.relative_to(thread_root_resolved).as_posix()
-                        raise OpsError(f"cannot create directory over existing file: {bad}")
+                        raise OpsError(f"cannot create directory over existing file: {cur.relative_to(thread_root_resolved).as_posix()}")
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 if dest.is_symlink():
                     dest.unlink()
@@ -724,50 +590,33 @@ def cmd_rollback(args, core) -> int:
                     try:
                         _remove_empty_dir_tree(dest, thread_root_resolved)
                     except OSError:
-                        raise OpsError(
-                            f"cannot restore file {rel}: non-empty directory exists at path"
-                        )
+                        raise OpsError(f"cannot restore file {rel}: non-empty directory exists at path")
                 if mode == "120000":
-                    link_target = data.decode("utf-8", errors="surrogateescape")
-                    _atomic_replace_symlink(dest, link_target)
+                    _atomic_replace_symlink(dest, data.decode("utf-8", errors="surrogateescape"))
                 else:
-                    _atomic_write_bytes(dest, data, executable=(mode == "100755"), core=core)
+                    core._pool._atomic_write_bytes(dest, data, executable=(mode == "100755"))
 
             # 3. Optional forward commit when auto_commit is enabled and files changed.
             new_commit_sha, commit_warn = None, None
-            changed_files = bool(restore_list or remove_list)
-            if config["cycle"].get("auto_commit") and changed_files:
+            if config["cycle"].get("auto_commit") and (restore_list or remove_list):
                 head_files = plan["head_files"]
-                restore_repo_paths: set[str] = {
-                    repo_rel for _rel, repo_rel, _mode, _data in restore_list
-                }
-                remove_repo_paths: set[str] = {
-                    (rel if thread_prefix == Path(".") else (thread_prefix / rel).as_posix())
-                    for rel in remove_list
-                    if rel in head_files
-                } - restore_repo_paths
+                restore_repo_paths = {repo_rel for _rel, repo_rel, _mode, _data in restore_list}
+                remove_repo_paths = {_join_repo_rel(rel, thread_prefix) for rel in remove_list if rel in head_files} - restore_repo_paths
                 new_commit_sha, commit_warn = _forward_commit_rollback(
                     git_bin, toplevel, thread_prefix, thread, config,
-                    args.cycle, short_sha, restore_repo_paths, remove_repo_paths,
-                    has_head, core,
+                    args.cycle, short_sha, restore_repo_paths, remove_repo_paths, has_head, core,
                 )
 
             # 4. Append rollback record to cycles.jsonl (never truncate).
             number = len(cycles) + 1
             used_disk, _ = core.disk(thread.root)
             record_commit = new_commit_sha or short_sha
-            entry = {
-                "n": number,
-                "ts": core.now(),
-                "kind": "rollback",
-                "rollback_to": args.cycle,
-                "target_commit": short_sha,
-                "commit": record_commit,
+            core.append_jsonl(thread.store / "cycles.jsonl", {
+                "n": number, "ts": core.now(), "kind": "rollback",
+                "rollback_to": args.cycle, "target_commit": short_sha, "commit": record_commit,
                 "note": f"Rolled back thread files to cycle {args.cycle} ({short_sha}).",
-                "disk": used_disk,
-                "next": core.next_step(thread),
-            }
-            core.append_jsonl(thread.store / "cycles.jsonl", entry)
+                "disk": used_disk, "next": core.next_step(thread),
+            })
 
             # 5. Clear cleanup baseline, clear stale last_run, and refresh snapshot.json immediately.
             core.clear_cleanup_baseline(thread)
@@ -781,9 +630,7 @@ def cmd_rollback(args, core) -> int:
         f"restored {len(restore_list)}, removed {len(remove_list)} "
         f"[cycle {number}, commit {record_commit}]."
     )
-    if preserved_sealed:
-        names = ", ".join(preserved_sealed)
-        print(f"Note: preserved sealed {names} (differs from cycle {args.cycle}; seal kept intact).")
+    _print_preserved_sealed(preserved_sealed, args.cycle)
     if commit_warn:
         print(f"Note: {commit_warn}")
     return 0
@@ -792,6 +639,25 @@ def cmd_rollback(args, core) -> int:
 # ---------------------------------------------------------------------------
 # loom answer [--home THREAD] [--next STEP] MESSAGE
 # ---------------------------------------------------------------------------
+
+def _has_control_chars(text: str) -> bool:
+    return any((ord(ch) < 32 and ch not in "\t\n\r") or ord(ch) == 127 for ch in text)
+
+
+def _close_dangling_fence(text: str, core) -> str:
+    """If `text` ends inside an unclosed CommonMark fenced code block, append its closing fence."""
+    fence_char, fence_len = "", 0
+    for line in text.splitlines():
+        if fence_char:
+            stripped = line.lstrip(" ")
+            if len(line) - len(stripped) <= 3 and stripped.startswith(fence_char * fence_len) and not stripped.lstrip(fence_char).strip(" \t"):
+                fence_char, fence_len = "", 0
+            continue
+        match = core._MD_FENCE_OPEN_RE.match(line)
+        if match and (match.group(1)[0] != "`" or "`" not in match.group(2)):
+            fence_char, fence_len = match.group(1)[0], len(match.group(1))
+    return f"{text.rstrip()}\n{fence_char * fence_len}" if fence_char else text
+
 
 def _parse_state_sections(text: str, core=None) -> tuple[list[str], list[tuple[str, list[str]]]]:
     """Split STATE.md into preamble lines and an ordered list of (heading, body_lines)."""
@@ -805,9 +671,8 @@ def _parse_state_sections(text: str, core=None) -> tuple[list[str], list[tuple[s
     )
     for line, in_fence in lines_iter:
         if not in_fence and line.startswith("## "):
-            heading = line[3:].strip()
             body: list[str] = []
-            ordered.append((heading, body))
+            ordered.append((line[3:].strip(), body))
             current = body
         elif current is None:
             preamble.append(line)
@@ -815,15 +680,10 @@ def _parse_state_sections(text: str, core=None) -> tuple[list[str], list[tuple[s
             current.append(line)
     while preamble and not preamble[-1].strip():
         preamble.pop()
-    if not preamble:
-        preamble = ["# State"]
-    return preamble, ordered
+    return (preamble or ["# State"]), ordered
 
 
-def _render_state_sections(
-    preamble: list[str],
-    ordered: list[tuple[str, str]],
-) -> str:
+def _render_state_sections(preamble: list[str], ordered: list[tuple[str, str]]) -> str:
     blocks = ["\n".join(preamble).rstrip()]
     for heading, body in ordered:
         body_clean = body.strip()
@@ -835,17 +695,24 @@ def _next_step_hash(text: str, core) -> str:
     return hashlib.sha256(core.flat(text).encode()).hexdigest()[:12]
 
 
+def _guard_next_line(text: str) -> str:
+    return ("- " + text) if text.startswith(("## ", "```", "~~~")) else text
+
+
 def cmd_answer(args, core) -> int:
+    if not isinstance(args.message, str) or _has_control_chars(args.message):
+        raise OpsError("answer message must not contain NUL or control characters")
     flat_msg = core.flat(args.message)
     if not flat_msg or core.blank(flat_msg):
         raise OpsError("answer message must not be blank")
     flat_next: str | None = None
     if args.next_step is not None:
+        if not isinstance(args.next_step, str) or _has_control_chars(args.next_step):
+            raise OpsError("--next must not contain NUL or control characters")
         flat_next = core.flat(args.next_step)
         if not flat_next or core.blank(flat_next):
             raise OpsError("--next must not be blank")
-        if flat_next.startswith("## "):
-            flat_next = "- " + flat_next
+        flat_next = _guard_next_line(flat_next)
 
     thread = core.Thread(args.home)
     config = thread.config()
@@ -857,101 +724,90 @@ def cmd_answer(args, core) -> int:
             raise OpsError(
                 f"{core.CHARTER} is {sealed}; seal the thread with `loom seal` before running `loom answer`"
             )
-        if state_path.is_symlink():
-            raise OpsError(f"{core.STATE} must be a regular file, not a symlink")
-        if not state_path.is_file():
-            raise OpsError(f"{core.STATE} is missing or empty; create it before running `loom answer`")
         try:
-            text = state_path.read_text(encoding="utf-8-sig")
-        except (UnicodeDecodeError, OSError) as exc:
-            raise OpsError(f"{core.STATE} could not be read: {exc}") from exc
-        if not text.strip():
+            text = core._read_regular_text(state_path, label=core.STATE, missing_ok=True, reject_nul=True)
+        except core.LoomError as exc:
+            raise OpsError(str(exc)) from exc
+        if text is None or not text.strip():
             raise OpsError(f"{core.STATE} is missing or empty; create it before running `loom answer`")
         return text
 
     _load_sealed_state()
     cycles = thread.cycles()
     lock = core.ThreadLock(thread)
-    lock.acquire({
-        "pid": os.getpid(), "agent": "answer", "started": core.now(),
-        "cycle": len(cycles) + 1, "gpu": "", "gpu_mode": "",
-    })
+    lock.acquire({"pid": os.getpid(), "agent": "answer", "started": core.now(), "cycle": len(cycles) + 1, "gpu": "", "gpu_mode": ""})
     try:
-        # Re-validate under ThreadLock to avoid TOCTOU races.
-        state_text = _load_sealed_state()
+        # Strict lock hierarchy: ThreadLock -> .loom/done.lock; re-validate inside both locks.
+        with core._pool._exclusive_lock(thread.store / "done.lock"):
+            state_text = _load_sealed_state()
+            cycles = thread.cycles()
+            prev_next_hash = core.next_step(thread)
+            last_cycle_next_hash = str(cycles[-1].get("next") or "") if cycles else ""
+            forbidden_hashes = {h for h in (prev_next_hash, last_cycle_next_hash) if h}
 
-        cycles = thread.cycles()
-        prev_next_hash = core.next_step(thread)
-        last_cycle_next_hash = str(cycles[-1].get("next") or "") if cycles else ""
-        forbidden_hashes = {h for h in (prev_next_hash, last_cycle_next_hash) if h}
+            preamble, raw_sections = _parse_state_sections(state_text, core)
+            # Preserve original heading casing and all custom sections; deduplicate the 3
+            # standard Loom headings by keeping their last occurrence (matching core.sections).
+            standard_keys = ("big picture", "next", "waiting on the researcher")
+            last_idx = {h.lower(): idx for idx, (h, _b) in enumerate(raw_sections) if h.lower() in standard_keys}
 
-        preamble, raw_sections = _parse_state_sections(state_text, core)
-        # Preserve original heading casing and all custom sections; deduplicate the 3
-        # standard Loom headings by keeping their last occurrence (matching core.sections).
-        standard_keys = ("big picture", "next", "waiting on the researcher")
-        last_idx: dict[str, int] = {}
-        for idx, (heading, _body) in enumerate(raw_sections):
-            low = heading.lower()
-            if low in standard_keys:
-                last_idx[low] = idx
+            sec_map = core.sections(state_text)
+            old_big = (sec_map.get("big picture") or "").strip()
+            old_next = (sec_map.get("next") or "").strip()
 
-        sec_map = core.sections(state_text)
-        old_big = (sec_map.get("big picture") or "").strip()
-        old_next = (sec_map.get("next") or "").strip()
+            date_str = core.now()[:10]
+            decision_line = f"- Researcher decision ({date_str}): {flat_msg}"
+            new_big = decision_line if core.blank(old_big) else f"{_close_dangling_fence(old_big, core)}\n{decision_line}"
 
-        date_str = core.now()[:10]
-        decision_line = f"- Researcher decision ({date_str}): {flat_msg}"
-        new_big = decision_line if core.blank(old_big) else f"{old_big}\n{decision_line}"
-
-        if flat_next is not None:
-            new_next = flat_next
-        elif not core.blank(old_next):
-            new_next = f"{core.first_line(old_next)} — apply researcher decision: {core.clip(flat_msg, 160)}"
-        else:
-            new_next = f"Apply researcher decision: {core.clip(flat_msg, 180)}"
-
-        if _next_step_hash(new_next, core) in forbidden_hashes:
-            new_next = f"{new_next} (answered)"
-        suffix_n = 2
-        while _next_step_hash(new_next, core) in forbidden_hashes:
-            new_next = f"{new_next} ({date_str}-{suffix_n})"
-            suffix_n += 1
-
-        new_bodies = {
-            "big picture": new_big,
-            "next": new_next,
-            "waiting on the researcher": "Nothing.",
-        }
-        canonical_titles = {
-            "big picture": "Big picture",
-            "next": "Next",
-            "waiting on the researcher": "Waiting on the researcher",
-        }
-
-        rebuilt: list[tuple[str, str]] = []
-        placed: set[str] = set()
-        for idx, (heading, body_lines) in enumerate(raw_sections):
-            low = heading.lower()
-            if low in standard_keys:
-                if idx != last_idx[low]:
-                    continue
-                rebuilt.append((heading, new_bodies[low]))
-                placed.add(low)
+            if flat_next is not None:
+                new_next = flat_next
+            elif not core.blank(old_next):
+                new_next = _guard_next_line(
+                    f"{core.first_line(old_next)} — apply researcher decision: {core.clip(flat_msg, 160)}"
+                )
             else:
-                rebuilt.append((heading, "\n".join(body_lines).strip()))
+                new_next = f"Apply researcher decision: {core.clip(flat_msg, 180)}"
 
-        for key in standard_keys:
-            if key not in placed:
-                rebuilt.append((canonical_titles[key], new_bodies[key]))
+            if _next_step_hash(new_next, core) in forbidden_hashes:
+                new_next = f"{new_next} (answered)"
+            suffix_n = 2
+            while _next_step_hash(new_next, core) in forbidden_hashes:
+                new_next = f"{new_next} ({date_str}-{suffix_n})"
+                suffix_n += 1
 
-        rendered = _render_state_sections(preamble, rebuilt)
-        core.atomic_write(state_path, rendered)
-        core.clear_last_run(thread)
+            new_bodies = {"big picture": new_big, "next": new_next, "waiting on the researcher": "Nothing."}
+            canonical_titles = {
+                "big picture": "Big picture", "next": "Next",
+                "waiting on the researcher": "Waiting on the researcher",
+            }
+            rebuilt: list[tuple[str, str]] = []
+            placed: set[str] = set()
+            for idx, (heading, body_lines) in enumerate(raw_sections):
+                low = heading.lower()
+                if low in standard_keys:
+                    if idx != last_idx[low]:
+                        continue
+                    rebuilt.append((heading, new_bodies[low]))
+                    placed.add(low)
+                else:
+                    rebuilt.append((heading, "\n".join(body_lines).strip()))
+            missing_keys = [k for k in standard_keys if k not in placed]
+            if missing_keys:
+                if rebuilt:
+                    last_h, last_b = rebuilt[-1]
+                    rebuilt[-1] = (last_h, _close_dangling_fence(last_b, core))
+                else:
+                    preamble = _close_dangling_fence("\n".join(preamble), core).splitlines()
+                for key in missing_keys:
+                    rebuilt.append((canonical_titles[key], new_bodies[key]))
+
+            rendered = _render_state_sections(preamble, rebuilt)
+            core.atomic_write(state_path, rendered)
+            core.clear_last_run(thread)
     finally:
         lock.release()
 
-    line_count = len(rendered.splitlines())
-    limit = int(config["budget"]["state_lines"])
+    line_count, limit = len(rendered.splitlines()), int(config["budget"]["state_lines"])
     print(f"Answered {thread.root.name}: updated {core.STATE} and cleared waiting state.")
     print(f"  next  {core.clip(new_next, 110)}")
     if line_count > limit:
@@ -965,21 +821,6 @@ def cmd_answer(args, core) -> int:
 # ---------------------------------------------------------------------------
 # loom report [FOLDERS...] [--json | --csv]
 # ---------------------------------------------------------------------------
-
-def _as_int(value, default: int = 0) -> int:
-    if isinstance(value, bool) or value is None:
-        return default
-    if isinstance(value, int):
-        return value
-    if isinstance(value, float):
-        return int(value) if math.isfinite(value) else default
-    if isinstance(value, str):
-        try:
-            return int(value.strip())
-        except ValueError:
-            return default
-    return default
-
 
 def _as_nonneg_int(value) -> int | None:
     if isinstance(value, bool) or value is None:
@@ -1006,7 +847,7 @@ def _as_float(value) -> float | None:
 
 
 def _concrete_gpu_count(raw_gpu, core) -> int:
-    if not raw_gpu or isinstance(raw_gpu, bool):
+    if raw_gpu is None or raw_gpu == "" or isinstance(raw_gpu, bool):
         return 0
     try:
         parsed = core.parse_gpu_spec(raw_gpu)
@@ -1015,21 +856,6 @@ def _concrete_gpu_count(raw_gpu, core) -> int:
     if not parsed or parsed.lower() == "none" or core._pool.pool_request_count(parsed) > 0:
         return 0
     return len([tok for tok in parsed.split(",") if tok.strip()])
-
-
-def _parse_iso_ts(raw) -> _dt.datetime | None:
-    if not isinstance(raw, str) or not raw.strip():
-        return None
-    val = raw.strip()
-    if val.endswith("Z"):
-        val = val[:-1] + "+00:00"
-    try:
-        dt = _dt.datetime.fromisoformat(val)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=_dt.timezone.utc)
-        return dt
-    except ValueError:
-        return None
 
 
 _REPORT_ZERO_FIELDS = {
@@ -1045,78 +871,44 @@ _REPORT_ZERO_FIELDS = {
 }
 
 
-def _error_report_row(root: Path, exc: Exception) -> dict:
+def _error_report_row(root: Path, exc: Exception, core) -> dict:
     return {
         **_REPORT_ZERO_FIELDS,
         "thread": root.name, "root": str(root), "status": "error", "sealed": "error",
         "finished": False, "verified": False, "finished_verified": False,
         "finished_unverified": False, "within_budget": False, "running": False,
         "principle_ratio": None, "last_exit_code": None, "median_cycle_seconds": None,
-        "gpu_config": "", "agents": [], "error": str(exc), "last_stop_reason": "",
+        "gpu_config": "", "agents": [], "error": core.flat(str(exc)), "last_stop_reason": "",
         "total_cycle_seconds": 0.0, "total_gpu_seconds": 0.0,
     }
 
 
 def _collect_thread_metrics(root: Path, core) -> tuple[dict, dict | None]:
     thread = core.Thread(str(root))
-    config = thread.config()
-    cycles = thread.cycles()
-    report = core.inspect(thread)
-    live = core.running_info(thread)
-    files_count = int(report["files"])
-    depth = int(report["depth"])
-    state_lines = int(report["state_lines"])
+    config, cycles, report, live = thread.config(), thread.cycles(), core.inspect(thread), core.running_info(thread)
     budget = config["budget"]
-
     last = cycles[-1] if cycles else None
     finished = bool(report["finished"])
-    verified = bool(
-        finished
-        and last
-        and last.get("kind") == "finished"
-        and bool(last.get("verified"))
-    )
-
+    verified = bool(finished and last and last.get("kind") == "finished" and bool(last.get("verified")))
     last_run = core.load_last_run(thread)
-    last_run_failed = bool(core.is_last_run_failed(last_run, cycles, finished=finished))
-    is_waiting = bool(core.is_thread_waiting(thread, cycles))
-
-    if live is not None:
-        status = "running"
-    elif finished:
-        status = "finished"
-    elif last_run_failed:
-        status = "failed"
-    elif is_waiting:
-        status = "waiting"
-    else:
-        status = "idle"
+    status = "running" if live is not None else core._thread_idle_status(thread, report, cycles, last_run)
 
     kind_counts = {k: 0 for k in ("principle", "detail", "stepback", "cleanup", "waiting", "finished", "rollback")}
-    oscillations = 0
-    work_nexts: list[str] = []
-    stepback_code_edits = 0
-    baseline_missing_cycles = 0
-    net_loc_delta = 0
-    net_bytes_delta = 0
-    lines_added = 0
-    lines_deleted = 0
+    oscillations = stepback_code_edits = baseline_missing_cycles = commits = 0
+    net_loc_delta = net_bytes_delta = lines_added = lines_deleted = 0
+    total_tokens_in = total_tokens_out = 0
     disk_peak = int(report["disk"])
-    commits = 0
+    work_nexts: list[str] = []
     agents_seen: list[str] = []
     agents_set: set[str] = set()
-    first_ts: _dt.datetime | None = None
-    last_ts: _dt.datetime | None = None
+    first_ts = last_ts = None
     cycle_durations: list[float] = []
     total_gpu_seconds = 0.0
-    total_tokens_in = 0
-    total_tokens_out = 0
 
     for cycle in cycles:
         kind = str(cycle.get("kind") or "")
         if kind in kind_counts:
             kind_counts[kind] += 1
-
         if kind in ("stepback", "rollback"):
             work_nexts = []
         elif kind in core.WORK:
@@ -1130,111 +922,64 @@ def _collect_thread_metrics(root: Path, core) -> tuple[dict, dict | None]:
         if isinstance(diff, dict):
             if diff.get("baseline_missing"):
                 baseline_missing_cycles += 1
-            if kind == "stepback" and _as_int(diff.get("code_changed", 0)) > 0:
+            if kind == "stepback" and core._safe_int(diff.get("code_changed"), 0) > 0:
                 stepback_code_edits += 1
-            net_loc_delta += _as_int(diff.get("loc_delta", 0))
-            net_bytes_delta += _as_int(diff.get("bytes_delta", 0))
-            lines_added += _as_int(diff.get("lines_added", 0))
-            lines_deleted += _as_int(diff.get("lines_deleted", 0))
+            net_loc_delta += core._safe_int(diff.get("loc_delta"), 0)
+            net_bytes_delta += core._safe_int(diff.get("bytes_delta"), 0)
+            lines_added += core._safe_int(diff.get("lines_added"), 0)
+            lines_deleted += core._safe_int(diff.get("lines_deleted"), 0)
 
-        dur = _as_float(cycle.get("duration_s"))
-        if dur is not None:
+        if (dur := _as_float(cycle.get("duration_s"))) is not None:
             cycle_durations.append(dur)
-            gpu_count = _concrete_gpu_count(cycle.get("gpu"), core)
-            if gpu_count > 0:
+            if (gpu_count := _concrete_gpu_count(cycle.get("gpu"), core)) > 0:
                 total_gpu_seconds += dur * gpu_count
-
-        tin = _as_nonneg_int(cycle.get("tokens_in"))
-        if tin is not None:
+        if (tin := _as_nonneg_int(cycle.get("tokens_in"))) is not None:
             total_tokens_in += tin
-        tout = _as_nonneg_int(cycle.get("tokens_out"))
-        if tout is not None:
+        if (tout := _as_nonneg_int(cycle.get("tokens_out"))) is not None:
             total_tokens_out += tout
-
         c_disk = cycle.get("disk")
         if isinstance(c_disk, (int, float)) and not isinstance(c_disk, bool) and math.isfinite(c_disk):
             disk_peak = max(disk_peak, int(c_disk))
-
         if cycle.get("commit"):
             commits += 1
-
-        ag = str(cycle.get("agent") or "").strip()
-        if ag and ag not in agents_set:
+        if (ag := core.flat(str(cycle.get("agent") or ""))) and ag not in agents_set:
             agents_set.add(ag)
             agents_seen.append(ag)
-
-        dt = _parse_iso_ts(cycle.get("ts"))
-        if dt is not None:
-            if first_ts is None:
-                first_ts = dt
+        if (dt := core._parse_utc(cycle.get("ts"))) is not None:
+            first_ts = dt if first_ts is None else first_ts
             last_ts = dt
 
     work_total = kind_counts["principle"] + kind_counts["detail"]
-    principle_ratio = round(kind_counts["principle"] / work_total, 4) if work_total > 0 else None
-    elapsed_seconds = (
-        max(0, int(round((last_ts - first_ts).total_seconds())))
-        if first_ts is not None and last_ts is not None
-        else 0
-    )
-    total_cycle_seconds = round(sum(cycle_durations), 3)
-    median_cycle_seconds = round(float(statistics.median(cycle_durations)), 3) if cycle_durations else None
-    total_gpu_seconds = round(total_gpu_seconds, 3)
-
-    if isinstance(last_run, dict):
-        raw_rc = last_run.get("exit_code")
-        last_exit_code = None if (raw_rc is None or isinstance(raw_rc, bool)) else _as_int(raw_rc, 0)
-        last_stop_reason = str(last_run.get("reason") or "")
-    else:
-        last_exit_code = None
-        last_stop_reason = ""
+    raw_rc = last_run.get("exit_code") if isinstance(last_run, dict) else None
+    last_exit_code = None if (raw_rc is None or isinstance(raw_rc, bool)) else core._safe_int(raw_rc, 0)
+    last_stop_reason = str(last_run.get("reason") or "") if isinstance(last_run, dict) else ""
 
     row = {
-        "thread": thread.root.name,
-        "root": str(thread.root),
-        "status": status,
-        "sealed": report["sealed"],
-        "finished": finished,
-        "verified": verified,
-        "finished_verified": bool(finished and verified),
-        "finished_unverified": bool(finished and not verified),
-        "cycles_total": len(cycles),
-        "cycles_principle": kind_counts["principle"],
-        "cycles_detail": kind_counts["detail"],
-        "cycles_stepback": kind_counts["stepback"],
-        "cycles_cleanup": kind_counts["cleanup"],
-        "cycles_waiting": kind_counts["waiting"],
-        "cycles_finished": kind_counts["finished"],
-        "rollbacks": kind_counts["rollback"],
-        "principle_ratio": principle_ratio,
-        "oscillations": oscillations,
-        "stepback_code_edits": stepback_code_edits,
+        "thread": thread.root.name, "root": str(thread.root), "status": status, "sealed": report["sealed"],
+        "finished": finished, "verified": verified,
+        "finished_verified": bool(finished and verified), "finished_unverified": bool(finished and not verified),
+        "cycles_total": len(cycles), "cycles_principle": kind_counts["principle"],
+        "cycles_detail": kind_counts["detail"], "cycles_stepback": kind_counts["stepback"],
+        "cycles_cleanup": kind_counts["cleanup"], "cycles_waiting": kind_counts["waiting"],
+        "cycles_finished": kind_counts["finished"], "rollbacks": kind_counts["rollback"],
+        "principle_ratio": round(kind_counts["principle"] / work_total, 4) if work_total > 0 else None,
+        "oscillations": oscillations, "stepback_code_edits": stepback_code_edits,
         "baseline_missing_cycles": baseline_missing_cycles,
-        "files": files_count,
-        "files_budget": int(budget["files"]),
-        "depth": depth,
-        "depth_budget": int(budget["depth"]),
-        "state_lines": state_lines,
-        "state_lines_budget": int(budget["state_lines"]),
-        "within_budget": not bool(report["budget_problems"]),
-        "budget_violations": len(report["budget_problems"]),
-        "net_loc_delta": net_loc_delta,
-        "net_bytes_delta": net_bytes_delta,
-        "lines_added": lines_added,
-        "lines_deleted": lines_deleted,
-        "disk_peak_pct": disk_peak,
-        "commits": commits,
-        "elapsed_seconds": elapsed_seconds,
+        "files": int(report["files"]), "files_budget": int(budget["files"]),
+        "depth": int(report["depth"]), "depth_budget": int(budget["depth"]),
+        "state_lines": int(report["state_lines"]), "state_lines_budget": int(budget["state_lines"]),
+        "within_budget": not bool(report["budget_problems"]), "budget_violations": len(report["budget_problems"]),
+        "net_loc_delta": net_loc_delta, "net_bytes_delta": net_bytes_delta,
+        "lines_added": lines_added, "lines_deleted": lines_deleted,
+        "disk_peak_pct": disk_peak, "commits": commits,
+        "elapsed_seconds": max(0, int(round((last_ts - first_ts).total_seconds()))) if (first_ts and last_ts) else 0,
         "gpu_config": core.parse_gpu_spec(config["resources"].get("gpu", "")),
-        "running": live is not None,
-        "agents": agents_seen,
-        "error": "",
-        "last_exit_code": last_exit_code,
-        "last_stop_reason": last_stop_reason,
-        "total_cycle_seconds": total_cycle_seconds,
-        "median_cycle_seconds": median_cycle_seconds,
-        "total_gpu_seconds": total_gpu_seconds,
-        "total_tokens_in": total_tokens_in,
-        "total_tokens_out": total_tokens_out,
+        "running": live is not None, "agents": agents_seen, "error": "",
+        "last_exit_code": last_exit_code, "last_stop_reason": last_stop_reason,
+        "total_cycle_seconds": round(sum(cycle_durations), 3),
+        "median_cycle_seconds": round(float(statistics.median(cycle_durations)), 3) if cycle_durations else None,
+        "total_gpu_seconds": round(total_gpu_seconds, 3),
+        "total_tokens_in": total_tokens_in, "total_tokens_out": total_tokens_out,
     }
     return row, live
 
@@ -1243,53 +988,34 @@ def _build_portfolio_summary(rows: list[dict], gpu_owners: dict[str, list[str]],
     total = len(rows)
     finished = sum(1 for r in rows if r["finished"])
     finished_verified = sum(1 for r in rows if r["finished_verified"])
-    finished_unverified = sum(1 for r in rows if r["finished_unverified"])
     within_budget = sum(1 for r in rows if r["within_budget"] and r["status"] != "error")
-    running = sum(1 for r in rows if r["status"] == "running")
-    failed = sum(1 for r in rows if r["status"] == "failed")
-    waiting = sum(1 for r in rows if r["status"] == "waiting")
-    idle = sum(1 for r in rows if r["status"] == "idle")
-    errors = sum(1 for r in rows if r["status"] == "error")
-
     total_principle = sum(r["cycles_principle"] for r in rows)
-    total_detail = sum(r["cycles_detail"] for r in rows)
-    total_work = total_principle + total_detail
-    principle_ratio = round(total_principle / total_work, 4) if total_work > 0 else None
-    total_gpu_seconds = round(sum(float(r.get("total_gpu_seconds") or 0.0) for r in rows), 3)
-    total_tokens_in = sum(int(r.get("total_tokens_in") or 0) for r in rows)
-    total_tokens_out = sum(int(r.get("total_tokens_out") or 0) for r in rows)
-
-    gpu_conflicts = sum(1 for owners in gpu_owners.values() if len(owners) > 1)
+    total_work = total_principle + sum(r["cycles_detail"] for r in rows)
     leases = core._pool_leases_for(roots[0] if roots else Path.cwd())
-    active_gpu_leases = sum(1 for holder in leases.values() if holder is not None)
-    active_cooldowns = len(core._agents.active_cooldowns())
-
     return {
-        "threads_total": total,
-        "threads_finished": finished,
-        "threads_verified": finished_verified,
-        "finished_verified": finished_verified,
-        "finished_unverified": finished_unverified,
+        "threads_total": total, "threads_finished": finished,
+        "threads_verified": finished_verified, "finished_verified": finished_verified,
+        "finished_unverified": sum(1 for r in rows if r["finished_unverified"]),
         "threads_within_budget": within_budget,
-        "threads_running": running,
-        "threads_failed": failed,
-        "threads_waiting": waiting,
-        "threads_idle": idle,
-        "threads_error": errors,
+        "threads_running": sum(1 for r in rows if r["status"] == "running"),
+        "threads_failed": sum(1 for r in rows if r["status"] == "failed"),
+        "threads_waiting": sum(1 for r in rows if r["status"] == "waiting"),
+        "threads_idle": sum(1 for r in rows if r["status"] == "idle"),
+        "threads_error": sum(1 for r in rows if r["status"] == "error"),
         "completion_rate": round(finished / total, 4) if total > 0 else 0.0,
         "budget_compliance_rate": round(within_budget / total, 4) if total > 0 else 0.0,
         "cycles_total": sum(r["cycles_total"] for r in rows),
         "rollbacks_total": sum(r["rollbacks"] for r in rows),
         "baseline_missing_cycles_total": sum(r["baseline_missing_cycles"] for r in rows),
-        "principle_ratio": principle_ratio,
+        "principle_ratio": round(total_principle / total_work, 4) if total_work > 0 else None,
         "oscillations_total": sum(r["oscillations"] for r in rows),
         "stepback_code_edits_total": sum(r["stepback_code_edits"] for r in rows),
-        "total_gpu_seconds": total_gpu_seconds,
-        "total_tokens_in": total_tokens_in,
-        "total_tokens_out": total_tokens_out,
-        "gpu_conflicts": gpu_conflicts,
-        "active_gpu_leases": active_gpu_leases,
-        "active_cooldowns": active_cooldowns,
+        "total_gpu_seconds": round(sum(float(r.get("total_gpu_seconds") or 0.0) for r in rows), 3),
+        "total_tokens_in": sum(int(r.get("total_tokens_in") or 0) for r in rows),
+        "total_tokens_out": sum(int(r.get("total_tokens_out") or 0) for r in rows),
+        "gpu_conflicts": sum(1 for owners in gpu_owners.values() if len(owners) > 1),
+        "active_gpu_leases": sum(1 for holder in leases.values() if holder is not None),
+        "active_cooldowns": len(core._agents.active_cooldowns()),
     }
 
 
@@ -1302,46 +1028,34 @@ def _render_report_table(rows: list[dict], summary: dict, core) -> str:
     for row in rows:
         if row["status"] == "error":
             errors.append((row["thread"], row["error"]))
-            out.append(
-                f"  {core.clip(row['thread'], 18):<18} {'error':<9} {'-':>4} {'-':>7} "
-                f"{'-':<8} {'-':>7} {'-':>3} {'-':>2} {'-':<8} -"
-            )
+            out.append(f"  {core.clip(core.flat(row['thread']), 18):<18} {'error':<9} {'-':>4} {'-':>7} {'-':<8} {'-':>7} {'-':>3} {'-':>2} {'-':<8} -")
             continue
         pd = f"{row['cycles_principle']}/{row['cycles_detail']}"
-        b_txt = (
-            f"{row['files']}/{row['files_budget']}"
-            if row["within_budget"]
-            else f"{row['files']}/{row['files_budget']}!"
-        )
+        b_txt = f"{row['files']}/{row['files_budget']}" + ("" if row["within_budget"] else "!")
         loc = row["net_loc_delta"]
         loc_txt = f"+{loc}" if loc >= 0 else str(loc)
-        gpu_txt = row["gpu_config"] or "-"
-        ag_txt = ",".join(row["agents"]) if row["agents"] else "-"
         out.append(
-            f"  {core.clip(row['thread'], 18):<18} {row['status']:<9} {row['cycles_total']:>4} "
+            f"  {core.clip(core.flat(row['thread']), 18):<18} {row['status']:<9} {row['cycles_total']:>4} "
             f"{pd:>7} {b_txt:<8} {loc_txt:>7} {row['oscillations']:>3} {row['rollbacks']:>2} "
-            f"{core.clip(gpu_txt, 8):<8} {core.clip(ag_txt, 30)}"
+            f"{core.clip(row['gpu_config'] or '-', 8):<8} {core.clip(','.join(row['agents']) or '-', 30)}"
         )
 
     pr = f"{summary['principle_ratio']:.2f}" if summary["principle_ratio"] is not None else "-"
-    comp = f"{summary['completion_rate'] * 100:.0f}%"
-    budg = f"{summary['budget_compliance_rate'] * 100:.0f}%"
     failed_part = f", {summary['threads_failed']} failed" if summary["threads_failed"] else ""
     tok_part = (
         f", {summary['total_tokens_in']}/{summary['total_tokens_out']} tokens (in/out)"
-        if summary["total_tokens_in"] > 0 or summary["total_tokens_out"] > 0
-        else ""
+        if summary["total_tokens_in"] > 0 or summary["total_tokens_out"] > 0 else ""
     )
     out += [
         "",
         (
             f"Portfolio: {summary['threads_finished']}/{summary['threads_total']} finished "
-            f"({comp}; {summary['finished_verified']} verified, "
+            f"({summary['completion_rate'] * 100:.0f}%; {summary['finished_verified']} verified, "
             f"{summary['finished_unverified']} unverified{failed_part}), "
-            f"{summary['threads_within_budget']}/{summary['threads_total']} within budget ({budg}), "
+            f"{summary['threads_within_budget']}/{summary['threads_total']} within budget "
+            f"({summary['budget_compliance_rate'] * 100:.0f}%), "
             f"{summary['cycles_total']} cycles (principle ratio {pr}), "
-            f"{summary['oscillations_total']} oscillations, "
-            f"{summary['rollbacks_total']} rollbacks."
+            f"{summary['oscillations_total']} oscillations, {summary['rollbacks_total']} rollbacks."
         ),
         (
             f"Resources: {summary['gpu_conflicts']} GPU conflict(s), "
@@ -1351,10 +1065,7 @@ def _render_report_table(rows: list[dict], summary: dict, core) -> str:
         ),
     ]
     if errors:
-        out.append("")
-        out.append("Errors:")
-        for name, msg in errors:
-            out.append(f"  {name}: {msg}")
+        out += ["", "Errors:", *(f"  {core.flat(name)}: {msg}" for name, msg in errors)]
     return "\n".join(out) + "\n"
 
 
@@ -1362,14 +1073,12 @@ def cmd_report(args, core) -> int:
     roots = core.discover_threads(args.folders, args.home)
     if not roots:
         msg = "No threads here. A thread is a folder with a CHARTER.md; `loom init NAME` makes one."
-        stream = sys.stderr if (args.json or args.csv) else sys.stdout
-        print(msg, file=stream)
+        print(msg, file=(sys.stderr if (args.json or args.csv) else sys.stdout))
         return 1
 
     rows: list[dict] = []
     gpu_owners: dict[str, list[str]] = {}
     had_error = False
-
     for root in roots:
         try:
             row, live = _collect_thread_metrics(root, core)
@@ -1377,20 +1086,13 @@ def cmd_report(args, core) -> int:
             core._record_live_gpu_owners(live, row["thread"], gpu_owners)
         except (core.LoomError, core._pool.PoolError, core._agents.AgentError, OSError) as exc:
             had_error = True
-            rows.append(_error_report_row(root, exc))
+            rows.append(_error_report_row(root, exc, core))
 
     summary = _build_portfolio_summary(rows, gpu_owners, roots, core)
-
     if args.json:
-        payload = {"ts": core.now(), "threads": rows, "summary": summary}
-        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        print(json.dumps({"ts": core.now(), "threads": rows, "summary": summary}, indent=2, ensure_ascii=False, allow_nan=False))
     elif args.csv:
-        writer = csv.DictWriter(
-            sys.stdout,
-            fieldnames=REPORT_CSV_COLUMNS,
-            extrasaction="ignore",
-            lineterminator="\n",
-        )
+        writer = csv.DictWriter(sys.stdout, fieldnames=REPORT_CSV_COLUMNS, extrasaction="ignore", lineterminator="\n")
         writer.writeheader()
         for row in rows:
             csv_row = dict(row)
@@ -1401,7 +1103,6 @@ def cmd_report(args, core) -> int:
             writer.writerow(csv_row)
     else:
         sys.stdout.write(_render_report_table(rows, summary, core))
-
     return 1 if had_error else 0
 
 
@@ -1462,7 +1163,7 @@ def _doctor_resolve_target(args, core) -> tuple[Path, bool, object | None, str |
         try:
             if not target_dir.exists():
                 explicit_missing = True
-            elif core._safe_is_file(target_dir / core.CHARTER):
+            elif core._has_lstat_entry(target_dir / core.CHARTER):
                 thread = core.Thread(str(target_dir))
         except (core.LoomError, OSError) as exc:
             explicit_error = str(exc)
