@@ -388,25 +388,61 @@ def clear_cooldown(provider: str, now_ts: float | None = None) -> None:
         _atomic_write_json(path, {"version": 1, "entries": _prune_cooldowns(data, ts, exclude=provider)})
 
 
-def load_user_aliases() -> dict:
-    raw = os.environ.get("LOOM_AGENTS_FILE")
-    path = Path(raw).expanduser() if raw else Path.home() / ".loom" / "agents.toml"
-    if not path.is_file():
-        return {}
+_CLI_ALIAS_KEYS = frozenset({"cmd", "model", "model_flag", "stdin", "provider"})
+_API_ALIAS_KEYS = frozenset({
+    "api_base", "model", "style", "key_env", "api_key", "max_turns", "max_tokens", "provider",
+})
+
+
+def user_aliases_path() -> Path:
+    raw = (os.environ.get("LOOM_AGENTS_FILE") or "").strip()
+    return Path(raw).expanduser() if raw else Path.home() / ".loom" / "agents.toml"
+
+
+def _read_user_aliases_file(path: Path | None = None) -> tuple[bool, dict]:
+    target = user_aliases_path() if path is None else path
     try:
-        data = tomllib.loads(path.read_text(encoding="utf-8-sig"))
+        fh, _st, err = _open_regular_read(target, str(target), nofollow=True)
+    except OSError as exc:
+        raise AgentError(f"{target} could not be read: {exc}")
+    if err is not None:
+        if err.startswith("error: file not found:"):
+            return False, {}
+        suffix = ", not a symlink" if err.startswith("error: symlink ") else ""
+        raise AgentError(f"{target} must be a regular file{suffix}")
+    assert fh is not None
+    try:
+        with fh:
+            data = tomllib.loads(fh.read().decode("utf-8-sig"))
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
-        raise AgentError(f"{path} is not valid TOML: {exc}")
-    if isinstance(data.get("agents"), dict) and len(data) == 1:
-        return data["agents"]
-    return data
+        raise AgentError(f"{target} is not valid TOML: {exc}")
+    aliases = data["agents"] if (isinstance(data.get("agents"), dict) and len(data) == 1) else data
+    for name, entry in aliases.items():
+        if not isinstance(name, str) or not name.strip() or name != name.strip() \
+                or any(ch in name for ch in ("@", ",", "\x00", "\r", "\n")):
+            raise AgentError(f"{target}: invalid agent alias name {name!r}")
+        if not isinstance(entry, (str, list, dict)):
+            raise AgentError(f"{target}: agent alias {name!r} must be a string, list, or table")
+    for name in aliases:
+        resolve_specs(name, user_aliases=aliases, _allow_missing_model=True)
+    return True, aliases
+
+
+def load_user_aliases() -> dict:
+    return _read_user_aliases_file()[1]
 
 
 def _split_specs(raw: str | list[str]) -> list[str]:
     if isinstance(raw, list):
-        items = [str(part).strip() for part in raw]
+        if any(not isinstance(part, str) for part in raw):
+            raise AgentError("agent specification list must contain only strings")
+        items = [part.strip() for part in raw]
+    elif isinstance(raw, str):
+        items = [part.strip() for part in raw.split(",")]
     else:
-        items = [part.strip() for part in str(raw).split(",")]
+        raise AgentError("agent specification must be a string or list of strings")
+    if any("\x00" in item for item in items):
+        raise AgentError("agent specification must not contain NUL")
     cleaned = [item for item in items if item]
     if not cleaned:
         raise AgentError("empty agent specification")
@@ -417,22 +453,22 @@ def resolve_specs(
     spec: str | list[str],
     thread_agents: dict | None = None,
     user_aliases: dict | None = None,
+    *,
+    _allow_missing_model: bool = False,
 ) -> list[AgentSpec]:
     """Expand a spec string or fallback list into concrete AgentSpec entries."""
     aliases: dict = {}
-    if user_aliases is None:
-        aliases.update(load_user_aliases())
-    else:
-        aliases.update(user_aliases)
+    aliases.update(load_user_aliases() if user_aliases is None else user_aliases)
     if thread_agents:
         aliases.update(thread_agents)
-
     out: list[AgentSpec] = []
 
     def expand(item: str, seen: frozenset[str], model_override: str | None = None) -> None:
         token = item.strip()
         if not token:
             raise AgentError("empty agent specification")
+        if any(c in token for c in ("\x00", "\r", "\n")):
+            raise AgentError("agent specification must not contain control characters")
         if token in aliases:
             if token in seen:
                 raise AgentError(f"circular agent alias: {token}")
@@ -442,7 +478,7 @@ def resolve_specs(
                     expand(sub, seen | {token}, model_override)
                 return
             if isinstance(entry, dict):
-                out.append(_from_alias_table(token, entry, model_override))
+                out.append(_from_alias_table(token, entry, model_override, allow_missing_model=_allow_missing_model))
                 return
             raise AgentError(f"invalid agent alias {token!r}")
 
@@ -465,17 +501,19 @@ def resolve_specs(
                 return
 
         if provider_key == "app":
+            if model:
+                raise AgentError("agent 'app' does not accept a model override")
             out.append(AgentSpec(label="app", kind="app", provider=""))
             return
 
         if provider_key in CLI_PRESETS:
+            if model and "{prompt}" in model:
+                raise AgentError(f"invalid model name: {model!r}")
             binary, base_args, model_flag, pmode = CLI_PRESETS[provider_key]
-            cmd = [binary, *base_args]
-            if model:
-                cmd.extend([model_flag, model])
-            label = f"{model}@{provider_key}" if model else provider_key
+            cmd = [binary, *base_args, *([model_flag, model] if model else [])]
             out.append(AgentSpec(
-                label=label, kind="cli", provider=binary, cmd=cmd, prompt_mode=pmode,
+                label=f"{model}@{provider_key}" if model else provider_key,
+                kind="cli", provider=binary, cmd=cmd, prompt_mode=pmode,
                 add_cd_flag="-C" if provider_key == "codex" else "",
             ))
             return
@@ -485,15 +523,13 @@ def resolve_specs(
             if provider_key == "api":
                 base = _validate_http_url(os.environ.get("LOOM_API_BASE", "").strip() or default_base)
                 chosen_model = model or os.environ.get("LOOM_MODEL", "").strip() or default_model
-                host = (urllib.parse.urlparse(base).hostname or "api").lower()
-                canon_provider = f"api:{host}"
+                canon_provider = f"api:{(urllib.parse.urlparse(base).hostname or 'api').lower()}"
             else:
-                base = default_base
-                chosen_model = model or default_model
+                base, chosen_model = default_base, (model or default_model)
                 canon_provider = "xai" if provider_key == "grok-api" else provider_key
-            label = f"{chosen_model}@{provider_key}" if model else provider_key
             out.append(AgentSpec(
-                label=label, kind="api", provider=canon_provider, api_base=base, api_model=chosen_model,
+                label=f"{chosen_model}@{provider_key}" if model else provider_key,
+                kind="api", provider=canon_provider, api_base=base, api_model=chosen_model,
                 api_key_env=env_key, api_style=style,
             ))
             return
@@ -510,105 +546,124 @@ def resolve_specs(
     return out
 
 
-def _from_alias_table(name: str, entry: dict, model_override: str | None) -> AgentSpec:
+def _opt_str(name: str, entry: dict, key: str, *, allow_empty: bool = False) -> str | None:
+    if key not in entry:
+        return None
+    val = entry[key]
+    if not isinstance(val, str):
+        raise AgentError(f"agent alias {name!r}: `{key}` must be a string")
+    if any(c in val for c in ("\x00", "\r", "\n")):
+        raise AgentError(f"agent alias {name!r}: `{key}` contains invalid control characters")
+    stripped = val.strip()
+    if not allow_empty and not stripped:
+        raise AgentError(f"agent alias {name!r}: `{key}` must not be empty")
+    return stripped
+
+
+def _check_alias_keys(name: str, entry: dict, allowed: frozenset[str]) -> None:
+    unknown = sorted(set(entry) - allowed)
+    if unknown:
+        raise AgentError(f"agent alias {name!r}: unknown key {unknown[0]!r} (valid: {', '.join(sorted(allowed))})")
+
+
+def _opt_pos_int(name: str, entry: dict, key: str, default: int | None = None) -> int | None:
+    val = entry.get(key, default)
+    if val is not None and (isinstance(val, bool) or not isinstance(val, int) or val < 1):
+        raise AgentError(f"agent alias {name!r}: `{key}` must be an integer >= 1")
+    return val
+
+
+def _parse_cmd(raw_cmd, ctx: str) -> list[str]:
+    if isinstance(raw_cmd, str):
+        if "\x00" in raw_cmd:
+            raise AgentError(f"{ctx} must not contain NUL")
+        try:
+            cmd = shlex.split(raw_cmd)
+        except ValueError as exc:
+            raise AgentError(f"{ctx} has invalid quoting: {exc}")
+    elif isinstance(raw_cmd, list) and all(isinstance(x, str) and "\x00" not in x for x in raw_cmd):
+        cmd = list(raw_cmd)
+    else:
+        raise AgentError(f"{ctx} must be a string or list of strings without NUL")
+    if not cmd or not cmd[0].strip() or "{prompt}" in cmd[0]:
+        raise AgentError(f"{ctx} must have a non-empty executable")
+    return cmd
+
+
+def _from_alias_table(
+    name: str, entry: dict, model_override: str | None, *, allow_missing_model: bool = False,
+) -> AgentSpec:
+    if model_override and any(c in model_override for c in ("\x00", "\r", "\n")):
+        raise AgentError(f"agent alias {name!r}: invalid model name")
+    explicit_provider = (_opt_str(name, entry, "provider", allow_empty=True) or "").lower()
+    label = f"{model_override}@{name}" if model_override else name
     if "cmd" in entry:
-        raw_cmd = entry["cmd"]
-        cmd = shlex.split(raw_cmd) if isinstance(raw_cmd, str) else [str(x) for x in raw_cmd]
-        if not cmd:
-            raise AgentError(f"agent alias {name!r}: `cmd` must not be empty")
-        default_model = str(entry.get("model") or "").strip() or None
+        _check_alias_keys(name, entry, _CLI_ALIAS_KEYS)
+        cmd = _parse_cmd(entry["cmd"], f"agent alias {name!r}: `cmd`")
+        raw_stdin = entry.get("stdin", False)
+        if not isinstance(raw_stdin, bool):
+            raise AgentError(f"agent alias {name!r}: `stdin` must be true or false")
+        has_prompt = any("{prompt}" in part for part in cmd)
+        if raw_stdin and has_prompt:
+            raise AgentError(f"agent alias {name!r}: cannot combine `stdin = true` with `{{prompt}}`")
+        default_model, model_flag = _opt_str(name, entry, "model"), _opt_str(name, entry, "model_flag")
+        if model_flag and "{prompt}" in model_flag:
+            raise AgentError(f"agent alias {name!r}: `model_flag` must not contain `{{prompt}}`")
         chosen_model = model_override or default_model
-        has_model_placeholder = any("{model}" in part for part in cmd)
-        if has_model_placeholder:
+        if chosen_model and "{prompt}" in chosen_model:
+            raise AgentError(f"agent alias {name!r}: invalid model name")
+        if any("{model}" in part for part in cmd):
             if not chosen_model:
-                raise AgentError(
-                    f"agent alias {name!r} requires a model "
-                    f"(use model@{name} or set `model` in its config)"
-                )
-            cmd = [part.replace("{model}", chosen_model) for part in cmd]
+                if not allow_missing_model:
+                    raise AgentError(f"agent alias {name!r} requires a model (use model@{name} or set `model`)")
+            else:
+                cmd = [part.replace("{model}", chosen_model) for part in cmd]
         elif chosen_model:
-            if entry.get("model_flag"):
-                cmd.extend([str(entry["model_flag"]), chosen_model])
+            if model_flag:
+                cmd.extend([model_flag, chosen_model])
             elif model_override:
-                raise AgentError(
-                    f"agent alias {name!r} does not accept a model override "
-                    "(add `model_flag` or `{model}` in its config)"
-                )
-        if entry.get("stdin"):
-            pmode = "stdin"
-        elif any("{prompt}" in part for part in cmd):
-            pmode = "placeholder"
-        else:
-            pmode = "arg"
-        label = f"{model_override}@{name}" if model_override else name
-        explicit_provider = str(entry.get("provider") or "").strip().lower()
-        provider = explicit_provider or f"alias:{name.lower()}"
-        return AgentSpec(label=label, kind="cli", provider=provider, cmd=cmd, prompt_mode=pmode)
+                raise AgentError(f"agent alias {name!r} does not accept a model override (add `model_flag` or `{{model}}`)")
+        return AgentSpec(label=label, kind="cli", provider=explicit_provider or f"alias:{name.lower()}",
+                         cmd=cmd, prompt_mode="stdin" if raw_stdin else ("placeholder" if has_prompt else "arg"))
     if "api_base" in entry or "model" in entry:
-        style = str(entry.get("style", "openai")).strip().lower()
+        _check_alias_keys(name, entry, _API_ALIAS_KEYS)
+        style = (_opt_str(name, entry, "style") or "openai").lower()
         if style not in ("openai", "anthropic"):
             raise AgentError(f"agent alias {name!r}: `style` must be 'openai' or 'anthropic'")
-        default_base = "https://api.anthropic.com/v1" if style == "anthropic" \
-            else "https://api.openai.com/v1"
-        api_base = _validate_http_url(str(entry.get("api_base") or default_base))
-        if "key_env" in entry and entry["key_env"] is not None:
-            key_env = str(entry["key_env"]).strip()
-        elif _is_local_url(api_base):
-            key_env = ""  # never leak a cloud LOOM_API_KEY to localhost endpoints
-        else:
-            key_env = "LOOM_API_KEY"
-        raw_turns = entry.get("max_turns", DEFAULT_API_TURNS)
-        if isinstance(raw_turns, bool) or not isinstance(raw_turns, int) or raw_turns < 1:
-            raise AgentError(f"agent alias {name!r}: `max_turns` must be an integer >= 1")
-        raw_max_tokens = entry.get("max_tokens")
-        if raw_max_tokens is not None and (
-            isinstance(raw_max_tokens, bool) or not isinstance(raw_max_tokens, int) or raw_max_tokens < 1
-        ):
-            raise AgentError(f"agent alias {name!r}: `max_tokens` must be an integer >= 1")
-        explicit_provider = str(entry.get("provider") or "").strip().lower()
+        default_base = "https://api.anthropic.com/v1" if style == "anthropic" else "https://api.openai.com/v1"
+        raw_base, raw_key_env = _opt_str(name, entry, "api_base"), _opt_str(name, entry, "key_env", allow_empty=True)
+        api_base = _validate_http_url(raw_base if raw_base is not None else default_base)
+        key_env = raw_key_env if raw_key_env is not None else ("" if _is_local_url(api_base) else "LOOM_API_KEY")
+        default_model = _opt_str(name, entry, "model")
+        chosen_model = model_override or default_model or "gpt-4o"
         host = (urllib.parse.urlparse(api_base).hostname or name).lower()
-        provider = explicit_provider or f"api:{host}"
         return AgentSpec(
-            label=f"{model_override}@{name}" if model_override else name,
-            kind="api",
-            provider=provider,
-            api_base=api_base,
-            api_model=model_override or str(entry.get("model") or "gpt-4o"),
-            api_key_env=key_env,
-            api_key=str(entry.get("api_key") or ""),
-            api_style=style,
-            max_turns=raw_turns,
-            max_tokens=raw_max_tokens,
+            label=label, kind="api", provider=explicit_provider or f"api:{host}",
+            api_base=api_base, api_model=chosen_model,
+            api_key_env=key_env, api_key=_opt_str(name, entry, "api_key", allow_empty=True) or "",
+            api_style=style, max_turns=_opt_pos_int(name, entry, "max_turns", DEFAULT_API_TURNS) or DEFAULT_API_TURNS,
+            max_tokens=_opt_pos_int(name, entry, "max_tokens"),
         )
     raise AgentError(f"agent alias {name!r} must set `cmd` or `api_base`/`model`")
 
 
 def raw_command_spec(command: list[str]) -> AgentSpec:
     if not command:
-        raise AgentError("give an agent with --agent NAME or after --, for example: "
-                         "loom run --agent claude")
-    pmode = "placeholder" if any("{prompt}" in part for part in command) else "arg"
-    name = Path(command[0]).name
-    return AgentSpec(label=name, kind="raw", provider="", cmd=list(command), prompt_mode=pmode)
+        raise AgentError("give an agent with --agent NAME or after --, for example: loom run --agent claude")
+    cmd = _parse_cmd(command, "raw command")
+    pmode = "placeholder" if any("{prompt}" in part for part in cmd) else "arg"
+    return AgentSpec(label=Path(cmd[0]).name, kind="raw", provider="", cmd=cmd, prompt_mode=pmode)
 
 
 def available_summary() -> list[str]:
     """List built-in CLI and API agents currently ready in this environment."""
-    ready: list[str] = []
-    for name in ("claude", "codex", "agy", "grok", "dsh"):
-        binary = CLI_PRESETS[name][0]
-        if shutil.which(binary):
-            ready.append(name)
-    for name in ("deepseek", "xai", "openai", "gemini", "anthropic"):
-        env_key = API_PRESETS[name][0]
-        if os.environ.get(env_key, "").strip():
-            ready.append(f"{name}(api)")
+    ready = [n for n in ("claude", "codex", "agy", "grok", "dsh") if shutil.which(CLI_PRESETS[n][0])]
+    ready += [f"{n}(api)" for n in ("deepseek", "xai", "openai", "gemini", "anthropic")
+              if os.environ.get(API_PRESETS[n][0], "").strip()]
     api_base = os.environ.get("LOOM_API_BASE", "").strip()
-    api_key = os.environ.get("LOOM_API_KEY", "").strip()
-    if api_key or (api_base and _is_local_url(api_base)):
+    if os.environ.get("LOOM_API_KEY", "").strip() or (api_base and _is_local_url(api_base)):
         ready.append("api")
-    ready.append("app")
-    return ready
+    return [*ready, "app"]
 
 
 # ---------------------------------------------------------------------------
@@ -1039,21 +1094,91 @@ def _run_cli(spec: AgentSpec, prompt: str, cwd: Path, env: dict[str, str],
 # GUI app interactive handoff (Claude Code App, Antigravity App, Web UI)
 # ---------------------------------------------------------------------------
 
-def _run_app(prompt: str) -> RunResult:
+def _app_reply_result(text: str, *, eof: bool = False) -> RunResult:
+    if eof:
+        return RunResult(ok=False, reason="app handoff stopped (EOF on stdin)", stopped=True)
+    return (RunResult(ok=False, reason="stopped by you", stopped=True)
+            if text.strip().lower() in ("q", "quit", "stop") else RunResult(ok=True))
+
+
+def _app_stop_present(cwd: Path | None) -> bool:
+    if cwd is None:
+        return False
+    stop_file = cwd / ".loom" / "STOP"
+    try:
+        st = os.lstat(stop_file)
+    except FileNotFoundError:
+        return False
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise AgentError(f"{stop_file} must be a regular file{', not a symlink' if stat.S_ISLNK(st.st_mode) else ''}")
+    return True
+
+
+def _run_app(
+    prompt: str, cwd: Path | None = None, *, timeout: float | None = None,
+    cycle_closed: Callable[[], bool] = lambda: False, stop_check: Callable[[], bool] | None = None,
+) -> RunResult:
     bar = "=" * 72
-    print(f"\n{bar}", flush=True)
-    print("COPY THIS BRIEF INTO CLAUDE CODE APP / ANTIGRAVITY / ANY CHAT:", flush=True)
-    print(bar, flush=True)
-    print(prompt.rstrip(), flush=True)
-    print(bar, flush=True)
+    print(f"\n{bar}\nCOPY THIS BRIEF INTO CLAUDE CODE APP / ANTIGRAVITY / ANY CHAT:\n{bar}\n"
+          f"{prompt.rstrip()}\n{bar}", flush=True)
     print("Run this cycle in your app (ending with `loom done ...`), then press Enter "
           "(or type q to stop): ", end="", flush=True)
-    reply = sys.stdin.readline()
-    if reply == "":  # EOF (e.g. non-interactive / background mode)
-        return RunResult(ok=False, reason="app handoff stopped (EOF on stdin)", stopped=True)
-    if reply.strip().lower() in ("q", "quit", "stop"):
-        return RunResult(ok=False, reason="stopped by you", stopped=True)
-    return RunResult(ok=True)
+    deadline = (time.monotonic() + timeout) if timeout and timeout > 0 else None
+    check_stop = stop_check if stop_check is not None else (lambda: _app_stop_present(cwd))
+
+    def _poll_abort() -> RunResult | None:
+        res = (
+            RunResult(ok=False, reason=".loom/STOP is present", stopped=True) if check_stop()
+            else RunResult(ok=True) if cycle_closed()
+            else RunResult(ok=False, reason=f"app timed out after {int(timeout or 0)}s")
+            if (deadline is not None and time.monotonic() >= deadline) else None
+        )
+        if res is not None:
+            print("", flush=True)
+        return res
+
+    if abort := _poll_abort():
+        return abort
+    if sys.stdin is None:
+        return _app_reply_result("", eof=True)
+    try:
+        stdin_fd: int | None = sys.stdin.fileno()
+    except (AttributeError, OSError, ValueError):
+        reply = sys.stdin.readline()
+        return _app_reply_result(reply, eof=(reply == ""))
+
+    sel = getattr(selectors, "PollSelector", selectors.SelectSelector)()
+    try:
+        try:
+            sel.register(stdin_fd, selectors.EVENT_READ)
+        except (OSError, ValueError):
+            return _app_reply_result("", eof=True)
+        buf, got_nl, last_poll = bytearray(), False, time.monotonic()
+        while True:
+            rem = (deadline - time.monotonic()) if deadline is not None else 0.25
+            if deadline is not None and rem <= 0:
+                if abort := _poll_abort():
+                    return abort
+            if sel.select(timeout=max(0.0, min(0.25, rem))):
+                try:
+                    ch = os.read(stdin_fd, 1)
+                except BlockingIOError:
+                    ch = None
+                except OSError:
+                    ch = b""
+                if ch in (b"", b"\n"):
+                    got_nl = ch == b"\n"
+                    break
+                if ch is not None and len(buf) < 1024:
+                    buf.extend(ch)
+                if time.monotonic() - last_poll < 0.1:
+                    continue
+            last_poll = time.monotonic()
+            if abort := _poll_abort():
+                return abort
+    finally:
+        _close_stream(sel)
+    return _app_reply_result(buf.decode("utf-8", errors="replace"), eof=(not buf and not got_nl))
 
 
 # ---------------------------------------------------------------------------
@@ -1061,58 +1186,32 @@ def _run_app(prompt: str) -> RunResult:
 # ---------------------------------------------------------------------------
 
 TOOL_DEFS = [
-    {
-        "name": "read_file",
-        "description": "Read a UTF-8 text file inside the current research thread folder. "
-                       "Optionally pass 1-based inclusive start_line and/or end_line to read a slice.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "path": {"type": "string", "description": "Relative file path"},
-                "start_line": {"type": "integer", "description": "Optional 1-based inclusive start line"},
-                "end_line": {"type": "integer", "description": "Optional 1-based inclusive end line"},
-            },
-            "required": ["path"],
-        },
-    },
-    {
-        "name": "write_file",
-        "description": "Write a UTF-8 text file inside the current research thread folder. "
-                       "Cannot modify CHARTER.md or loom.toml.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "path": {"type": "string", "description": "Relative file path"},
-                "content": {"type": "string", "description": "Full file contents"},
-            },
-            "required": ["path", "content"],
-        },
-    },
-    {
-        "name": "edit_file",
-        "description": "Replace a single exact substring in an existing UTF-8 text file inside the "
-                       "current research thread folder. Fails if old_string is missing or matches "
-                       "more than once. Cannot modify CHARTER.md or loom.toml.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "path": {"type": "string", "description": "Relative file path"},
-                "old_string": {"type": "string", "description": "Exact unique text to replace"},
-                "new_string": {"type": "string", "description": "Replacement text"},
-            },
-            "required": ["path", "old_string", "new_string"],
-        },
-    },
-    {
-        "name": "run_shell",
-        "description": "Run a shell command in the thread folder (for experiments, `loom check`, "
-                       "and closing the cycle with `loom done`).",
-        "parameters": {
-            "type": "object",
-            "properties": {"command": {"type": "string", "description": "Shell command to run"}},
-            "required": ["command"],
-        },
-    },
+    {"name": "read_file", "description": "Read a UTF-8 text file inside the current research thread folder. "
+     "Optionally pass 1-based inclusive start_line and/or end_line to read a slice.", "parameters": {
+         "type": "object", "properties": {
+             "path": {"type": "string", "description": "Relative file path"},
+             "start_line": {"type": "integer", "description": "Optional 1-based inclusive start line"},
+             "end_line": {"type": "integer", "description": "Optional 1-based inclusive end line"},
+         }, "required": ["path"]}},
+    {"name": "write_file", "description": "Write a UTF-8 text file inside the current research thread folder. "
+     "Cannot modify CHARTER.md or loom.toml.", "parameters": {
+         "type": "object", "properties": {
+             "path": {"type": "string", "description": "Relative file path"},
+             "content": {"type": "string", "description": "Full file contents"},
+         }, "required": ["path", "content"]}},
+    {"name": "edit_file", "description": "Replace a single exact substring in an existing UTF-8 text file inside the "
+     "current research thread folder. Fails if old_string is missing or matches more than once. "
+     "Cannot modify CHARTER.md or loom.toml.", "parameters": {
+         "type": "object", "properties": {
+             "path": {"type": "string", "description": "Relative file path"},
+             "old_string": {"type": "string", "description": "Exact unique text to replace"},
+             "new_string": {"type": "string", "description": "Replacement text"},
+         }, "required": ["path", "old_string", "new_string"]}},
+    {"name": "run_shell", "description": "Run a shell command in the thread folder (for experiments, `loom check`, "
+     "and closing the cycle with `loom done`).", "parameters": {
+         "type": "object", "properties": {
+             "command": {"type": "string", "description": "Shell command to run"},
+         }, "required": ["command"]}},
 ]
 
 
@@ -1217,15 +1316,22 @@ def _has_shebang_bytes(data: bytes) -> bool:
     return data.startswith(b"#!")
 
 
-def _open_regular_read(target: Path, rel: str):
+def _open_regular_read(target: Path, rel: str, *, nofollow: bool = False):
     """Open an existing regular file non-blockingly and verify S_ISREG via fstat."""
-    open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    open_flags = (
+        os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+        | (getattr(os, "O_NOFOLLOW", 0) if nofollow else 0)
+    )
     try:
         fd = os.open(str(target), open_flags)
     except FileNotFoundError:
         return None, None, f"error: file not found: {rel}"
     except IsADirectoryError:
         return None, None, f"error: not a regular file: {rel}"
+    except OSError as exc:
+        if nofollow and exc.errno == errno.ELOOP:
+            return None, None, f"error: symlink not allowed: {rel}"
+        raise
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
@@ -1606,37 +1712,18 @@ def _http_post_json(url: str, payload: dict, headers: dict[str, str], timeout: f
 
 
 def _run_api(
-    spec: AgentSpec,
-    prompt: str,
-    cwd: Path,
-    env: dict[str, str],
-    timeout: float | None,
-    cycle_closed: Callable[[], bool],
+    spec: AgentSpec, prompt: str, cwd: Path, env: dict[str, str],
+    timeout: float | None, cycle_closed: Callable[[], bool],
 ) -> RunResult:
     api_key = spec.api_key or (os.environ.get(spec.api_key_env, "").strip() if spec.api_key_env else "")
     if not api_key and not _is_local_url(spec.api_base):
-        return RunResult(
-            ok=False,
-            reason=f"{spec.label} requires {spec.api_key_env or 'an API key'} to be set",
-            unavailable=True,
-        )
-
+        return RunResult(ok=False, reason=f"{spec.label} requires {spec.api_key_env or 'an API key'} to be set", unavailable=True)
     deadline = (time.monotonic() + timeout) if timeout and timeout > 0 else None
-
-    def remaining() -> float:
-        if deadline is None:
-            return 180.0
-        return max(0.05, deadline - time.monotonic())
-
+    remaining = (lambda: 180.0) if deadline is None else (lambda: max(0.05, deadline - time.monotonic()))
     spawned_pgids: list[int] = []
     try:
-        if spec.api_style == "anthropic":
-            return _loop_anthropic(
-                spec, api_key, prompt, cwd, env, deadline, remaining, cycle_closed, spawned_pgids,
-            )
-        return _loop_openai(
-            spec, api_key, prompt, cwd, env, deadline, remaining, cycle_closed, spawned_pgids,
-        )
+        loop_fn = _loop_anthropic if spec.api_style == "anthropic" else _loop_openai
+        return loop_fn(spec, api_key, prompt, cwd, env, deadline, remaining, cycle_closed, spawned_pgids)
     finally:
         for pgid in dict.fromkeys(spawned_pgids):
             _reap_process_group(pgid, grace=1.0)
@@ -1916,7 +2003,7 @@ def invoke(
 ) -> RunResult:
     """Execute one cycle attempt with any resolved AgentSpec."""
     if spec.kind == "app":
-        return _run_app(prompt)
+        return _run_app(prompt, cwd, timeout=timeout, cycle_closed=cycle_closed)
     if spec.kind == "api":
         return _run_api(spec, prompt, cwd, env, timeout, cycle_closed)
     return _run_cli(spec, prompt, cwd, env, timeout)

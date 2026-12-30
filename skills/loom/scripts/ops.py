@@ -1445,8 +1445,10 @@ def _sanitize_alias_error(path: Path, exc: Exception) -> str:
     msg = str(exc)
     # Never echo arbitrary file lines that might contain api_key/secret literals.
     low = msg.lower()
-    if any(tok in low for tok in ("api_key", "secret", "token", "sk-", "bearer")):
+    if "is not valid toml" in low and any(tok in low for tok in ("api_key", "secret", "token", "sk-", "bearer")):
         return f"{path}: invalid TOML syntax"
+    if any(tok in low for tok in ("sk-", "bearer ", "secret")):
+        return f"{path}: invalid alias configuration"
     return msg
 
 
@@ -1537,25 +1539,19 @@ def _doctor_env_checks(target_dir: Path, target_is_dir: bool, thread, core) -> l
         api_status, api_detail = "warn", "none set (and no CLI agents found)"
     checks.append(_chk("apis", api_status, api_detail, env=api_env_set, local_api=local_api))
 
-    raw_agents_file = os.environ.get("LOOM_AGENTS_FILE")
-    agents_path = Path(raw_agents_file).expanduser() if raw_agents_file else Path.home() / ".loom" / "agents.toml"
+    agents_path = core._agents.user_aliases_path()
     try:
-        has_agents_file = agents_path.is_file()
-    except OSError as exc:
-        checks.append(_chk("user_aliases", "fail", f"{agents_path} could not be accessed: {exc}", aliases=[]))
+        present, loaded_aliases = core._agents._read_user_aliases_file(agents_path)
+    except (core._agents.AgentError, OSError) as exc:
+        checks.append(_chk("user_aliases", "fail", _sanitize_alias_error(agents_path, exc), aliases=[]))
     else:
-        if not has_agents_file:
+        if not present:
             checks.append(_chk("user_aliases", "ok", f"{agents_path} not present (using built-ins)", aliases=[]))
         else:
-            try:
-                alias_names = sorted(str(k) for k in core._agents.load_user_aliases())
-                checks.append(_chk(
-                    "user_aliases", "ok",
-                    f"{agents_path} valid ({len(alias_names)} alias(es): {', '.join(alias_names) or 'none'})",
-                    aliases=alias_names,
-                ))
-            except (core._agents.AgentError, OSError) as exc:
-                checks.append(_chk("user_aliases", "fail", _sanitize_alias_error(agents_path, exc), aliases=[]))
+            alias_names = sorted(str(k) for k in loaded_aliases)
+            checks.append(_chk("user_aliases", "ok",
+                               f"{agents_path} valid ({len(alias_names)} alias(es): {', '.join(alias_names) or 'none'})",
+                               aliases=alias_names))
     return checks
 
 
@@ -1637,11 +1633,15 @@ def _doctor_thread_checks(
             checks.append(_chk("thread_budget", "fail", str(exc)))
 
     live = core.running_info(thread)
+    stop_err = ""
+    stop_present = False
     try:
-        stop_present = (thread.store / "STOP").exists()
-    except OSError:
-        stop_present = False
-    if live is not None:
+        stop_present = core._stat_stop_file(thread.store / "STOP") is not None
+    except (core.LoomError, OSError) as exc:
+        stop_err = str(exc)
+    if stop_err:
+        checks.append(_chk("thread_lock", "fail", stop_err))
+    elif live is not None:
         checks.append(_chk("thread_lock", "ok", f"active runner ({core._format_runner_info(live)})"))
     elif stop_present:
         checks.append(_chk("thread_lock", "warn", ".loom/STOP present (cleared on next `loom run`)"))

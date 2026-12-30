@@ -28,6 +28,7 @@ import argparse
 import contextlib
 import datetime as _dt
 import difflib
+import errno
 import fcntl
 import hashlib
 import importlib.util
@@ -48,7 +49,7 @@ import time
 import tomllib
 from pathlib import Path
 
-__version__ = "1.2.6"
+__version__ = "1.2.7"
 
 STORE = ".loom"
 
@@ -843,8 +844,10 @@ def _validate_config(config: dict) -> None:
         if tok and _validate_rel_subpath(tok) is None:
             raise LoomError(f"{CONFIG}: ignore entry {item!r} must be a relative subfolder inside the thread")
     for key, val in config["agents"].items():
-        if not isinstance(val, (str, list, dict)):
-            raise LoomError(f"{CONFIG}: agents.{key} must be a string, list, or table")
+        bad_str = isinstance(val, str) and ("\x00" in val or not val.strip())
+        bad_list = isinstance(val, list) and (not val or any(not isinstance(x, str) or not x.strip() or "\x00" in x for x in val))
+        if not isinstance(val, (str, list, dict)) or bad_str or bad_list:
+            raise LoomError(f"{CONFIG}: agents.{key} must be a non-empty string, list of strings, or table")
 
 
 # ---------------------------------------------------------------------------
@@ -2436,11 +2439,12 @@ def cmd_done(args) -> int:
     return 0
 
 
-def _pool_leases_for(root: Path, configured_pool: str = "") -> dict[str, dict | None]:
+def _pool_leases_for(root: Path, configured_pool="") -> dict[str, dict | None]:
     pool_dir = _pool.default_pool_dir(root)
-    raw = os.environ.get("LOOM_GPU_POOL", "").strip() or configured_pool
+    env_pool = os.environ.get("LOOM_GPU_POOL", "").strip()
+    raw = env_pool if env_pool else configured_pool
     try:
-        pool_ids = _pool.parse_gpu_pool_list(raw) if raw else None
+        pool_ids = _pool.parse_gpu_pool_list(raw) or None
     except _pool.PoolError:
         pool_ids = None
     return _pool.pool_status(pool_dir, pool_ids)
@@ -2679,6 +2683,20 @@ def cmd_threads(args) -> int:
     return 1 if had_error else 0
 
 
+def _stat_stop_file(stop_file: Path) -> os.stat_result | None:
+    try:
+        st = os.lstat(stop_file)
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise LoomError(f"{stop_file} must not be a symlink" if stat.S_ISLNK(st.st_mode) else f"{stop_file} must be a regular file")
+    return st
+
+
+def _has_stop_file(stop_file: Path) -> bool:
+    return _stat_stop_file(stop_file) is not None
+
+
 def cmd_stop(args) -> int:
     roots = discover_threads(args.folders, args.home)
     if not roots:
@@ -2688,25 +2706,27 @@ def cmd_stop(args) -> int:
     for root in roots:
         try:
             thread = Thread(str(root))
-            atomic_write(thread.store / "STOP", f"stopped at {now()}\n")
-            live = running_info(thread)
+            stop_file = thread.store / "STOP"
+            _stat_stop_file(stop_file)
+            atomic_write(stop_file, f"stopped at {now()}\n")
+            live, prefix = running_info(thread), f"{thread.root.name}: wrote .loom/STOP"
             if live and args.force:
                 pid = live.get("pid")
-                if isinstance(pid, int) and not isinstance(pid, bool) and pid > 1 and pid != os.getpid():
+                valid_pid = isinstance(pid, int) and not isinstance(pid, bool)
+                if valid_pid and pid > 1 and pid != os.getpid():
                     try:
                         os.kill(pid, signal.SIGTERM)
-                        print(f"{thread.root.name}: wrote .loom/STOP and sent SIGTERM to pid {pid}.")
+                        print(f"{prefix} and sent SIGTERM to pid {pid}.")
                     except OSError as exc:
-                        print(f"{thread.root.name}: wrote .loom/STOP (could not signal pid {pid}: {exc}).")
-                elif isinstance(pid, int) and not isinstance(pid, bool) and pid == os.getpid():
-                    print(f"{thread.root.name}: wrote .loom/STOP (pid {pid} is current process; not signaling self).")
+                        print(f"{prefix} (could not signal pid {pid}: {exc}).")
+                elif valid_pid and pid == os.getpid():
+                    print(f"{prefix} (pid {pid} is current process; not signaling self).")
                 else:
-                    print(f"{thread.root.name}: wrote .loom/STOP (ignored invalid runner pid {pid!r}).")
+                    print(f"{prefix} (ignored invalid runner pid {pid!r}).")
             elif live:
-                print(f"{thread.root.name}: wrote .loom/STOP (pid {live.get('pid', '?')} will stop after "
-                      "the current cycle).")
+                print(f"{prefix} (pid {live.get('pid', '?')} will stop after the current cycle).")
             else:
-                print(f"{thread.root.name}: wrote .loom/STOP (not currently running).")
+                print(f"{prefix} (not currently running).")
         except (LoomError, OSError) as exc:
             had_error = True
             print(f"{root.name}: ERROR ({exc})")
@@ -2715,23 +2735,18 @@ def cmd_stop(args) -> int:
 
 def _strip_leading_dash(raw: list[str] | None) -> list[str]:
     items = list(raw or [])
-    if items and items[0] == "--":
-        return items[1:]
-    return items
+    return items[1:] if items and items[0] == "--" else items
 
 
 def _resolve_cycle_agents(args, config: dict, mode: str) -> list:
     """Resolve the ordered fallback list of AgentSpec objects for this cycle mode."""
     raw_cmd = _strip_leading_dash(args.cmd)
-    role_flag = {
-        "stepback": args.stepback_agent,
-        "cleanup": args.cleanup_agent,
-    }.get(mode)
-    if role_flag:
+    role_flag = {"stepback": args.stepback_agent, "cleanup": args.cleanup_agent}.get(mode)
+    if role_flag is not None:
         return _agents.resolve_specs(role_flag, config.get("agents"))
     if raw_cmd:
         return [_agents.raw_command_spec(raw_cmd)]
-    if args.agent:
+    if args.agent is not None:
         return _agents.resolve_specs(args.agent, config.get("agents"))
     configured = config.get("agents") or {}
     for key in (mode, "work", "default"):
@@ -2882,18 +2897,30 @@ def _spawn_background(thread: Thread, args, *, note: str = "") -> int:
         child_env.pop("CUDA_VISIBLE_DEVICES", None)
 
     _rotate_run_log(thread, _log_max_bytes(config), in_process=False)
-
-    with log_path.open("a", encoding="utf-8") as log_handle:
+    try:
+        log_fd = os.open(
+            str(log_path),
+            os.O_WRONLY | os.O_CREAT | os.O_APPEND
+            | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0),
+            0o666,
+        )
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise LoomError(f"{log_path} must not be a symlink")
+        if exc.errno in (errno.EISDIR, errno.ENXIO):
+            raise LoomError(f"{log_path} must be a regular file")
+        raise
+    if not stat.S_ISREG(os.fstat(log_fd).st_mode):
+        os.close(log_fd)
+        raise LoomError(f"{log_path} must be a regular file")
+    os.set_blocking(log_fd, True)
+    os.set_inheritable(log_fd, False)
+    with os.fdopen(log_fd, "a", encoding="utf-8") as log_handle:
         log_handle.write(f"\n--- loom run started {now()} ---\n")
         log_handle.flush()
         proc = subprocess.Popen(
-            cmd,
-            cwd=str(thread.root),
-            env=child_env,
-            stdin=subprocess.DEVNULL,
-            stdout=log_handle,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
+            cmd, cwd=str(thread.root), env=child_env, stdin=subprocess.DEVNULL,
+            stdout=log_handle, stderr=subprocess.STDOUT, start_new_session=True,
         )
 
     deadline = time.monotonic() + 2.0
@@ -2928,13 +2955,15 @@ def _resolve_gpu_settings(thread: Thread, config: dict, args) -> tuple[str, int,
     if pool_count > 0:
         is_auto = gpu_spec.lower() == "auto" or gpu_spec.lower().startswith("auto:")
         auto_allowed = _pool.auto_allowed_ids(gpu_spec)
+        env_pool = os.environ.get("LOOM_GPU_POOL", "").strip()
         raw_pool = (
             args.gpu_pool if getattr(args, "gpu_pool", None) is not None
-            else (os.environ.get("LOOM_GPU_POOL", "").strip() or config["resources"].get("gpu_pool", ""))
+            else (env_pool if env_pool else config["resources"].get("gpu_pool", ""))
         )
         detected = [str(g["index"]) for g in gpus()]
-        if raw_pool:
-            pool_ids = _pool.parse_gpu_pool_list(raw_pool)
+        parsed_pool = _pool.parse_gpu_pool_list(raw_pool)
+        if parsed_pool:
+            pool_ids = parsed_pool
             if auto_allowed is not None:
                 pool_ids = [gid for gid in pool_ids if gid in set(auto_allowed)]
                 if not pool_ids:
@@ -2963,22 +2992,18 @@ def _resolve_gpu_settings(thread: Thread, config: dict, args) -> tuple[str, int,
 def _sleep_interruptible(seconds: float, stop_file: Path, deadline: float | None) -> str | None:
     """Sleep up to `seconds`, returning 'stop' or 'hours' if interrupted early, else None."""
     end = time.monotonic() + max(0.0, seconds)
-    while time.monotonic() < end:
-        if stop_file.exists():
+    while True:
+        if _has_stop_file(stop_file):
             return "stop"
-        if deadline is not None and time.monotonic() >= deadline:
+        now_mono = time.monotonic()
+        if deadline is not None and now_mono >= deadline:
             return "hours"
-        rem = end - time.monotonic()
+        rem = end - now_mono
         if deadline is not None:
-            rem = min(rem, max(0.0, deadline - time.monotonic()))
+            rem = min(rem, max(0.0, deadline - now_mono))
         if rem <= 0:
-            break
+            return None
         time.sleep(min(0.25, rem))
-    if stop_file.exists():
-        return "stop"
-    if deadline is not None and time.monotonic() >= deadline:
-        return "hours"
-    return None
 
 
 def _agent_readiness_tag(spec, *, bg: bool = False) -> str:
@@ -3076,6 +3101,8 @@ def _validate_run_args(args) -> None:
         raise LoomError("--timeout must be >= 0")
     if getattr(args, "gpu_wait", None) is not None and (not math.isfinite(args.gpu_wait) or args.gpu_wait < 0):
         raise LoomError("--gpu-wait must be >= 0")
+    if getattr(args, "gpu_pool", None) is not None and not _pool.parse_gpu_pool_list(args.gpu_pool):
+        raise LoomError("--gpu-pool must list at least one GPU ID")
 
 
 def _add_nonneg_int(acc: int | None, val) -> int | None:
@@ -3090,7 +3117,7 @@ def _effective_attempt_timeout(
     hours_deadline: float | None,
 ) -> tuple[float | None, str | None]:
     """Return `(effective_timeout, stop_reason)` clamped strictly to `hours_deadline`."""
-    if stop_file.exists():
+    if _has_stop_file(stop_file):
         return None, "stop"
     eff: float | None = timeout if timeout > 0 else None
     if hours_deadline is not None:
@@ -3128,7 +3155,7 @@ def _check_cycle_preflight(
     """Run between-cycle stop, seal, completion, disk/quota, and wall-clock gates."""
     _rotate_run_log(thread, log_max_bytes, in_process=True)
     report = inspect(thread)
-    if stop_file.exists():
+    if _has_stop_file(stop_file):
         return None, None, (0, "stopped: .loom/STOP is present.")
     if report["sealed"] != "sealed":
         return None, None, (1, "stopped: " + report["blocking"][0])
@@ -3225,13 +3252,13 @@ def _acquire_cycle_gpu(
         pool_count,
         meta={"thread": thread.root.name, "root": str(thread.root), "pid": os.getpid(), "cycle": before + 1},
         gpus_info_fn=gpus,
-        stop_check=stop_file.exists,
+        stop_check=lambda: _has_stop_file(stop_file),
         deadline=hours_deadline,
         wait_timeout=gpu_wait,
         on_wait=_on_gpu_wait,
     )
     if lease is None:
-        return None, "", "pool", ("stop" if stop_file.exists() else "hours")
+        return None, "", "pool", ("stop" if _has_stop_file(stop_file) else "hours")
     return lease, lease.spec, "pool", None
 
 
@@ -3252,15 +3279,15 @@ def _run_exhaustion_summary(closed_in_run: int, unclosed: int, max_cycles: int) 
 
 
 def _clear_stale_stop(stop_file: Path, stale_stop_sig: tuple[int, int, int] | None) -> None:
-    """Clear only a pre-existing STOP marker (same inode/mtime) so concurrent `loom stop` survives."""
+    """Clear only a pre-existing regular STOP marker (same inode/mtime) so concurrent `loom stop` survives."""
     if stale_stop_sig is None:
         return
-    try:
-        st_after = stop_file.stat()
-        if (st_after.st_dev, st_after.st_ino, st_after.st_mtime_ns) == stale_stop_sig:
+    st_after = _stat_stop_file(stop_file)
+    if st_after is not None and (st_after.st_dev, st_after.st_ino, st_after.st_mtime_ns) == stale_stop_sig:
+        try:
             stop_file.unlink(missing_ok=True)
-    except OSError:
-        pass
+        except OSError:
+            pass
 
 
 def _record_last_run(
@@ -3417,7 +3444,7 @@ def _attempt_cycle_specs(
         elif not result.unavailable:
             outcome["non_rl_unclosed"] = True
 
-        if stop_file.exists():
+        if _has_stop_file(stop_file):
             outcome["stop"] = (0, stop_msg_fn("stop"))
             return outcome
         if hours_deadline is not None and time.monotonic() >= hours_deadline:
@@ -3473,6 +3500,8 @@ def cmd_run(args) -> int:
     if args.bg and any(all(spec.kind == "app" for spec in specs) for specs in role_specs.values()):
         raise LoomError("`--agent app` is interactive and cannot be run with `--bg`")
 
+    stop_file = thread.store / "STOP"
+    st_before = _stat_stop_file(stop_file)
     if dry_run:
         return _cmd_run_dry_run(thread, config, args, role_specs, gpu_spec, pool_count, gpu_pool_obj)
 
@@ -3481,8 +3510,7 @@ def cmd_run(args) -> int:
         return _launch_bg_run(thread, args, gpu_spec, is_static_gpu)
 
     timeout = float(config["cycle"]["timeout_seconds"]) if args.timeout is None else float(args.timeout)
-    log_max_bytes = _log_max_bytes(config)
-    stop_file, started, unclosed, closed_in_run = thread.store / "STOP", time.monotonic(), 0, 0
+    log_max_bytes, started, unclosed, closed_in_run = _log_max_bytes(config), time.monotonic(), 0, 0
     hours_deadline = (started + args.hours * 3600) if args.hours else None
 
     def say(text: str) -> None:
@@ -3497,11 +3525,7 @@ def cmd_run(args) -> int:
         "cycle_tokens_in": None,
         "cycle_tokens_out": None,
     }
-    try:
-        st_before = stop_file.stat()
-        stale_stop_sig: tuple[int, int, int] | None = (st_before.st_dev, st_before.st_ino, st_before.st_mtime_ns)
-    except OSError:
-        stale_stop_sig = None
+    stale_stop_sig = (st_before.st_dev, st_before.st_ino, st_before.st_mtime_ns) if st_before else None
 
     def _stop_msg(why: str) -> str:
         return "stopped: .loom/STOP is present." if why == "stop" else f"stopped: {args.hours:g} hours are up."
@@ -3734,27 +3758,16 @@ def cmd_up(args) -> int:
                 skipped += 1
                 continue
 
+            _stat_stop_file(thread.store / "STOP")
             eff_gpu = args.gpu
-            if eff_gpu is None and not config["resources"].get("gpu"):
+            if eff_gpu is None and not parse_gpu_spec(config["resources"].get("gpu", "")):
                 if args.gpu_pool is not None:
                     eff_gpu = "pool"
                 elif gpus():
                     eff_gpu = "auto"
-            thread_args = argparse.Namespace(
-                home=str(thread.root),
-                agent=args.agent,
-                stepback_agent=args.stepback_agent,
-                cleanup_agent=args.cleanup_agent,
-                gpu=eff_gpu,
-                gpu_pool=args.gpu_pool,
-                gpu_wait=args.gpu_wait,
-                max_cycles=args.max_cycles,
-                hours=args.hours,
-                pause=args.pause,
-                timeout=args.timeout,
-                bg=True,
-                cmd=list(args.cmd or []),
-            )
+            thread_args = argparse.Namespace(**{
+                **vars(args), "home": str(thread.root), "gpu": eff_gpu, "bg": True, "cmd": list(args.cmd or []),
+            })
             role_specs = {role: _resolve_cycle_agents(thread_args, config, role)
                           for role in ("work", "stepback", "cleanup")}
             if any(all(spec.kind == "app" for spec in specs) for specs in role_specs.values()):
@@ -3768,11 +3781,9 @@ def cmd_up(args) -> int:
                 restart_note = f" (restarting after exit {fail_rc})"
 
             if args.dry_run:
-                gpu_label = gpu_spec or "default"
-                print(
-                    f"{thread.root.name}: would start (agent {role_specs['work'][0].label}, "
-                    f"gpu {gpu_label}){restart_note}"
-                )
+                next_mode = cycle_mode(thread, report)
+                print(f"{thread.root.name}: would start (agent {role_specs[next_mode][0].label}, "
+                      f"gpu {gpu_spec or 'default'}){restart_note}")
                 started += 1
                 continue
 
@@ -3932,6 +3943,13 @@ def render_watch(roots: list[Path], snap: dict | None = None) -> str:
     return "\n".join(out) + "\n"
 
 
+def _stdout_is_ansi_tty() -> bool:
+    try:
+        return bool(sys.stdout.isatty()) and os.environ.get("TERM", "").strip().lower() != "dumb"
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
 def cmd_watch(args) -> int:
     if not math.isfinite(args.interval) or args.interval <= 0:
         raise LoomError("--interval must be > 0")
@@ -3943,15 +3961,16 @@ def cmd_watch(args) -> int:
                     print("No threads here. A thread is a folder with a CHARTER.md; `loom init NAME` makes one.")
                     return 1
                 snap = watch_snapshot(roots)
+                still_running = any(t["running"] for t in snap["threads"])
                 if args.json:
                     print(json.dumps(snap, indent=2, ensure_ascii=False), flush=True)
                 else:
                     frame = render_watch(roots, snap=snap)
-                    if not args.once and sys.stdout.isatty():
+                    if not args.once and still_running and _stdout_is_ansi_tty():
                         sys.stdout.write("\x1b[2J\x1b[H")
                     sys.stdout.write(frame)
                     sys.stdout.flush()
-                if args.once or not any(t["running"] for t in snap["threads"]):
+                if args.once or not still_running:
                     return 0
                 time.sleep(args.interval)
     except (KeyboardInterrupt, _StopSignal):

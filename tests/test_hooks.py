@@ -3273,6 +3273,18 @@ class TestV126HooksInstallUpgradeContainment(HooksTestBase):
         )
         self.assert_allowed_out(code_cs, out_cs, "claude", label="recreate STATE.md during over-budget cleanup")
 
+        # 5. Guarded hook dir symlink pointing INSIDE the project root is still refused on hooks install;
+        #    _validate_settings_path rejects NUL bytes with HookError.
+        t_inlink = self.make_thread("t_hook_inlink")
+        real_dir = t_inlink / "real_dir"
+        real_dir.mkdir()
+        (t_inlink / ".claude").symlink_to(real_dir)
+        rc_hi, out_hi = self.run_loom("hooks", "install", "--home", str(t_inlink))
+        self.assertEqual(rc_hi, 2, out_hi)
+        self.assertIn("symlink", out_hi.lower())
+        with self.assertRaises(hooks_mod.HookError):
+            hooks_mod._validate_settings_path(t_inlink / "bad\x00settings.json", scope_root=t_inlink)
+
 
 if __name__ == "__main__":
     unittest.main()

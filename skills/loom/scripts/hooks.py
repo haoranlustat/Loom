@@ -2858,8 +2858,13 @@ def handle_stop(payload: dict, *, client: str = "auto") -> tuple[int, str]:
         return 0, allow_out
 
     _cwd, root = _resolve_cwd_and_root(payload)
-    if root is None or (root / ".loom" / "STOP").exists():
+    if root is None:
         return 0, allow_out
+    try:
+        if stat.S_ISREG(os.lstat(root / ".loom" / "STOP").st_mode):
+            return 0, allow_out
+    except OSError:
+        pass
 
     try:
         loom = _load_loom_module()

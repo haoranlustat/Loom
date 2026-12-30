@@ -3740,5 +3740,169 @@ class TestRealWorldTorturePortfolioAndGitOps(LoomOpsTestBase):
         self.assertIn('Line 1, "quoted" Line 2, still note', wtbl)
 
 
+class TestUpGpuMixAndWatchNonTty(LoomOpsTestBase):
+    def test_up_mixed_static_int_gpu_role_agents_empty_pool_and_symlinks(self):
+        ws = self.root / "ws_mix"
+        ws.mkdir()
+        af = Path(os.environ["LOOM_AGENTS_FILE"])
+        af.write_text(
+            '[a_work]\ncmd = ["echo", "work"]\n\n'
+            '[a_sb]\ncmd = ["echo", "sb"]\n\n'
+            '[a_cli]\ncmd = ["echo", "cli"]\n',
+            encoding="utf-8",
+        )
+        t_int = self.make_thread(
+            "ws_mix/a_int_gpu",
+            config_text=self.limits + "gpu = 0\n[cycle]\nstep_back_every = 2\n"
+            '[agents]\nwork = "a_work"\nstepback = "a_sb"\n',
+        )
+        self.make_thread(
+            "ws_mix/b_str_gpu",
+            config_text=self.limits + 'gpu = "1"\n[agents]\nwork = "a_work"\n',
+        )
+        self.make_thread(
+            "ws_mix/c_pooled",
+            config_text=self.limits + '[agents]\nwork = "a_work"\n',
+        )
+        self.make_thread("ws_mix/d_no_agent", config_text=self.limits)
+
+        # 1. Mixed static int gpu=0, str gpu="1", unset gpu + per-thread [agents] with --gpu-pool 0,1 --dry-run.
+        rc_mix, out_mix, _ = self.run_loom("up", str(ws), "--gpu-pool", "0,1", "--dry-run")
+        self.assertEqual(rc_mix, 1, out_mix)
+        self.assertIn("a_int_gpu: would start (agent a_work, gpu 0)", out_mix)
+        self.assertIn("b_str_gpu: would start (agent a_work, gpu 1)", out_mix)
+        self.assertIn("c_pooled: would start (agent a_work, gpu pool:1)", out_mix)
+        self.assertIn("d_no_agent: failed", out_mix)
+        self.assertIn("Portfolio: would start 3, skipped 0, failed 1.", out_mix)
+
+        # 2. When a_int_gpu enters stepback mode, --dry-run shows actual next-cycle role agent `a_sb`.
+        self.set_state(t_int, next_step="Step 2.")
+        self.ok("done", "--home", str(t_int), "principle", "Trigger stepback next.")
+        rc_sb, out_sb, _ = self.run_loom("up", str(ws), "--gpu-pool", "0,1", "--dry-run")
+        self.assertEqual(rc_sb, 1, out_sb)
+        self.assertIn("a_int_gpu: would start (agent a_sb, gpu 0)", out_sb)
+
+        # 3. CLI --agent overrides [agents] while keeping static gpu=0 / gpu="1"; CLI --gpu pool overrides static gpu.
+        out_cli = self.ok("up", str(ws), "--agent", "a_cli", "--gpu-pool", "0,1", "--dry-run")
+        self.assertIn("a_int_gpu: would start (agent a_cli, gpu 0)", out_cli)
+        self.assertIn("b_str_gpu: would start (agent a_cli, gpu 1)", out_cli)
+        self.assertIn("c_pooled: would start (agent a_cli, gpu pool:1)", out_cli)
+        self.assertIn("d_no_agent: would start (agent a_cli, gpu pool:1)", out_cli)
+
+        out_pool = self.ok("up", str(ws), "--agent", "a_cli", "--gpu", "pool", "--gpu-pool", "0,1", "--dry-run")
+        self.assertIn("a_int_gpu: would start (agent a_cli, gpu pool:1)", out_pool)
+        self.assertIn("b_str_gpu: would start (agent a_cli, gpu pool:1)", out_pool)
+
+        # 4. Empty --gpu-pool "" is rejected upfront by both `up` and `run`.
+        for argv in (("up", str(ws), "--gpu-pool", "", "--dry-run"), ("run", "--home", str(t_int), "--gpu-pool", "", "--dry-run")):
+            rc_ep, _, err_ep = self.run_loom(*argv)
+            self.assertEqual(rc_ep, 2, err_ep)
+            self.assertIn("--gpu-pool", err_ep)
+
+        # 5. Integer `resources.gpu_pool = 0` is honored (not dropped as falsy) in _resolve_gpu_settings & _pool_leases_for.
+        t_gp0 = self.make_thread(
+            "t_gp0", config_text=self.limits + 'gpu = "pool"\ngpu_pool = 0\n',
+        )
+        thr_gp0 = loom.Thread(str(t_gp0))
+        ns_gp0 = argparse.Namespace(gpu=None, gpu_pool=None, gpu_wait=None)
+        _, _, gp_obj, _ = loom._resolve_gpu_settings(thr_gp0, thr_gp0.config(), ns_gp0)
+        self.assertIsNotNone(gp_obj)
+        self.assertEqual(gp_obj.gpu_ids, ["0"])
+        self.assertIn("0", loom._pool_leases_for(t_gp0, 0))
+
+        # 6. Symlinked .loom/STOP in one thread fails cleanly under `loom up --dry-run` without touching external file.
+        outside = self.env_dir / "up_stop_outside.txt"
+        outside.write_text("KEEP", encoding="utf-8")
+        (t_int / ".loom" / "STOP").symlink_to(outside)
+        rc_us, out_us, _ = self.run_loom("up", str(ws), "--agent", "a_cli", "--gpu-pool", "0,1", "--dry-run")
+        self.assertEqual(rc_us, 1, out_us)
+        self.assertIn("a_int_gpu: failed", out_us)
+        self.assertIn("must not be a symlink", out_us)
+        self.assertEqual(outside.read_text(encoding="utf-8"), "KEEP")
+        (t_int / ".loom" / "STOP").unlink()
+
+    def test_watch_non_tty_no_ansi_dumb_term_idle_tty_and_once_json(self):
+        t = self.make_thread("t_watch_clean")
+
+        # 1. --once --json emits pure parseable JSON with zero ANSI escapes.
+        raw_json = self.ok("watch", "--once", "--json", str(t))
+        self.assertNotIn("\x1b", raw_json)
+        parsed = json.loads(raw_json)
+        self.assertEqual(parsed["threads"][0]["name"], "t_watch_clean")
+
+        # 2. Simulated TTY when all threads are idle does NOT clear screen before exiting.
+        class _FakeTty(io.StringIO):
+            def isatty(self) -> bool:
+                return True
+
+        buf_idle = _FakeTty()
+        with mock.patch.dict(os.environ, {"TERM": "xterm-256color"}), contextlib.redirect_stdout(buf_idle):
+            rc_idle = loom.main(["watch", str(t)])
+        self.assertEqual(rc_idle, 0)
+        self.assertNotIn("\x1b", buf_idle.getvalue())
+
+        # 3. Simulated TTY while running clears screen ONLY when TERM != dumb; piped stdout NEVER emits ANSI.
+        lock = loom.ThreadLock(loom.Thread(str(t)))
+        lock.acquire({"pid": os.getpid(), "agent": "claude", "cycle": 1, "gpu": ""})
+        try:
+            def _stop_after_one(_secs: float) -> None:
+                raise KeyboardInterrupt()
+
+            buf_dumb = _FakeTty()
+            with mock.patch.dict(os.environ, {"TERM": "dumb"}), \
+                    mock.patch.object(loom.time, "sleep", side_effect=_stop_after_one), \
+                    contextlib.redirect_stdout(buf_dumb):
+                rc_dumb = loom.main(["watch", "--interval", "0.1", str(t)])
+            self.assertEqual(rc_dumb, 0)
+            self.assertNotIn("\x1b", buf_dumb.getvalue())
+
+            buf_tty = _FakeTty()
+            with mock.patch.dict(os.environ, {"TERM": "xterm-256color"}), \
+                    mock.patch.object(loom.time, "sleep", side_effect=_stop_after_one), \
+                    contextlib.redirect_stdout(buf_tty):
+                rc_tty = loom.main(["watch", "--interval", "0.1", str(t)])
+            self.assertEqual(rc_tty, 0)
+            self.assertIn("\x1b[2J\x1b[H", buf_tty.getvalue())
+
+            # Real piped subprocess emits >= 2 frames with zero ANSI escape sequences.
+            proc = subprocess.Popen(
+                [sys.executable, str(LOOM_SCRIPT), "watch", "--interval", "0.1", str(t)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "TERM": "xterm-256color"},
+            )
+            try:
+                time.sleep(0.35)
+                proc.terminate()
+                out_pipe, err_pipe = proc.communicate(timeout=5.0)
+                self.assertEqual(proc.returncode, 0, out_pipe + err_pipe)
+                self.assertNotIn("\x1b", out_pipe)
+                self.assertGreaterEqual(out_pipe.count("Loom watch"), 2)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=3.0)
+        finally:
+            lock.release()
+
+        # 4. Concrete GPU count excludes pool/auto specs; doctor warns on regular STOP & unsealed thread;
+        #    GpuPool.acquire aborts immediately when stop_check returns True.
+        self.assertEqual(loom._ops._concrete_gpu_count("pool:1", loom), 0)
+        self.assertEqual(loom._ops._concrete_gpu_count("auto:0,1", loom), 0)
+        self.assertEqual(loom._ops._concrete_gpu_count("none", loom), 0)
+        self.assertEqual(loom._ops._concrete_gpu_count("0,1", loom), 2)
+
+        loom.atomic_write(t / ".loom" / "STOP", "paused\n")
+        doc_stop = json.loads(self.ok("doctor", str(t), "--json"))
+        self.assertEqual({c["name"]: c for c in doc_stop["checks"]}["thread_lock"]["status"], "warn")
+        (t / ".loom" / "STOP").unlink()
+
+        t_unsealed = self.make_thread("t_doc_unsealed", seal=False)
+        doc_unsealed = json.loads(self.ok("doctor", str(t_unsealed), "--json"))
+        self.assertEqual({c["name"]: c for c in doc_unsealed["checks"]}["thread_seal"]["status"], "warn")
+
+        pool_stop = pool_mod.GpuPool(["0"], self.env_dir / "p08_pool")
+        self.assertIsNone(pool_stop.acquire(1, {"thread": "t_watch_clean"}, stop_check=lambda: True))
+
+
 if __name__ == "__main__":
     unittest.main()

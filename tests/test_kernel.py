@@ -3355,15 +3355,15 @@ class TestFormatDiffAndLiteralAutoCommit(LoomTestBase):
 
 
 class TestVersionCurrent(LoomTestBase):
-    def test_version_is_1_2_6_in_cli_and_plugin_manifest(self):
-        self.assertEqual(loom.__version__, "1.2.6")
+    def test_version_is_1_2_7_in_cli_and_plugin_manifest(self):
+        self.assertEqual(loom.__version__, "1.2.7")
         res = subprocess.run(
             [sys.executable, str(LOOM_SCRIPT), "--version"],
             capture_output=True, text=True, check=True,
         )
-        self.assertEqual(res.stdout.strip(), "loom 1.2.6")
+        self.assertEqual(res.stdout.strip(), "loom 1.2.7")
         plugin = json.loads((REPO_ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
-        self.assertEqual(plugin["version"], "1.2.6")
+        self.assertEqual(plugin["version"], "1.2.7")
 
 
 class TestBriefErgonomicsAndSharedPrimitives(LoomTestBase):
@@ -4527,6 +4527,151 @@ class TestV126InitSealConfigHardening(LoomTestBase):
         ):
             (t / "loom.toml").write_text(valid_cfg, encoding="utf-8")
             self.ok("seal", "--home", str(t))
+
+
+class TestStopSymlinkAndConfigAgentsHardening(LoomOpsTestBase):
+    def test_stop_file_and_run_log_symlink_containment_and_agents_config(self):
+        ws = self.root / "ws_stop_sec"
+        ws.mkdir()
+        t_bad = self.make_thread("ws_stop_sec/a_bad")
+        t_ok = self.make_thread("ws_stop_sec/b_ok")
+        outside = self.env_dir / "outside_stop_target.txt"
+        outside.write_text("UNTOUCHED\n", encoding="utf-8")
+
+        # 1. Symlinked .loom/STOP -> external file: refused by stop (with portfolio isolation), run, and doctor.
+        bad_stop = t_bad / ".loom" / "STOP"
+        bad_stop.symlink_to(outside)
+        rc_s, out_s, _ = self.run_loom("stop", str(ws))
+        self.assertEqual(rc_s, 1, out_s)
+        self.assertIn("must not be a symlink", out_s)
+        self.assertTrue((t_ok / ".loom" / "STOP").is_file())
+        self.assertTrue(bad_stop.is_symlink())
+        self.assertEqual(outside.read_text(encoding="utf-8"), "UNTOUCHED\n")
+
+        rc_r, _out_r, err_r = self.run_loom("run", "--home", str(t_bad), "--max-cycles", "1", "--", "true")
+        self.assertEqual(rc_r, 2, err_r)
+        self.assertIn("must not be a symlink", err_r)
+        rc_dr, _out_dr, err_dr = self.run_loom("run", "--home", str(t_bad), "--dry-run", "--", "true")
+        self.assertEqual(rc_dr, 2, err_dr)
+        self.assertIn("must not be a symlink", err_dr)
+        rc_bg_s, _out_bg_s, err_bg_s = self.run_loom("run", "--home", str(t_bad), "--bg", "--", "true")
+        self.assertEqual(rc_bg_s, 2, err_bg_s)
+        self.assertIn("must not be a symlink", err_bg_s)
+        self.assertFalse((t_bad / ".loom" / "run.log").exists())
+        self.assertTrue(bad_stop.is_symlink())
+        self.assertEqual(outside.read_text(encoding="utf-8"), "UNTOUCHED\n")
+
+        # Symlinked .loom/STOP must NOT bypass hooks.handle_stop (only regular .loom/STOP allows stop).
+        (t_bad / "new_code.py").write_text("x = 1\n", encoding="utf-8")
+        stop_rc_sym, stop_out_sym = loom._hooks.handle_stop({"cwd": str(t_bad)}, client="claude")
+        self.assertEqual(stop_rc_sym, 0)
+        self.assertIn("block", stop_out_sym)
+        bad_stop.unlink()
+        bad_stop.write_text("real stop\n", encoding="utf-8")
+        stop_rc_reg, stop_out_reg = loom._hooks.handle_stop({"cwd": str(t_bad)}, client="claude")
+        self.assertEqual(stop_rc_reg, 0)
+        self.assertEqual(stop_out_reg, "")
+        bad_stop.unlink()
+        (t_bad / "new_code.py").unlink()
+        bad_stop.symlink_to(outside)
+
+        rc_d, jdoc, _ = self.run_loom("doctor", str(t_bad), "--json")
+        self.assertEqual(rc_d, 1, jdoc)
+        self.assertEqual({c["name"]: c for c in json.loads(jdoc)["checks"]}["thread_lock"]["status"], "fail")
+        bad_stop.unlink()
+
+        # 2. Broken symlink and directory at .loom/STOP both fail closed in stop, run, and doctor.
+        for kind, maker in (
+            ("broken_symlink", lambda p: p.symlink_to(self.env_dir / "missing_outside")),
+            ("dir", lambda p: p.mkdir()),
+        ):
+            with self.subTest(kind=kind):
+                maker(bad_stop)
+                rc1, out1, _ = self.run_loom("stop", str(t_bad))
+                self.assertEqual(rc1, 1, out1)
+                rc2, _, err2 = self.run_loom("run", "--home", str(t_bad), "--max-cycles", "1", "--", "true")
+                self.assertEqual(rc2, 2, err2)
+                rc3, j3, _ = self.run_loom("doctor", str(t_bad), "--json")
+                self.assertEqual(rc3, 1, j3)
+                self.assertEqual({c["name"]: c for c in json.loads(j3)["checks"]}["thread_lock"]["status"], "fail")
+                if bad_stop.is_dir() and not bad_stop.is_symlink():
+                    bad_stop.rmdir()
+                else:
+                    bad_stop.unlink()
+
+        # 3. _clear_stale_stop refuses symlink swap without unlinking or touching target.
+        bad_stop.symlink_to(outside)
+        st_ext = outside.stat()
+        with self.assertRaises(loom.LoomError):
+            loom._clear_stale_stop(bad_stop, (st_ext.st_dev, st_ext.st_ino, st_ext.st_mtime_ns))
+        self.assertTrue(bad_stop.is_symlink())
+        self.assertEqual(outside.read_text(encoding="utf-8"), "UNTOUCHED\n")
+        bad_stop.unlink()
+
+        # 4. Symlinked, FIFO, and directory .loom/run.log all refuse `loom run --bg` cleanly without hanging.
+        ext_log = self.env_dir / "outside_run.log"
+        ext_log.write_text("LOG_SAFE\n", encoding="utf-8")
+        bad_log = t_bad / ".loom" / "run.log"
+        for kind, maker, expected in (
+            ("symlink", lambda p: p.symlink_to(ext_log), "must not be a symlink"),
+            ("fifo", lambda p: os.mkfifo(p), "must be a regular file"),
+            ("dir", lambda p: p.mkdir(), "must be a regular file"),
+        ):
+            with self.subTest(run_log=kind):
+                maker(bad_log)
+                t0 = time.monotonic()
+                rc_bg, _, err_bg = self.run_loom("run", "--home", str(t_bad), "--bg", "--max-cycles", "1", "--", "true")
+                self.assertEqual(rc_bg, 2, err_bg)
+                self.assertIn(expected, err_bg)
+                self.assertLess(time.monotonic() - t0, 2.0)
+                if bad_log.is_dir() and not bad_log.is_symlink():
+                    bad_log.rmdir()
+                else:
+                    bad_log.unlink()
+        self.assertEqual(ext_log.read_text(encoding="utf-8"), "LOG_SAFE\n")
+
+        # 5. loom.toml [agents] rejects empty strings, NUL, empty lists, and non-string list entries on seal;
+        #    non-bool cycle.auto_commit is rejected on seal; directory loom.toml fails Thread.config() and `loom check`.
+        for bad_cfg in (
+            self.limits + '[agents]\nwork = ""\n',
+            self.limits + '[agents]\nwork = "   "\n',
+            self.limits + '[agents]\nwork = "a\\u0000b"\n',
+            self.limits + "[agents]\nwork = []\n",
+            self.limits + '[agents]\nwork = ["claude", 123]\n',
+            self.limits + '[cycle]\nauto_commit = "false"\n',
+            self.limits + "[cycle]\nauto_commit = 1\n",
+        ):
+            (t_bad / "loom.toml").write_text(bad_cfg, encoding="utf-8")
+            rc_c, _, err_c = self.run_loom("seal", "--home", str(t_bad))
+            self.assertEqual(rc_c, 2, f"{bad_cfg!r}: {err_c}")
+
+        # 6. Directory loom.toml raises LoomError directly in Thread.config() and `loom check` (never silent defaults).
+        t_cfg_dir = self.make_thread("t_cfg_dir")
+        (t_cfg_dir / "loom.toml").unlink()
+        (t_cfg_dir / "loom.toml").mkdir()
+        with self.assertRaises(loom.LoomError):
+            loom.Thread(str(t_cfg_dir)).config()
+        rc_chk, _, err_chk = self.run_loom("check", "--home", str(t_cfg_dir))
+        self.assertEqual(rc_chk, 2, err_chk)
+        self.assertIn("regular file", err_chk)
+
+        # 7. _clear_stale_stop preserves a concurrently replaced regular .loom/STOP (mismatched inode/mtime).
+        t_stale = self.make_thread("t_stale_preserve")
+        stop_p = t_stale / ".loom" / "STOP"
+        loom.atomic_write(stop_p, "old stop\n")
+        st_old = os.lstat(stop_p)
+        stale_sig = (st_old.st_dev, st_old.st_ino, st_old.st_mtime_ns)
+        loom.atomic_write(stop_p, "fresh stop\n")
+        st_new = os.lstat(stop_p)
+        # Ensure distinct sig even on coarse-mtime filesystems if inode was reused.
+        distinct_sig = stale_sig if (st_new.st_dev, st_new.st_ino, st_new.st_mtime_ns) != stale_sig else (
+            st_new.st_dev, st_new.st_ino, st_new.st_mtime_ns - 1,
+        )
+        loom._clear_stale_stop(stop_p, distinct_sig)
+        self.assertTrue(stop_p.is_file())
+        self.assertEqual(stop_p.read_text(encoding="utf-8"), "fresh stop\n")
+        loom._clear_stale_stop(stop_p, (st_new.st_dev, st_new.st_ino, st_new.st_mtime_ns))
+        self.assertFalse(stop_p.exists())
 
 
 if __name__ == "__main__":

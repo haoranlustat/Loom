@@ -16,6 +16,8 @@ import http.server
 import io
 import json
 import os
+import signal
+import subprocess
 import sys
 import tempfile
 import threading
@@ -3134,6 +3136,245 @@ class TestDirectApiToolsAndProtocolHardening(LoomTestBase):
         with mock.patch("urllib.request.build_opener", return_value=trunc_opener):
             with self.assertRaisesRegex(agents_mod.AgentError, "HTTP 400"):
                 agents_mod._http_post_json("https://api.example/v1/chat", {}, {}, timeout=5.0)
+
+
+class TestAliasesAndAppHandoffHardening(LoomOpsTestBase):
+    def test_agents_toml_symlink_fifo_dir_malformed_placeholders_and_doctor(self):
+        t = self.make_thread("t_alias_audit")
+        outside = self.env_dir / "outside_aliases.toml"
+        outside.write_text('[leaked]\ncmd = ["echo", "secret"]\n', encoding="utf-8")
+
+        # 1. Symlinked, broken-symlinked, directory, and FIFO agents.toml all fail closed in load + doctor.
+        for kind, make_target in (
+            ("symlink", lambda p: p.symlink_to(outside)),
+            ("broken_symlink", lambda p: p.symlink_to(self.env_dir / "nonexistent_target.toml")),
+            ("dir", lambda p: p.mkdir()),
+            ("fifo", lambda p: os.mkfifo(p)),
+        ):
+            with self.subTest(kind=kind):
+                af = self.env_dir / f"agents_{kind}.toml"
+                make_target(af)
+                os.environ["LOOM_AGENTS_FILE"] = str(af)
+                t0 = time.monotonic()
+                with self.assertRaises(agents_mod.AgentError):
+                    agents_mod.load_user_aliases()
+                self.assertLess(time.monotonic() - t0, 2.0)
+                code, jout, _err = self.run_loom("doctor", str(t), "--json")
+                self.assertEqual(code, 1, jout)
+                ua = {c["name"]: c for c in json.loads(jout)["checks"]}["user_aliases"]
+                self.assertEqual(ua["status"], "fail")
+                self.assertEqual(ua["aliases"], [])
+        self.assertIn("secret", outside.read_text(encoding="utf-8"))
+
+        # 2. Whitespace-only LOOM_AGENTS_FILE falls back to $HOME/.loom/agents.toml.
+        home_agents = self.fake_home / ".loom" / "agents.toml"
+        home_agents.parent.mkdir(parents=True, exist_ok=True)
+        home_agents.write_bytes(b'\xef\xbb\xbf[agents]\nfast = "claude"\n[agents.tpl]\ncmd = "mycli --m {model} -p {prompt}"\n')
+        os.environ["LOOM_AGENTS_FILE"] = "   "
+        loaded = agents_mod.load_user_aliases()
+        self.assertEqual(sorted(loaded), ["fast", "tpl"])
+        code_ok, jout_ok, _ = self.run_loom("doctor", str(t), "--json")
+        self.assertEqual(code_ok, 0, jout_ok)
+        self.assertEqual({c["name"]: c for c in json.loads(jout_ok)["checks"]}["user_aliases"]["aliases"], ["fast", "tpl"])
+
+        # Template {model} alias validates in doctor, requires model at runtime, and blocks {prompt} injection.
+        with self.assertRaises(agents_mod.AgentError):
+            agents_mod.resolve_specs("tpl")
+        tpl_spec = agents_mod.resolve_specs("v2@tpl")[0]
+        self.assertEqual(tpl_spec.cmd, ["mycli", "--m", "v2", "-p", "{prompt}"])
+        self.assertEqual(tpl_spec.prompt_mode, "placeholder")
+        for bad_spec in ("{prompt}@tpl", "{prompt}@agy", "sonnet@app", "bad\x00spec", "bad\r\n@openai", "bad\r\nmodel@openai"):
+            with self.assertRaises(agents_mod.AgentError):
+                agents_mod.resolve_specs(bad_spec)
+        with self.assertRaises(agents_mod.AgentError):
+            agents_mod._from_alias_table("myapi", {"api_base": "https://example.invalid/v1", "model": "m1"}, "evil\r\nm")
+        for bad_raw in ([""], ["  "], ["echo", "a\x00b"], ["{prompt}"]):
+            with self.assertRaises(agents_mod.AgentError):
+                agents_mod.raw_command_spec(bad_raw)
+
+        # Direct API/CLI alias table checks: model_override CRLF, malformed default model even with override,
+        # and `{prompt}` in model_flag are all rejected.
+        with self.assertRaises(agents_mod.AgentError):
+            agents_mod.resolve_specs(
+                "evil\r\nmodel@myapi",
+                user_aliases={"myapi": {"api_base": "https://example.invalid/v1", "model": "m1"}},
+            )
+        for bad_model in (123, "", "a\nb"):
+            with self.assertRaises(agents_mod.AgentError):
+                agents_mod.resolve_specs(
+                    "good@mycli",
+                    user_aliases={"mycli": {"cmd": ["echo"], "model_flag": "-m", "model": bad_model}},
+                )
+            with self.assertRaises(agents_mod.AgentError):
+                agents_mod.resolve_specs(
+                    "good@myapi",
+                    user_aliases={"myapi": {"api_base": "https://example.invalid/v1", "model": bad_model}},
+                )
+        with self.assertRaises(agents_mod.AgentError):
+            agents_mod.resolve_specs(
+                "m1@badflag",
+                user_aliases={"badflag": {"cmd": ["echo"], "model_flag": "{prompt}"}},
+            )
+
+        # 3. Malformed, unknown-key, non-bool stdin, empty api_base, CRLF api_key, and circular aliases fail closed.
+        bad_tomls = [
+            ("non_dict_agents", "agents = 123\n"),
+            ("scalar_alias", "bad = 123\n"),
+            ("newline_alias_name", '["bad\\nname"]\ncmd = "echo hi"\n'),
+            ("non_str_list", 'bad = ["claude", 123]\n'),
+            ("empty_cmd_str", '[bad]\ncmd = "   "\n'),
+            ("empty_cmd_list", '[bad]\ncmd = ["  "]\n'),
+            ("int_cmd", "[bad]\ncmd = 123\n"),
+            ("bad_shlex_cmd", '[bad]\ncmd = "echo \'unterminated"\n'),
+            ("nul_cmd", '[bad]\ncmd = ["echo", "a\\u0000b"]\n'),
+            ("prompt_in_bin", '[bad]\ncmd = ["{prompt}"]\n'),
+            ("prompt_in_model_flag", '[bad]\ncmd = "echo hi"\nmodel_flag = "{prompt}"\n'),
+            ("unknown_key", '[bad]\ncmd = "echo hi"\nenv = {A = "1"}\n'),
+            ("non_bool_stdin", '[bad]\ncmd = "echo hi"\nstdin = "false"\n'),
+            ("stdin_with_prompt", '[bad]\ncmd = "echo {prompt}"\nstdin = true\n'),
+            ("empty_api_base", '[bad]\napi_base = ""\nmodel = "m1"\n'),
+            ("crlf_api_key", '[bad]\napi_base = "https://example.invalid/v1"\nmodel = "m1"\napi_key = "sk-a\\r\\nX: 1"\n'),
+            ("circular_model_alias", 'a = "m1@b"\nb = "m2@a"\n'),
+            ("bad_max_tokens_with_secret", '[bad]\napi_base = "https://example.invalid/v1"\nmodel = "m1"\napi_key = "sk-secret-888"\nmax_tokens = 0\n'),
+            ("non_toml_secret_url_redact", '[bad]\napi_base = "ftp://sk-secret-999@bad"\nmodel = "m1"\n'),
+        ]
+        bad_af = self.env_dir / "bad_cases.toml"
+        os.environ["LOOM_AGENTS_FILE"] = str(bad_af)
+        for label, body in bad_tomls:
+            with self.subTest(case=label):
+                bad_af.write_text(body, encoding="utf-8")
+                with self.assertRaises(agents_mod.AgentError):
+                    agents_mod.load_user_aliases()
+                code_b, jout_b, _ = self.run_loom("doctor", str(t), "--json")
+                self.assertEqual(code_b, 1, jout_b)
+                self.assertNotIn("sk-secret-888", jout_b)
+                self.assertNotIn("sk-secret-999", jout_b)
+                ua_b = {c["name"]: c for c in json.loads(jout_b)["checks"]}["user_aliases"]
+                self.assertEqual(ua_b["status"], "fail")
+                if label == "bad_max_tokens_with_secret":
+                    self.assertIn("max_tokens", ua_b["detail"])
+                if label == "non_toml_secret_url_redact":
+                    self.assertIn("invalid alias configuration", ua_b["detail"])
+        bad_af.unlink(missing_ok=True)
+        home_agents.unlink(missing_ok=True)
+
+        # 4. Empty CLI --agent "" / --stepback-agent "" fails cleanly even when [agents] is configured.
+        (t / "loom.toml").write_text(self.limits + '[agents]\nwork = "claude"\n', encoding="utf-8")
+        self.ok("seal", "--home", str(t))
+        for flag in ("--agent", "--stepback-agent", "--cleanup-agent"):
+            rc_e, _out_e, err_e = self.run_loom("run", "--home", str(t), "--dry-run", flag, "")
+            self.assertEqual(rc_e, 2, err_e)
+
+    def _spawn_app_run(self, t: Path, *extra_args: str, stdin=subprocess.PIPE) -> subprocess.Popen:
+        env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+        return subprocess.Popen(
+            [sys.executable, str(LOOM_SCRIPT), "run", "--home", str(t),
+             "--pause", "0", "--max-cycles", "1", "--agent", "app", *extra_args],
+            cwd=str(t), env=env, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+
+    def _wait_app_prompt(self, proc: subprocess.Popen, t: Path) -> None:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if loom.running_info(loom.Thread(str(t))) is not None:
+                return
+            if proc.poll() is not None:
+                return
+            time.sleep(0.05)
+
+    def _wait_and_read(self, proc: subprocess.Popen, timeout: float = 5.0) -> tuple[int, str, str]:
+        try:
+            rc = proc.wait(timeout=timeout)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=3.0)
+            if proc.stdin is not None:
+                proc.stdin.close()
+        out = proc.stdout.read() if proc.stdout is not None else ""
+        err = proc.stderr.read() if proc.stderr is not None else ""
+        if proc.stdout is not None:
+            proc.stdout.close()
+        if proc.stderr is not None:
+            proc.stderr.close()
+        return rc, out, err
+
+    def test_app_handoff_timeout_hours_stop_done_signals_and_symlink_stop(self):
+        t = self.make_thread("t_app_live")
+
+        # 1. --timeout expires promptly on silent open stdin without hanging.
+        proc = self._spawn_app_run(t, "--timeout", "0.4")
+        t0 = time.monotonic()
+        rc, out, err = self._wait_and_read(proc)
+        self.assertEqual(rc, 1, out + err)
+        self.assertIn("timed out", out)
+        self.assertLess(time.monotonic() - t0, 4.0)
+
+        # 2. --hours expires promptly on silent open stdin with exit 0.
+        proc = self._spawn_app_run(t, "--hours", "0.0001")
+        rc, out, err = self._wait_and_read(proc)
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("hours are up", out)
+
+        # 3. `loom stop` stops waiting --agent app promptly with exit 0.
+        proc = self._spawn_app_run(t)
+        self._wait_app_prompt(proc, t)
+        self.ok("stop", str(t))
+        rc, out, err = self._wait_and_read(proc)
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn(".loom/STOP is present", out)
+
+        # 4. External `loom done` in another terminal closes cycle promptly without pressing Enter.
+        proc = self._spawn_app_run(t)
+        self._wait_app_prompt(proc, t)
+        self.set_state(t, next_step="Next step after app handoff.")
+        self.ok("done", "--home", str(t), "principle", "Closed from another terminal.")
+        rc, out, err = self._wait_and_read(proc)
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("cycle 1 closed (principle) [app,", out)
+
+        # 5. SIGTERM and SIGINT both terminate --agent app cleanly with exit 0 and release lock.
+        for sig, expected in ((signal.SIGTERM, "received SIGTERM"), (signal.SIGINT, "stopped by you")):
+            with self.subTest(sig=sig.name):
+                proc = self._spawn_app_run(t)
+                self._wait_app_prompt(proc, t)
+                proc.send_signal(sig)
+                rc, out, err = self._wait_and_read(proc)
+                self.assertEqual(rc, 0, out + err)
+                self.assertIn(expected, out)
+                self.assertIsNone(loom.running_info(loom.Thread(str(t))))
+
+        # 6. Symlinked .loom/STOP planted mid-wait fails closed (exit 2) without touching external target.
+        outside = self.env_dir / "outside_app_stop.txt"
+        outside.write_text("KEEP", encoding="utf-8")
+        proc = self._spawn_app_run(t)
+        try:
+            self._wait_app_prompt(proc, t)
+            (t / ".loom" / "STOP").symlink_to(outside)
+            rc, out, err = self._wait_and_read(proc)
+            self.assertEqual(rc, 2, out + err)
+            self.assertIn("symlink", err)
+            self.assertEqual(outside.read_text(encoding="utf-8"), "KEEP")
+        finally:
+            (t / ".loom" / "STOP").unlink(missing_ok=True)
+
+        # 7. Piped EOF stops cleanly and multi-cycle piped "\nq\n" does not over-read past cycle 1.
+        proc_eof = self._spawn_app_run(t, stdin=subprocess.DEVNULL)
+        out_eof, err_eof = proc_eof.communicate(timeout=5.0)
+        self.assertEqual(proc_eof.returncode, 0, out_eof + err_eof)
+        self.assertIn("EOF on stdin", out_eof)
+
+        proc_multi = subprocess.Popen(
+            [sys.executable, str(LOOM_SCRIPT), "run", "--home", str(t),
+             "--pause", "0", "--max-cycles", "2", "--agent", "app"],
+            cwd=str(t), env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        out_m, err_m = proc_multi.communicate(input="\nq\n", timeout=5.0)
+        self.assertEqual(proc_multi.returncode, 0, out_m + err_m)
+        self.assertEqual(out_m.count("starting app"), 2, out_m)
+        self.assertIn("previous attempt ended without closing", out_m)
+        self.assertIn("stopped: stopped by you.", out_m)
 
 
 if __name__ == "__main__":
