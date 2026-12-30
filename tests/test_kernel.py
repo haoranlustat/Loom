@@ -3355,15 +3355,15 @@ class TestFormatDiffAndLiteralAutoCommit(LoomTestBase):
 
 
 class TestVersionCurrent(LoomTestBase):
-    def test_version_is_1_2_5_in_cli_and_plugin_manifest(self):
-        self.assertEqual(loom.__version__, "1.2.5")
+    def test_version_is_1_2_6_in_cli_and_plugin_manifest(self):
+        self.assertEqual(loom.__version__, "1.2.6")
         res = subprocess.run(
             [sys.executable, str(LOOM_SCRIPT), "--version"],
             capture_output=True, text=True, check=True,
         )
-        self.assertEqual(res.stdout.strip(), "loom 1.2.5")
+        self.assertEqual(res.stdout.strip(), "loom 1.2.6")
         plugin = json.loads((REPO_ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
-        self.assertEqual(plugin["version"], "1.2.5")
+        self.assertEqual(plugin["version"], "1.2.6")
 
 
 class TestBriefErgonomicsAndSharedPrimitives(LoomTestBase):
@@ -4333,6 +4333,200 @@ class TestTortureCoreAudit(LoomTestBase):
         refused_out = next(out for rc, out in outcomes if rc == 1)
         self.assertIn("same as before this cycle", refused_out)
         self.assertEqual(len(loom.Thread(str(t_race)).cycles()), 1)
+
+
+class TestV126InitSealConfigHardening(LoomTestBase):
+    def test_init_seal_and_check_refuse_symlinked_or_nonregular_core_files(self):
+        ext = self.root / "ext_targets"
+        ext.mkdir()
+        (ext / "CHARTER.md").write_text(
+            "# Charter\n\n## Goal\nG.\n\n## Question\nQ?\n\n## Done when\nD.\n\n## Not doing\nN.\n",
+            encoding="utf-8",
+        )
+        (ext / "loom.toml").write_text(self.limits, encoding="utf-8")
+        (ext / "STATE.md").write_text(
+            STATE_TPL.format(big="External state.", next="External next.", asks="Nothing."),
+            encoding="utf-8",
+        )
+
+        # 1. `loom init` refuses symlinked or directory CHARTER.md / loom.toml / STATE.md.
+        for name in ("CHARTER.md", "loom.toml", "STATE.md"):
+            d_sym = self.root / f"init_sym_{name.replace('.', '_')}"
+            d_sym.mkdir()
+            (d_sym / name).symlink_to(ext / name)
+            rc, out = self.run_loom("init", str(d_sym))
+            self.assertEqual(rc, 2, f"init should refuse symlinked {name}: {out}")
+            self.assertIn("symlink", out)
+
+            d_dir = self.root / f"init_dir_{name.replace('.', '_')}"
+            d_dir.mkdir()
+            (d_dir / name).mkdir()
+            rc_d, out_d = self.run_loom("init", str(d_dir))
+            self.assertEqual(rc_d, 2, f"init should refuse directory {name}: {out_d}")
+            self.assertIn("regular file", out_d)
+
+        # 2. `loom seal` refuses symlinked CHARTER.md, loom.toml, or STATE.md (including dangling).
+        for name in ("CHARTER.md", "loom.toml", "STATE.md"):
+            t = self.make_thread(f"seal_sym_{name.replace('.', '_')}", seal=False)
+            (t / name).unlink()
+            (t / name).symlink_to(ext / name)
+            rc, out = self.run_loom("seal", "--home", str(t))
+            self.assertEqual(rc, 2, f"seal should refuse symlinked {name}: {out}")
+            self.assertIn("symlink", out)
+            self.assertFalse((t / ".loom" / "seal.json").exists())
+
+            # Dangling symlink also refused cleanly.
+            (t / name).unlink()
+            (t / name).symlink_to(ext / f"missing_{name}")
+            rc_dang, out_dang = self.run_loom("seal", "--home", str(t))
+            self.assertEqual(rc_dang, 2, f"seal should refuse dangling symlink {name}: {out_dang}")
+            self.assertIn("symlink", out_dang)
+
+        # 2b. `loom seal` refuses non-regular (directory / FIFO) STATE.md and loom.toml cleanly.
+        for name in ("STATE.md", "loom.toml"):
+            t_dir = self.make_thread(f"seal_dir_{name.replace('.', '_')}", seal=False)
+            (t_dir / name).unlink()
+            (t_dir / name).mkdir()
+            rc_sd, out_sd = self.run_loom("seal", "--home", str(t_dir))
+            self.assertEqual(rc_sd, 2, f"seal should refuse directory {name}: {out_sd}")
+            self.assertIn("regular file", out_sd)
+            self.assertFalse((t_dir / ".loom" / "seal.json").exists())
+
+        t_fifo = self.make_thread("seal_fifo_state", seal=False)
+        (t_fifo / "STATE.md").unlink()
+        os.mkfifo(t_fifo / "STATE.md")
+        rc_sf, out_sf = self.run_loom("seal", "--home", str(t_fifo))
+        self.assertEqual(rc_sf, 2, f"seal should refuse FIFO STATE.md: {out_sf}")
+        self.assertIn("regular file", out_sf)
+        self.assertFalse((t_fifo / ".loom" / "seal.json").exists())
+
+        # 2c. `CMakeLists.txt` is treated as a code file by `is_code_file` and blocked on `loom done stepback`.
+        t_cm = self.make_thread(
+            "stepback_cmake",
+            config_text="[cycle]\nstep_back_every = 2\n[resources]\ndisk_clean_at = 101\ndisk_stop_at = 101\n",
+        )
+        (t_cm / "CMakeLists.txt").write_text("cmake_minimum_required(VERSION 3.20)\n", encoding="utf-8")
+        self.assertTrue(loom.is_code_file(t_cm, Path("CMakeLists.txt")))
+        self.set_state(t_cm, next_step="Step back next.")
+        self.ok("done", "--home", str(t_cm), "principle", "Added CMakeLists.txt build definition.")
+        (t_cm / "CMakeLists.txt").write_text("cmake_minimum_required(VERSION 3.25)\n", encoding="utf-8")
+        self.set_state(t_cm, next_step="After stepback attempt.")
+        rc_cm, out_cm = self.run_loom("done", "--home", str(t_cm), "stepback", "Tried editing CMakeLists during stepback.")
+        self.assertEqual(rc_cm, 1, out_cm)
+        self.assertIn("CMakeLists.txt", out_cm)
+
+        # 3. `loom check` refuses symlinked CHARTER.md / loom.toml (exit 2) and blocks symlinked STATE.md (exit 1);
+        #    `Thread.text()` never leaks symlinked STATE.md content into `brief`, `threads`, or `watch`.
+        (ext / "STATE.md").write_text(
+            STATE_TPL.format(big="LEAKED_BIG", next="LEAKED_NEXT", asks="LEAKED_ASK"),
+            encoding="utf-8",
+        )
+        t_chk = self.make_thread("check_sym_state")
+        (t_chk / "STATE.md").unlink()
+        (t_chk / "STATE.md").symlink_to(ext / "STATE.md")
+        self.assertEqual(loom.Thread(str(t_chk)).text("STATE.md"), "")
+        rc_st, out_st = self.run_loom("check", "--home", str(t_chk))
+        self.assertEqual(rc_st, 1, out_st)
+        self.assertIn("STATE.md must be a regular file, not a symlink", out_st)
+        for cmd_args in (
+            ("brief", "--home", str(t_chk)),
+            ("threads", str(t_chk)),
+            ("watch", str(t_chk), "--once"),
+        ):
+            _, leaked_out = self.run_loom(*cmd_args)
+            for secret in ("LEAKED_BIG", "LEAKED_NEXT", "LEAKED_ASK"):
+                self.assertNotIn(secret, leaked_out, f"{cmd_args} leaked symlinked STATE.md")
+        rc_done, out_done = self.run_loom("done", "--home", str(t_chk), "principle", "Attempt close with symlinked state.")
+        self.assertEqual(rc_done, 1, out_done)
+        self.assertIn("not a symlink", out_done)
+
+        # 4. `loom up` skips already-running threads BEFORE inspecting `seal.json`.
+        t_running = self.make_thread("up_running_corrupt_seal")
+        (t_running / ".loom" / "seal.json").write_text("{corrupt", encoding="utf-8")
+        lock = loom.ThreadLock(loom.Thread(str(t_running)))
+        lock.acquire({"pid": os.getpid(), "agent": "claude", "state": "running", "cycle": 1})
+        try:
+            rc_up, out_up = self.run_loom("up", str(t_running), "--dry-run", "--agent", "claude")
+            self.assertEqual(rc_up, 0, out_up)
+            self.assertIn("already running", out_up)
+            self.assertIn("skipped 1, failed 0", out_up)
+        finally:
+            lock.release()
+
+        t_chk_cfg = self.make_thread("check_sym_toml")
+        (t_chk_cfg / "loom.toml").unlink()
+        (t_chk_cfg / "loom.toml").symlink_to(ext / "loom.toml")
+        rc_cfg, out_cfg = self.run_loom("check", "--home", str(t_chk_cfg))
+        self.assertEqual(rc_cfg, 2, out_cfg)
+        self.assertIn("loom.toml must be a regular file, not a symlink", out_cfg)
+
+    def test_validate_config_numeric_bool_nan_inf_and_disk_bounds(self):
+        t = self.make_thread("t_cfg_bounds", seal=False)
+        invalid_configs = [
+            "[budget]\nfiles = 0\n",
+            "[budget]\nfiles = -3\n",
+            "[budget]\nfiles = true\n",
+            "[budget]\ndepth = -1\n",
+            "[budget]\ndepth = false\n",
+            "[budget]\nstate_lines = 0\n",
+            "[budget]\nstate_lines = -5\n",
+            "[budget]\nstate_lines = 9\n",
+            "[budget]\nstate_lines = true\n",
+            "[cycle]\nstep_back_every = 0\n",
+            "[cycle]\nstep_back_every = -2\n",
+            "[cycle]\nstep_back_every = 1\n",
+            "[cycle]\nstep_back_every = true\n",
+            "[cycle]\ndetail_streak = 0\n",
+            "[cycle]\ndetail_streak = -1\n",
+            "[cycle]\ndetail_streak = true\n",
+            "[cycle]\ntimeout_seconds = -1\n",
+            "[cycle]\ntimeout_seconds = nan\n",
+            "[cycle]\ntimeout_seconds = inf\n",
+            "[cycle]\ntimeout_seconds = -inf\n",
+            "[cycle]\ntimeout_seconds = true\n",
+            "[cycle]\nverify_timeout_seconds = -0.5\n",
+            "[cycle]\nverify_timeout_seconds = nan\n",
+            "[cycle]\nverify_timeout_seconds = inf\n",
+            "[cycle]\nverify_timeout_seconds = false\n",
+            '[cycle]\nverify_cmd = "echo hi\\u0000bad"\n',
+            '[cycle]\nverify_cmd = ["echo", "a\\u0000b"]\n',
+            "[resources]\ndisk_clean_at = 0\n",
+            "[resources]\ndisk_clean_at = -10\n",
+            "[resources]\ndisk_clean_at = 102\n",
+            "[resources]\ndisk_clean_at = true\n",
+            "[resources]\ndisk_stop_at = 0\n",
+            "[resources]\ndisk_stop_at = 102\n",
+            "[resources]\ndisk_stop_at = 500\n",
+            "[resources]\ndisk_stop_at = false\n",
+            "[resources]\ndisk_clean_at = 95\ndisk_stop_at = 80\n",
+            "[resources]\nthread_gb = -0.1\n",
+            "[resources]\nthread_gb = nan\n",
+            "[resources]\nthread_gb = inf\n",
+            "[resources]\nthread_gb = true\n",
+            "[resources]\nlog_max_mb = -1\n",
+            "[resources]\nlog_max_mb = nan\n",
+            "[resources]\nlog_max_mb = inf\n",
+            "[resources]\nlog_max_mb = false\n",
+            "[resources]\ngpu_wait_seconds = -1\n",
+            "[resources]\ngpu_wait_seconds = nan\n",
+            "[resources]\ngpu_wait_seconds = inf\n",
+            "[resources]\ngpu_wait_seconds = true\n",
+        ]
+        for cfg in invalid_configs:
+            with self.subTest(cfg=cfg):
+                (t / "loom.toml").write_text(cfg, encoding="utf-8")
+                rc, out = self.run_loom("seal", "--home", str(t))
+                self.assertEqual(rc, 2, f"expected seal exit 2 for {cfg!r}, got {rc}: {out}")
+
+        # Boundary valid values (including 100 and 101 sentinel) seal cleanly.
+        for valid_cfg in (
+            "[budget]\nfiles = 1\ndepth = 0\nstate_lines = 10\n"
+            "[cycle]\nstep_back_every = 2\ndetail_streak = 1\ntimeout_seconds = 0\nverify_timeout_seconds = 0\n"
+            "[resources]\ndisk_clean_at = 1\ndisk_stop_at = 100\nthread_gb = 0\nlog_max_mb = 0\ngpu_wait_seconds = 0\n",
+            "[resources]\ndisk_clean_at = 101\ndisk_stop_at = 101\n",
+        ):
+            (t / "loom.toml").write_text(valid_cfg, encoding="utf-8")
+            self.ok("seal", "--home", str(t))
 
 
 if __name__ == "__main__":

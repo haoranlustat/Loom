@@ -9,6 +9,7 @@ ARCHITECTURE/SKILL invariants, and CI workflow structure.
 """
 from __future__ import annotations
 
+import argparse
 import contextlib
 import csv
 import io
@@ -928,6 +929,31 @@ class TestHistory(LoomOpsTestBase):
         code, _out, err = self.run_loom("history", "--home", str(t), "--last", "-1")
         self.assertEqual(code, 2)
         self.assertIn("--last must be >= 0", err)
+
+        code5, _out5, err5 = self.run_loom("history", "--home", str(t), "--last", "-5")
+        self.assertEqual(code5, 2)
+        self.assertIn("--last must be >= 0", err5)
+
+        with self.assertRaises(loom._ops.OpsError):
+            loom._ops.cmd_history(argparse.Namespace(home=str(t), last=True, json=False), loom)
+        with self.assertRaises(loom._ops.OpsError):
+            loom._ops.cmd_rollback(argparse.Namespace(home=str(t), cycle=True, dry_run=True), loom)
+
+        for bad_float in ("inf", "-inf", "nan", float("inf"), float("-inf"), float("nan"), -1.5, True, False):
+            self.assertIsNone(loom._ops._as_float(bad_float), f"expected None for {bad_float!r}")
+        self.assertEqual(loom._ops._as_float("2.5"), 2.5)
+        self.assertEqual(loom._ops._as_float(0), 0.0)
+        # Malformed string "inf" / "nan" duration_s in cycles.jsonl is ignored cleanly by history & report.
+        cyc_file = t / ".loom" / "cycles.jsonl"
+        recs = [json.loads(ln) for ln in cyc_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        recs[0]["duration_s"] = "inf"
+        recs[1]["duration_s"] = "nan"
+        cyc_file.write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
+        hist_inf = self.ok("history", "--home", str(t), "--last", "0")
+        self.assertNotIn("[inf", hist_inf)
+        self.assertNotIn("[nan", hist_inf)
+        rep_inf = json.loads(self.ok("report", str(t), "--json"))
+        self.assertEqual(rep_inf["threads"][0]["total_cycle_seconds"], 0.0)
 
 
 class TestRollback(LoomOpsTestBase):

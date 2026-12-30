@@ -2974,5 +2974,305 @@ class TestHooksStepbackShebangAndWeirdTypesParity(HooksTestBase):
         self.assert_allowed_out(code_ns, out_ns, "claude", label="nested scratch Write")
 
 
+class TestV126HooksInstallUpgradeContainment(HooksTestBase):
+    def test_upgrade_dedup_and_user_preservation_across_all_three_clients(self):
+        # 1. Claude & Codex: preserve unrelated keys, custom events, user hooks named `my_hooks.py`,
+        #    mixed matcher entries; deduplicate/upgrade old Loom paths (including bare `hooks.py` & `loom hooks`).
+        for client, install_fn, uninstall_fn, expected_events in (
+            ("claude", hooks_mod.install_claude_hooks, hooks_mod.uninstall_claude_hooks, ["PreToolUse", "Stop"]),
+            ("codex", hooks_mod.install_codex_hooks, hooks_mod.uninstall_codex_hooks, ["PreToolUse", "Stop", "SessionStart"]),
+        ):
+            cfg = self.env_dir / f"upgrade_{client}.json"
+            cfg.write_text(json.dumps({
+                "theme": "solarized",
+                "customFlag": 42,
+                "hooks": {
+                    "PreToolUse": [
+                        {
+                            "matcher": "Bash|Write",
+                            "hooks": [
+                                {"type": "command", "command": "python3 my_hooks.py pre-tool-use"},
+                                {"type": "command", "command": "python3 /old/v120/hooks.py --client " + client + " pre-tool-use"},
+                                {"type": "command", "command": "loom hooks pre-tool-use"},
+                            ],
+                        },
+                        {"matcher": "Read", "hooks": [{"type": "command", "command": "echo keep-read"}]},
+                    ],
+                    "Stop": [
+                        {"hooks": [{"type": "command", "command": f"python3 hooks.py --client {client} stop"}]},
+                        {"hooks": [{"type": "command", "command": "python3 /old/loom.py hooks stop"}]},
+                    ],
+                    "SessionStart": [
+                        {"hooks": [
+                            {"type": "command", "command": "echo keep-session"},
+                            {"type": "command", "command": "python3 /old/scripts/hooks.py session-start"},
+                        ]},
+                    ],
+                    "PostToolUse": [
+                        {"matcher": "Bash", "hooks": [{"type": "command", "command": "echo keep-post"}]},
+                    ],
+                },
+            }), encoding="utf-8")
+
+            install_fn(cfg)
+            install_fn(cfg)  # idempotent upgrade
+            data = json.loads(cfg.read_text(encoding="utf-8"))
+            self.assertEqual(data["theme"], "solarized")
+            self.assertEqual(data["customFlag"], 42)
+            self.assertEqual(data["hooks"]["PostToolUse"][0]["hooks"][0]["command"], "echo keep-post")
+
+            pre_cmds = [h["command"] for g in data["hooks"]["PreToolUse"] for h in g["hooks"]]
+            self.assertIn("python3 my_hooks.py pre-tool-use", pre_cmds)
+            self.assertIn("echo keep-read", pre_cmds)
+            self.assertEqual(sum(1 for c in pre_cmds if hooks_mod._is_loom_hook_command(c)), 1)
+            self.assertNotIn("/old/v120/hooks.py", " ".join(pre_cmds))
+
+            stop_cmds = [h["command"] for g in data["hooks"]["Stop"] for h in g["hooks"]]
+            self.assertEqual(len(stop_cmds), 1)
+            self.assertNotIn("/old/loom.py", stop_cmds[0])
+
+            ss_cmds = [h["command"] for g in data["hooks"]["SessionStart"] for h in g["hooks"]]
+            self.assertIn("echo keep-session", ss_cmds)
+            self.assertEqual(
+                sum(1 for c in ss_cmds if hooks_mod._is_loom_hook_command(c)),
+                1 if client == "codex" else 0,
+            )
+            self.assertEqual(hooks_mod.hooks_health(cfg, client), {"events": expected_events, "missing_scripts": []})
+
+            self.assertTrue(uninstall_fn(cfg))
+            self.assertFalse(uninstall_fn(cfg))
+            after = json.loads(cfg.read_text(encoding="utf-8"))
+            self.assertEqual(after["theme"], "solarized")
+            self.assertEqual(after["hooks"]["PostToolUse"][0]["hooks"][0]["command"], "echo keep-post")
+            after_pre = [h["command"] for g in after["hooks"]["PreToolUse"] for h in g["hooks"]]
+            self.assertEqual(after_pre, ["python3 my_hooks.py pre-tool-use", "echo keep-read"])
+            self.assertNotIn("Stop", after["hooks"])
+            self.assertEqual(
+                [h["command"] for g in after["hooks"]["SessionStart"] for h in g["hooks"]],
+                ["echo keep-session"],
+            )
+
+        # 2. Antigravity: preserve unrelated top-level groups AND mixed user hooks inside "loom",
+        #    upgrade old paths cleanly, and uninstall only Loom handlers.
+        ag_cfg = self.env_dir / "upgrade_antigravity.json"
+        ag_cfg.write_text(json.dumps({
+            "other-plugin": {"Stop": [{"type": "command", "command": "echo other"}]},
+            "loom": {
+                "PreToolUse": [{
+                    "matcher": "run_command",
+                    "hooks": [
+                        {"type": "command", "command": "echo user-ag-pre"},
+                        {"type": "command", "command": "python3 /old/scripts/hooks.py --client antigravity pre-tool-use"},
+                    ],
+                }],
+                "Stop": [
+                    {"type": "command", "command": "echo user-ag-stop"},
+                    {"type": "command", "command": "python3 /old/hooks.py --client antigravity stop"},
+                ],
+                "SessionStart": [
+                    {"type": "command", "command": "python3 /old/scripts/hooks.py --client antigravity session-start"},
+                ],
+            },
+        }), encoding="utf-8")
+        hooks_mod.install_antigravity_hooks(ag_cfg)
+        hooks_mod.install_antigravity_hooks(ag_cfg)
+        ag_data = json.loads(ag_cfg.read_text(encoding="utf-8"))
+        self.assertEqual(ag_data["other-plugin"]["Stop"][0]["command"], "echo other")
+        ag_pre_cmds = [h["command"] for g in ag_data["loom"]["PreToolUse"] for h in g["hooks"]]
+        self.assertIn("echo user-ag-pre", ag_pre_cmds)
+        self.assertEqual(sum(1 for c in ag_pre_cmds if hooks_mod._is_loom_hook_command(c)), 1)
+        ag_stop_cmds = [h["command"] for h in ag_data["loom"]["Stop"]]
+        self.assertIn("echo user-ag-stop", ag_stop_cmds)
+        self.assertEqual(sum(1 for c in ag_stop_cmds if hooks_mod._is_loom_hook_command(c)), 1)
+        self.assertNotIn("SessionStart", ag_data["loom"])
+        self.assertEqual(hooks_mod.hooks_health(ag_cfg, "antigravity"), {"events": ["PreToolUse", "Stop"], "missing_scripts": []})
+
+        # Re-installing Antigravity hooks over {"loom": {"enabled": false, ...}} clears enabled=false
+        # so hooks become active immediately while preserving unrelated keys & user hooks.
+        ag_disabled = json.loads(ag_cfg.read_text(encoding="utf-8"))
+        ag_disabled["loom"]["enabled"] = False
+        ag_cfg.write_text(json.dumps(ag_disabled), encoding="utf-8")
+        self.assertEqual(hooks_mod.hooks_installed(ag_cfg, client="antigravity"), [])
+        self.ok("hooks", "install", "--client", "antigravity", "--settings", str(ag_cfg))
+        self.assertEqual(hooks_mod.hooks_installed(ag_cfg, client="antigravity"), ["PreToolUse", "Stop"])
+        ag_reenabled = json.loads(ag_cfg.read_text(encoding="utf-8"))
+        self.assertNotIn("enabled", ag_reenabled["loom"])
+        self.assertIn("echo user-ag-stop", [h["command"] for h in ag_reenabled["loom"]["Stop"]])
+
+        self.assertTrue(hooks_mod.uninstall_antigravity_hooks(ag_cfg))
+        self.assertFalse(hooks_mod.uninstall_antigravity_hooks(ag_cfg))
+        ag_after = json.loads(ag_cfg.read_text(encoding="utf-8"))
+        self.assertEqual([h["command"] for g in ag_after["loom"]["PreToolUse"] for h in g["hooks"]], ["echo user-ag-pre"])
+        self.assertEqual([h["command"] for h in ag_after["loom"]["Stop"]], ["echo user-ag-stop"])
+
+    def test_symlink_nonregular_and_corrupt_settings_refused_without_wiping(self):
+        outside = self.env_dir / "outside_scope"
+        outside.mkdir()
+        outside_secret = outside / "secret.json"
+        outside_secret.write_text('{"keep": "secret"}\n', encoding="utf-8")
+
+        for client, dirname, filename in (
+            ("claude", ".claude", "settings.json"),
+            ("codex", ".codex", "hooks.json"),
+            ("antigravity", ".agents", "hooks.json"),
+        ):
+            # A. Escaping symlink parent dir (.claude / .codex / .agents -> outside_scope)
+            proj_dir = self.make_thread(f"proj_symdir_{client}")
+            (proj_dir / dirname).symlink_to(outside)
+            for action in ("install", "uninstall"):
+                rc, out = self.run_loom("hooks", action, "--client", client, "--scope", "project", "--home", str(proj_dir))
+                self.assertEqual(rc, 2, f"{client} {action} must refuse symlink {dirname}: {out}")
+                self.assertIn("symlink", out)
+            self.assertFalse((outside / filename).exists())
+            self.assertEqual(hooks_mod.hooks_health(proj_dir / dirname / filename, client), {"events": [], "missing_scripts": []})
+
+            # A2. Explicit --settings traversing symlinked guarded grandparent (.gemini/config/hooks.json, .claude/sub/settings.json)
+            (outside / "sub").mkdir(exist_ok=True)
+            nested_sym = proj_dir / dirname / "sub" / filename
+            for action in ("install", "uninstall"):
+                rc_g, out_g = self.run_loom("hooks", action, "--client", client, "--settings", str(nested_sym))
+                self.assertEqual(rc_g, 2, f"{client} {action} --settings must refuse symlinked grandparent {dirname}: {out_g}")
+                self.assertIn("symlink", out_g)
+            self.assertFalse((outside / "sub" / filename).exists())
+
+            # B. Symlinked settings file (both live target and dangling) via project scope & explicit --settings
+            proj_file = self.make_thread(f"proj_symfile_{client}")
+            (proj_file / dirname).mkdir()
+            sym_cfg = proj_file / dirname / filename
+            sym_cfg.symlink_to(outside_secret)
+            for extra_args in (
+                ("--scope", "project", "--home", str(proj_file)),
+                ("--settings", str(sym_cfg)),
+            ):
+                for action in ("install", "uninstall"):
+                    rc, out = self.run_loom("hooks", action, "--client", client, *extra_args)
+                    self.assertEqual(rc, 2, f"{client} {action} {extra_args} must refuse symlink file: {out}")
+                    self.assertIn("symlink", out)
+            self.assertEqual(outside_secret.read_text(encoding="utf-8"), '{"keep": "secret"}\n')
+            self.assertEqual(hooks_mod.hooks_health(sym_cfg, client), {"events": [], "missing_scripts": []})
+
+            sym_cfg.unlink()
+            sym_cfg.symlink_to(outside / "dangling.json")
+            rc_d, out_d = self.run_loom("hooks", "install", "--client", client, "--settings", str(sym_cfg))
+            self.assertEqual(rc_d, 2, out_d)
+            self.assertIn("symlink", out_d)
+            self.assertFalse((outside / "dangling.json").exists())
+
+            # C. Non-regular settings target (FIFO) refused cleanly without blocking
+            fifo_cfg = self.env_dir / f"fifo_{client}.json"
+            os.mkfifo(fifo_cfg)
+            for action in ("install", "uninstall"):
+                rc_f, out_f = self.run_loom("hooks", action, "--client", client, "--settings", str(fifo_cfg))
+                self.assertEqual(rc_f, 2, f"{client} {action} must refuse FIFO: {out_f}")
+                self.assertIn("not a regular file", out_f)
+            self.assertEqual(hooks_mod.hooks_health(fifo_cfg, client), {"events": [], "missing_scripts": []})
+
+            # D. Regular file blocking parent dir refused cleanly
+            proj_blk = self.make_thread(f"proj_blk_{client}")
+            (proj_blk / dirname).write_text("not a dir\n", encoding="utf-8")
+            rc_b, out_b = self.run_loom("hooks", "install", "--client", client, "--scope", "project", "--home", str(proj_blk))
+            self.assertEqual(rc_b, 2, out_b)
+            self.assertEqual((proj_blk / dirname).read_text(encoding="utf-8"), "not a dir\n")
+
+            # E. Corrupt / non-dict / invalid-shape settings JSON NEVER wiped on install or uninstall
+            env_key = "loom" if client == "antigravity" else "hooks"
+            corrupt_payloads = [
+                "{broken json",
+                "[]",
+                '"just a string"',
+                "123",
+                "null",
+                json.dumps({env_key: "not-a-dict"}),
+                json.dumps({env_key: {"PreToolUse": "not-a-list"}}),
+            ]
+            for idx, raw in enumerate(corrupt_payloads):
+                bad_cfg = self.env_dir / f"corrupt_{client}_{idx}.json"
+                bad_cfg.write_text(raw, encoding="utf-8")
+                rc_i, out_i = self.run_loom("hooks", "install", "--client", client, "--settings", str(bad_cfg))
+                self.assertEqual(rc_i, 2, f"{client} install should fail on {raw!r}: {out_i}")
+                self.assertEqual(bad_cfg.read_text(encoding="utf-8"), raw, "install must never wipe corrupt settings!")
+                if idx < 6:  # top-level corrupt / non-dict / non-dict envelope also rejected on uninstall
+                    rc_u, out_u = self.run_loom("hooks", "uninstall", "--client", client, "--settings", str(bad_cfg))
+                    self.assertEqual(rc_u, 2, f"{client} uninstall should fail on {raw!r}: {out_u}")
+                    self.assertEqual(bad_cfg.read_text(encoding="utf-8"), raw, "uninstall must never wipe corrupt settings!")
+
+
+        # Also verify explicit --settings with symlinked .gemini grandparent (e.g., .gemini/config/hooks.json)
+        # AND a non-guarded escaping symlinked parent dir (e.g., custom_link_dir/custom.json -> outside).
+        gem_repo = self.make_thread("proj_sym_gemini")
+        (gem_repo / ".gemini").symlink_to(outside)
+        (outside / "config").mkdir(exist_ok=True)
+        gem_cfg = gem_repo / ".gemini" / "config" / "hooks.json"
+        rc_gem, out_gem = self.run_loom("hooks", "install", "--client", "antigravity", "--settings", str(gem_cfg))
+        self.assertEqual(rc_gem, 2, out_gem)
+        self.assertIn("symlink", out_gem)
+        self.assertFalse((outside / "config" / "hooks.json").exists())
+
+        ng_repo = self.make_thread("proj_sym_nonguarded")
+        (ng_repo / "custom_link_dir").symlink_to(outside)
+        ng_cfg = ng_repo / "custom_link_dir" / "custom.json"
+        for action in ("install", "uninstall"):
+            rc_ng, out_ng = self.run_loom("hooks", action, "--client", "claude", "--settings", str(ng_cfg))
+            self.assertEqual(rc_ng, 2, f"non-guarded escaping symlink parent must fail on {action}: {out_ng}")
+            self.assertIn("symlink", out_ng)
+        self.assertFalse((outside / "custom.json").exists())
+
+    def test_stepback_bom_new_file_inline_shebang_fifo_preview_and_state_exemption(self):
+        t = self.make_thread(
+            "t_v126_stepback_edge",
+            config_text="[cycle]\nstep_back_every = 2\n[resources]\ndisk_clean_at = 101\ndisk_stop_at = 101\n",
+        )
+        (t / "notes.txt").write_text("plain note\n", encoding="utf-8")
+        self.set_state(t, next_step="Enter stepback next.")
+        self.ok("done", "--home", str(t), "principle", "Cycle 1 to trigger stepback.")
+
+        # 1. Brand-new `.txt` file created via Write with UTF-8 BOM + shebang MUST deny during stepback!
+        code_bom, out_bom = self.run_file_tool(
+            "Write", {"file_path": "brand_new_bom.txt", "content": "\ufeff#!/bin/sh\necho hi\n"}, t, client="claude",
+        )
+        self.assert_denied_out(code_bom, out_bom, "claude", label="Write brand-new BOM shebang .txt", substr="step back")
+        # Plain UTF-8 BOM .txt without shebang stays allowed.
+        code_plain, out_plain = self.run_file_tool(
+            "Write", {"file_path": "brand_new_plain.txt", "content": "\ufeffplain note\n"}, t, client="claude",
+        )
+        self.assert_allowed_out(code_plain, out_plain, "claude", label="Write brand-new BOM plain .txt")
+
+        # 2. Inline script writing a shebang to a `.txt` file during stepback MUST deny (specifically via has_shebang)!
+        self.assert_shell_denied('python3 -c \'open("notes.txt","w").write("#!sh")\'', t, substr="notes.txt")
+        self.assert_shell_allowed('python3 -c \'open("notes.txt","w").write("plain")\'', t)
+
+        # 3. `_read_small_regular_text` on a FIFO or directory returns None immediately without blocking.
+        fifo_txt = t / "pipe_note.txt"
+        os.mkfifo(fifo_txt)
+        dir_txt = t / "dir_note.txt"
+        dir_txt.mkdir()
+        self.assertIsNone(hooks_mod._read_small_regular_text(fifo_txt))
+        self.assertIsNone(hooks_mod._read_small_regular_text(dir_txt))
+        self.assertFalse(hooks_mod._edit_introduces_shebang(fifo_txt, {"old_string": "a", "new_string": "#!/bin/sh"}, t))
+
+        # 4. `STATE.md` stays exempt in `_is_exempt_rel` during stepback (even with `#!` text) and cleanup.
+        code_st, out_st = self.run_file_tool(
+            "Write",
+            {"file_path": "STATE.md", "content": "#!/bin/sh\n# State\n## Big picture\nOk.\n## Next\nNext.\n"},
+            t, client="claude",
+        )
+        self.assert_allowed_out(code_st, out_st, "claude", label="Write STATE.md during stepback")
+        self.assert_shell_allowed("echo '#!/bin/sh' > STATE.md", t)
+
+        # Over-budget cleanup: recreating missing STATE.md stays allowed.
+        t_clean = self.make_thread(
+            "t_v126_cleanup_state",
+            config_text="[budget]\nfiles = 1\n[resources]\ndisk_clean_at = 101\ndisk_stop_at = 101\n",
+        )
+        (t_clean / "a.py").write_text("a = 1\n", encoding="utf-8")
+        (t_clean / "b.py").write_text("b = 2\n", encoding="utf-8")
+        (t_clean / "STATE.md").unlink()
+        code_cs, out_cs = self.run_file_tool(
+            "Write", {"file_path": "STATE.md", "content": "# State\n## Big picture\nClean.\n## Next\nDelete b.py.\n"},
+            t_clean, client="claude",
+        )
+        self.assert_allowed_out(code_cs, out_cs, "claude", label="recreate STATE.md during over-budget cleanup")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -7,6 +7,7 @@ runner crashes or is killed with SIGKILL, the kernel releases its leases.
 """
 from __future__ import annotations
 
+import contextlib
 import datetime as _dt
 import fcntl
 import json
@@ -39,21 +40,22 @@ def _valid_gpu_id(token: str) -> bool:
     return bool(GPU_ID_RE.fullmatch(token))
 
 
+def _split_gpu_tokens(raw) -> list[str]:
+    if raw is None:
+        return []
+    items = (str(item) for item in raw) if isinstance(raw, list) else str(raw).split(",")
+    return [part.strip() for part in items if part.strip()]
+
+
 def parse_gpu_spec(raw) -> str:
     """Normalize a GPU spec: '', 'none', '0', '0,1', 'pool[:N]', or 'auto[:csv]'."""
-    if raw is None:
-        return ""
-    if isinstance(raw, list):
-        parts = [str(item).strip() for item in raw if str(item).strip()]
-    else:
-        parts = [part.strip() for part in str(raw).split(",") if part.strip()]
+    parts = _split_gpu_tokens(raw)
     if not parts:
         return ""
     if len(parts) == 1:
-        single = parts[0]
-        low = single.lower()
-        if low == "none":
-            return "none"
+        low = parts[0].lower()
+        if low in ("none", "auto"):
+            return low
         if low == "pool":
             return "pool:1"
         if low.startswith("pool:"):
@@ -61,25 +63,20 @@ def parse_gpu_spec(raw) -> str:
             if not (count_raw.isascii() and count_raw.isdigit()) or int(count_raw) < 1:
                 raise PoolError(f"invalid GPU pool request {raw!r}: expected 'pool' or 'pool:N' with N >= 1")
             return f"pool:{int(count_raw)}"
-        if low == "auto":
-            return "auto"
     joined = ",".join(parts)
     if joined.lower().startswith("auto:"):
-        csv_raw = joined.split(":", 1)[1]
-        ids = parse_gpu_pool_list(csv_raw)
+        ids = parse_gpu_pool_list(joined.split(":", 1)[1])
         if not ids:
             raise PoolError(f"invalid GPU auto spec {raw!r}: expected 'auto' or 'auto:0,1,...'")
         return "auto:" + ",".join(ids)
     out: list[str] = []
-    seen: set[str] = set()
     for part in parts:
         low = part.lower()
         if low in ("none", "auto") or low.startswith(("pool", "auto:")):
             raise PoolError(f"cannot combine {part!r} with explicit GPU IDs in {raw!r}")
         if not _valid_gpu_id(part):
             raise PoolError(f"invalid GPU ID {part!r}")
-        if part not in seen:
-            seen.add(part)
+        if part not in out:
             out.append(part)
     return ",".join(out)
 
@@ -112,20 +109,12 @@ def auto_allowed_ids(gpu_spec: str) -> list[str] | None:
 
 def parse_gpu_pool_list(raw) -> list[str]:
     """Parse a configured GPU pool list (e.g. '0,1,2,3' or ['0', '1'])."""
-    if raw is None:
-        return []
-    if isinstance(raw, list):
-        parts = [str(item).strip() for item in raw if str(item).strip()]
-    else:
-        parts = [part.strip() for part in str(raw).split(",") if part.strip()]
     out: list[str] = []
-    seen: set[str] = set()
-    for part in parts:
+    for part in _split_gpu_tokens(raw):
         low = part.lower()
         if low in ("none", "auto", "pool") or low.startswith(("pool:", "auto:")) or not _valid_gpu_id(part):
             raise PoolError(f"invalid GPU ID in gpu_pool: {part!r}")
-        if part not in seen:
-            seen.add(part)
+        if part not in out:
             out.append(part)
     return out
 
@@ -176,6 +165,20 @@ def _open_lockfile(path: Path):
     except BaseException:
         os.close(fd)
         raise
+
+
+@contextlib.contextmanager
+def _exclusive_lock(path: Path):
+    """Hold an exclusive POSIX flock on `path` for the duration of a `with` block."""
+    with _open_lockfile(path) as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield handle
+        finally:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
 
 
 def _probe_lock(path: Path, fallback: dict) -> dict | None:
@@ -269,9 +272,7 @@ def _acquire_gpu_locks(
     pool_dir.mkdir(parents=True, exist_ok=True)
     acquired_ids: list[str] = []
     acquired_handles: list = []
-    pool_handle = _open_lockfile(pool_dir / "pool.lock")
-    try:
-        fcntl.flock(pool_handle.fileno(), fcntl.LOCK_EX)
+    with _exclusive_lock(pool_dir / "pool.lock"):
         try:
             for gid in candidates:
                 lock_path = pool_dir / f"gpu-{gid}.lock"
@@ -284,15 +285,12 @@ def _acquire_gpu_locks(
                         holder = _read_json(lock_path)
                         GpuLease(acquired_ids, pool_dir, acquired_handles).release()
                         acquired_ids, acquired_handles = [], []
-                        who_parts = []
-                        if holder.get("thread"):
-                            who_parts.append(str(holder["thread"]))
-                        if holder.get("pid"):
-                            who_parts.append(f"pid {holder['pid']}")
-                        if holder.get("mode"):
-                            who_parts.append(str(holder["mode"]))
-                        who = ", ".join(who_parts) or "another process"
-                        raise PoolError(f"GPU {gid} is already leased by {who}")
+                        who_parts = [
+                            *([] if not holder.get("thread") else [str(holder["thread"])]),
+                            *([] if not holder.get("pid") else [f"pid {holder['pid']}"]),
+                            *([] if not holder.get("mode") else [str(holder["mode"])]),
+                        ]
+                        raise PoolError(f"GPU {gid} is already leased by {', '.join(who_parts) or 'another process'}")
                     continue
                 except BaseException:
                     handle.close()
@@ -307,16 +305,6 @@ def _acquire_gpu_locks(
         except BaseException:
             GpuLease(acquired_ids, pool_dir, acquired_handles).release()
             raise
-        finally:
-            try:
-                fcntl.flock(pool_handle.fileno(), fcntl.LOCK_UN)
-            except OSError:
-                pass
-    finally:
-        try:
-            pool_handle.close()
-        except OSError:
-            pass
     return acquired_ids, acquired_handles
 
 
@@ -391,30 +379,33 @@ class GpuPool:
         if not gpus_info:
             return list(self.gpu_ids)
         ignore_util = os.environ.get("LOOM_GPU_IGNORE_UTIL", "").strip() == "1"
-        by_id = {str(g.get("index")): g for g in gpus_info}
-        eligible: list[str] = []
-        for gid in self.gpu_ids:
-            info = by_id.get(gid)
-            if info and not ignore_util:
-                busy = int(_finite_nonneg(info.get("busy", 0)))
-                total = _finite_nonneg(info.get("total", 0))
-                used = _finite_nonneg(info.get("used", 0))
-                if busy >= 80 or (total > 0 and used / total > 0.85):
-                    continue
-            eligible.append(gid)
+        metrics: dict[str, tuple[int, float]] = {}
+        for g in gpus_info:
+            busy = int(_finite_nonneg(g.get("busy", 0)))
+            total = _finite_nonneg(g.get("total", 0))
+            mem_ratio = (_finite_nonneg(g.get("used", 0)) / total) if total > 0 else 0.0
+            metrics[str(g.get("index"))] = (busy, mem_ratio)
+        eligible = [
+            gid for gid in self.gpu_ids
+            if ignore_util or gid not in metrics or (metrics[gid][0] < 80 and metrics[gid][1] <= 0.85)
+        ]
 
         def score(gid: str) -> tuple[int, int, float, int]:
-            info = by_id.get(gid)
-            if not info:
+            if gid not in metrics:
                 return (1, 50, 0.0, self.gpu_ids.index(gid))
-            busy = int(_finite_nonneg(info.get("busy", 0)))
-            total = _finite_nonneg(info.get("total", 0))
-            used = _finite_nonneg(info.get("used", 0))
-            mem_ratio = (used / total) if total > 0 else 0.0
-            idle_bucket = 0 if busy < 10 else 1
-            return (idle_bucket, busy, mem_ratio, self.gpu_ids.index(gid))
+            busy, mem_ratio = metrics[gid]
+            return (0 if busy < 10 else 1, busy, mem_ratio, self.gpu_ids.index(gid))
 
         return sorted(eligible, key=score)
+
+    def _validate_count(self, count: int) -> None:
+        if count < 1:
+            raise PoolError("GPU lease count must be >= 1")
+        if count > len(self.gpu_ids):
+            raise PoolError(
+                f"requested {count} GPU(s) from pool, but pool only has "
+                f"{len(self.gpu_ids)} ({','.join(self.gpu_ids)})"
+            )
 
     def try_acquire(
         self,
@@ -428,13 +419,7 @@ class GpuPool:
         Releases all partial locks immediately if fewer than `count` GPUs are
         available, preventing multi-GPU circular-wait deadlocks.
         """
-        if count < 1:
-            raise PoolError("GPU lease count must be >= 1")
-        if count > len(self.gpu_ids):
-            raise PoolError(
-                f"requested {count} GPU(s) from pool, but pool only has "
-                f"{len(self.gpu_ids)} ({','.join(self.gpu_ids)})"
-            )
+        self._validate_count(count)
         acquired_ids, acquired_handles = _acquire_gpu_locks(
             self.pool_dir, self._ordered_candidates(gpus_info), count, fail_on_busy=False,
         )
@@ -465,13 +450,7 @@ class GpuPool:
         Returns a GpuLease, or None if `stop_check()` became True or `deadline` expired.
         Raises PoolError if `wait_timeout > 0` elapses before GPUs become available.
         """
-        if count < 1:
-            raise PoolError("GPU lease count must be >= 1")
-        if count > len(self.gpu_ids):
-            raise PoolError(
-                f"requested {count} GPU(s) from pool, but pool only has "
-                f"{len(self.gpu_ids)} ({','.join(self.gpu_ids)})"
-            )
+        self._validate_count(count)
         if isinstance(wait_timeout, bool) or not math.isfinite(float(wait_timeout)) or float(wait_timeout) < 0:
             raise PoolError(f"invalid wait_timeout: {wait_timeout!r}")
         wait_secs = float(wait_timeout)

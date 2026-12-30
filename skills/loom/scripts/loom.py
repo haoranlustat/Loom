@@ -25,6 +25,7 @@ An agent runs, every cycle:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as _dt
 import difflib
 import fcntl
@@ -47,7 +48,7 @@ import time
 import tomllib
 from pathlib import Path
 
-__version__ = "1.2.5"
+__version__ = "1.2.6"
 
 STORE = ".loom"
 
@@ -594,7 +595,10 @@ class Thread:
     def __init__(self, start: str | None = None):
         here = Path(start).expanduser().resolve() if start else Path.cwd().resolve()
         for folder in ([here] if start else [here, *here.parents]):
-            if _safe_is_file(folder / CHARTER):
+            charter = folder / CHARTER
+            if _safe_is_symlink(charter):
+                raise LoomError(f"{CHARTER} must be a regular file, not a symlink")
+            if _safe_is_file(charter):
                 store = folder / STORE
                 if store.is_symlink():
                     raise LoomError(f"{STORE} must be a regular directory, not a symlink")
@@ -604,7 +608,7 @@ class Thread:
 
     def text(self, name: str) -> str:
         path = self.root / name
-        if not _safe_is_file(path):
+        if _safe_is_symlink(path) or not _safe_is_file(path):
             return ""
         try:
             return path.read_text(encoding="utf-8-sig")
@@ -614,7 +618,12 @@ class Thread:
     def config(self) -> dict:
         merged = {key: dict(value) if isinstance(value, dict) else list(value)
                   for key, value in DEFAULTS.items()}
-        given = load_toml(self.root / CONFIG) if (self.root / CONFIG).is_file() else {}
+        cfg_path = self.root / CONFIG
+        if _safe_is_symlink(cfg_path):
+            raise LoomError(f"{CONFIG} must be a regular file, not a symlink")
+        if cfg_path.exists() and not _safe_is_file(cfg_path):
+            raise LoomError(f"{CONFIG} must be a regular file")
+        given = load_toml(cfg_path) if _safe_is_file(cfg_path) else {}
         for key, value in given.items():
             if isinstance(merged.get(key), dict) and isinstance(value, dict):
                 merged[key].update(value)
@@ -705,9 +714,12 @@ def _normalized_ignores(config: dict) -> set[str]:
     return out
 
 
-def _req_int(section: str, name: str, value, minimum: int) -> int:
+def _req_int(section: str, name: str, value, minimum: int, maximum: int | None = None) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
-        raise LoomError(f"{CONFIG}: {section}.{name} must be an integer >= {minimum}")
+        bound = f"in {minimum}..{maximum}" if maximum is not None else f">= {minimum}"
+        raise LoomError(f"{CONFIG}: {section}.{name} must be an integer {bound}")
+    if maximum is not None and value > maximum:
+        raise LoomError(f"{CONFIG}: {section}.{name} must be an integer in {minimum}..{maximum}")
     return value
 
 
@@ -789,18 +801,19 @@ def _validate_config(config: dict) -> None:
     _req_num("cycle", "timeout_seconds", cycle.get("timeout_seconds"), 0)
     verify_cmd = cycle.get("verify_cmd", "")
     if isinstance(verify_cmd, str):
-        if verify_cmd != "" and not verify_cmd.strip():
-            raise LoomError(f"{CONFIG}: cycle.verify_cmd cannot be whitespace-only")
+        if "\x00" in verify_cmd or (verify_cmd != "" and not verify_cmd.strip()):
+            raise LoomError(f"{CONFIG}: cycle.verify_cmd cannot be whitespace-only or contain NUL")
     elif isinstance(verify_cmd, list):
-        if not verify_cmd or any(not isinstance(x, str) or not x.strip() for x in verify_cmd):
+        if not verify_cmd or any(not isinstance(x, str) or not x.strip() or "\x00" in x for x in verify_cmd):
             raise LoomError(f"{CONFIG}: cycle.verify_cmd list must contain non-empty strings")
     else:
         raise LoomError(f"{CONFIG}: cycle.verify_cmd must be a string or list of strings")
     _req_num("cycle", "verify_timeout_seconds", cycle.get("verify_timeout_seconds", 300), 0)
     if not isinstance(cycle.get("auto_commit", False), bool):
         raise LoomError(f"{CONFIG}: cycle.auto_commit must be true or false")
-    clean_at = _req_int("resources", "disk_clean_at", resources.get("disk_clean_at"), 1)
-    stop_at = _req_int("resources", "disk_stop_at", resources.get("disk_stop_at"), 1)
+    # 1..100 enforces disk %; 101 is the established sentinel that disables disk thresholds.
+    clean_at = _req_int("resources", "disk_clean_at", resources.get("disk_clean_at"), 1, 101)
+    stop_at = _req_int("resources", "disk_stop_at", resources.get("disk_stop_at"), 1, 101)
     if stop_at < clean_at:
         raise LoomError(f"{CONFIG}: resources.disk_stop_at must be >= resources.disk_clean_at")
     _req_num("resources", "thread_gb", resources.get("thread_gb"), 0)
@@ -1206,16 +1219,9 @@ def _ignored_folder_stats(
     scratch_norm = Path(config["resources"]["scratch"].strip()).as_posix()
     raw_paths: list[Path] = []
     for item in config.get("ignore") or []:
-        tok = item.strip()
-        if not tok:
-            continue
-        rel = Path(tok)
-        if rel.is_absolute() or ".." in rel.parts:
-            continue
-        norm = rel.as_posix()
-        if norm in (".", STORE, scratch_norm):
-            continue
-        raw_paths.append(rel)
+        rel = _validate_rel_subpath(item)
+        if rel is not None and rel.as_posix() not in (".", STORE, scratch_norm):
+            raw_paths.append(rel)
     raw_paths.sort(key=lambda p: (len(p.parts), p.as_posix()))
 
     selected: list[Path] = []
@@ -1280,51 +1286,32 @@ def _ignored_folder_bytes(
 
 
 def _ignored_grew(base: dict, cur: dict) -> bool:
-    base_folders = base.get("ignored_folders")
-    cur_folders = cur.get("ignored_folders")
-    if isinstance(base_folders, dict) and isinstance(cur_folders, dict):
-        for rel, cur_sz in cur_folders.items():
-            if cur_sz is None:
-                continue
-            if rel in base_folders:
-                base_sz = base_folders[rel]
-                if base_sz is None:
-                    continue
-                if cur_sz > base_sz:
-                    return True
-            elif cur_sz > 0:
-                return True
-        return False
-    if "ignored_bytes" in base and "ignored_bytes" in cur:
-        return (
-            not cur.get("ignored_capped")
-            and not base.get("ignored_capped")
-            and cur["ignored_bytes"] > base["ignored_bytes"]
+    bf, cf = base.get("ignored_folders"), cur.get("ignored_folders")
+    if isinstance(bf, dict) and isinstance(cf, dict):
+        return any(
+            cur_sz is not None and (
+                (bf[rel] is not None and cur_sz > bf[rel]) if rel in bf else cur_sz > 0
+            )
+            for rel, cur_sz in cf.items()
         )
-    return False
+    return (
+        "ignored_bytes" in base and "ignored_bytes" in cur
+        and not cur.get("ignored_capped") and not base.get("ignored_capped")
+        and cur["ignored_bytes"] > base["ignored_bytes"]
+    )
 
 
 def _ignored_shrank(prev: dict, cur: dict) -> bool:
-    prev_folders = prev.get("ignored_folders")
-    cur_folders = cur.get("ignored_folders")
-    if isinstance(prev_folders, dict) and isinstance(cur_folders, dict):
-        prev_cmp = 0
-        cur_cmp = 0
-        for rel in set(prev_folders) | set(cur_folders):
-            p_val = prev_folders.get(rel, 0)
-            c_val = cur_folders.get(rel, 0)
-            if p_val is None or c_val is None:
-                continue
-            prev_cmp += int(p_val)
-            cur_cmp += int(c_val)
-        return cur_cmp < prev_cmp
-    if "ignored_bytes" in prev and "ignored_bytes" in cur:
-        return (
-            not cur.get("ignored_capped")
-            and not prev.get("ignored_capped")
-            and cur["ignored_bytes"] < prev["ignored_bytes"]
-        )
-    return False
+    pf, cf = prev.get("ignored_folders"), cur.get("ignored_folders")
+    if isinstance(pf, dict) and isinstance(cf, dict):
+        pairs = [(pf.get(r, 0), cf.get(r, 0)) for r in set(pf) | set(cf)]
+        valid = [(int(p), int(c)) for p, c in pairs if p is not None and c is not None]
+        return sum(c for _, c in valid) < sum(p for p, _ in valid)
+    return (
+        "ignored_bytes" in prev and "ignored_bytes" in cur
+        and not cur.get("ignored_capped") and not prev.get("ignored_capped")
+        and cur["ignored_bytes"] < prev["ignored_bytes"]
+    )
 
 
 def take_snapshot(thread: Thread, report: dict | None = None, *, cache_text: bool = False) -> dict:
@@ -1637,6 +1624,16 @@ def format_diff(diff: dict | None) -> str:
     return f"+{a}/-{r}/~{m} files, {sign}{loc} LOC"
 
 
+_CYCLE_ENV_KEYS = (
+    "LOOM_CYCLE_STARTED", "LOOM_CYCLE_GPU", "LOOM_CYCLE_MODE",
+    "LOOM_CYCLE_TOKENS_IN", "LOOM_CYCLE_TOKENS_OUT",
+)
+_DIFF_SUMMARY_KEYS = (
+    "added", "removed", "modified", "code_changed", "loc_delta",
+    "lines_added", "lines_deleted", "bytes_delta", "state_delta",
+)
+
+
 def run_verify_cmd(thread: Thread, config: dict) -> tuple[bool, str]:
     raw = config["cycle"].get("verify_cmd")
     if not raw or (isinstance(raw, str) and not raw.strip()):
@@ -1648,10 +1645,7 @@ def run_verify_cmd(thread: Thread, config: dict) -> tuple[bool, str]:
     env["LOOM_ROOT"] = str(thread.root)
     env["LOOM_SCRATCH"] = str(thread.root / config["resources"]["scratch"])
     env["LOOM_IN_VERIFY"] = "1"
-    for key in (
-        "LOOM_CYCLE_STARTED", "LOOM_CYCLE_GPU", "LOOM_CYCLE_MODE",
-        "LOOM_CYCLE_TOKENS_IN", "LOOM_CYCLE_TOKENS_OUT",
-    ):
+    for key in _CYCLE_ENV_KEYS:
         env.pop(key, None)
     try:
         rc, output, timed_out = _agents._run_subprocess(
@@ -1890,8 +1884,7 @@ def auto_commit_cycle(
         return None, f"auto_commit skipped: {ctx_err}"
     toplevel, _git_dir, common_dir, thread_prefix = ctx
 
-    with _open_lockfile(common_dir / "loom-commit.lock") as lock_handle:
-        fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
+    with _pool._exclusive_lock(common_dir / "loom-commit.lock"):
         try:
             has_head, clean = _git_check_clean_index(git, toplevel)
             if not clean:
@@ -1915,10 +1908,7 @@ def auto_commit_cycle(
                     except ValueError:
                         continue
                 if not _path_is_excluded_for_commit(rel_to_thread, thread, config):
-                    if y == "D":
-                        remove_repo_paths.append(repo_rel)
-                    else:
-                        stage_repo_paths.append(repo_rel)
+                    (remove_repo_paths if y == "D" else stage_repo_paths).append(repo_rel)
 
             if not stage_repo_paths and not remove_repo_paths:
                 if has_head:
@@ -1933,8 +1923,6 @@ def auto_commit_cycle(
             )
         except (OSError, subprocess.SubprocessError) as exc:
             return None, f"auto_commit failed: {clip(str(exc), 140)}"
-        finally:
-            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
 
 
 # ---------------------------------------------------------------------------
@@ -1967,10 +1955,14 @@ def inspect(thread: Thread) -> dict:
         deepest = max(files, key=lambda path: len(path.parts)).as_posix()
         budget_problems.append(f"Folders go {depth} levels deep ({deepest}); the budget is "
                                f"{budget['depth']}. Flatten them.")
-    state = thread.text(STATE)
+    state_path = thread.root / STATE
+    state_is_symlink = _safe_is_symlink(state_path)
+    state = "" if state_is_symlink else thread.text(STATE)
     lines = len(state.splitlines())
     next_problem = None
-    if not state.strip():
+    if state_is_symlink:
+        blocking.append(f"{STATE} must be a regular file, not a symlink.")
+    elif not state.strip():
         blocking.append(f"{STATE} is missing. Write it: Big picture, Next, Waiting on the researcher.")
     else:
         state_sections = sections(state)
@@ -2163,73 +2155,34 @@ def cmd_check(args) -> int:
     thread = Thread(args.home)
     report, due = inspect(thread), step_back_due(thread)
     problems = report["blocking"] + report["untidy"]
-    as_json = bool(getattr(args, "json", False))
-    want_verify = bool(getattr(args, "verify", False))
-
     verify_info: dict | None = None
     exit_code = 1 if problems else 0
-    if want_verify:
-        if report["sealed"] != "sealed":
-            verify_info = {
-                "ran": False,
-                "ok": False,
-                "detail": f"{CHARTER} and {CONFIG} must be sealed before running cycle.verify_cmd.",
-            }
-            exit_code = 1
-        else:
-            config = thread.config()
-            raw_verify = config["cycle"].get("verify_cmd")
-            if not raw_verify or (isinstance(raw_verify, str) and not raw_verify.strip()):
-                verify_info = {
-                    "ran": False,
-                    "ok": None,
-                    "detail": f"No verify_cmd configured in {CONFIG}.",
-                }
-                exit_code = 1 if problems else 0
-            elif os.environ.get("LOOM_IN_VERIFY") == "1":
-                verify_info = {
-                    "ran": False,
-                    "ok": False,
-                    "detail": "already running inside cycle.verify_cmd.",
-                }
-                exit_code = 1
-            else:
-                ok_verify, verify_err = run_verify_cmd(thread, config)
-                if ok_verify:
-                    verify_info = {"ran": True, "ok": True, "detail": "Verify passed."}
-                    exit_code = 1 if problems else 0
-                else:
-                    verify_info = {"ran": True, "ok": False, "detail": verify_err}
-                    exit_code = 1
 
-    if as_json:
-        mode = (
-            "stop" if report["sealed"] != "sealed"
-            else "cleanup" if problems
-            else "stepback" if due
-            else "work"
-        )
+    if getattr(args, "verify", False):
+        config = thread.config() if report["sealed"] == "sealed" else None
+        raw_verify = config["cycle"].get("verify_cmd") if config is not None else None
+        if report["sealed"] != "sealed":
+            verify_info = {"ran": False, "ok": False, "detail": f"{CHARTER} and {CONFIG} must be sealed before running cycle.verify_cmd."}
+        elif not raw_verify or (isinstance(raw_verify, str) and not raw_verify.strip()):
+            verify_info = {"ran": False, "ok": None, "detail": f"No verify_cmd configured in {CONFIG}."}
+        elif os.environ.get("LOOM_IN_VERIFY") == "1":
+            verify_info = {"ran": False, "ok": False, "detail": "already running inside cycle.verify_cmd."}
+        else:
+            ok_v, err_v = run_verify_cmd(thread, config)
+            verify_info = {"ran": True, "ok": ok_v, "detail": "Verify passed." if ok_v else err_v}
+        if verify_info["ok"] is False:
+            exit_code = 1
+
+    if getattr(args, "json", False):
+        mode = "stop" if report["sealed"] != "sealed" else "cleanup" if problems else "stepback" if due else "work"
         payload = {
-            "thread": thread.root.name,
-            "ok": exit_code == 0,
-            "sealed": report["sealed"],
-            "mode": mode,
-            "facts": report["facts"],
-            "files": report["files"],
-            "max_files": report["max_files"],
-            "depth": report["depth"],
-            "max_depth": report["max_depth"],
-            "state_lines": report["state_lines"],
-            "max_state_lines": report["max_state_lines"],
-            "disk_pct": report["disk"],
-            "clean_at": report["clean_at"],
-            "stop_at": report["stop_at"],
-            "thread_bytes": report["thread_bytes"],
-            "thread_gb": report["thread_gb"],
-            "blocking": report["blocking"],
-            "untidy": report["untidy"],
-            "step_back_due": due,
-            "finished": report["finished"],
+            "thread": thread.root.name, "ok": exit_code == 0, "mode": mode,
+            "disk_pct": report["disk"], "step_back_due": due,
+            **{k: report[k] for k in (
+                "sealed", "facts", "files", "max_files", "depth", "max_depth",
+                "state_lines", "max_state_lines", "clean_at", "stop_at",
+                "thread_bytes", "thread_gb", "blocking", "untidy", "finished",
+            )},
         }
         if verify_info is not None:
             payload["verify"] = verify_info
@@ -2245,19 +2198,20 @@ def cmd_check(args) -> int:
         print("Within budget.")
     if verify_info is not None:
         if not verify_info["ran"]:
-            if verify_info["ok"] is None:
-                print(verify_info["detail"])
-            else:
-                print(f"Verify refused: {verify_info['detail']}")
-        elif verify_info["ok"]:
-            print("Verify passed.")
+            print(verify_info["detail"] if verify_info["ok"] is None else f"Verify refused: {verify_info['detail']}")
         else:
-            print(f"Verify failed: {verify_info['detail']}")
+            print("Verify passed." if verify_info["ok"] else f"Verify failed: {verify_info['detail']}")
     return exit_code
 
 
 def cmd_seal(args) -> int:
     thread = Thread(args.home)
+    for name in (CHARTER, CONFIG, STATE):
+        p = thread.root / name
+        if _safe_is_symlink(p):
+            raise LoomError(f"{name} must be a regular file, not a symlink")
+        if p.exists() and not _safe_is_file(p):
+            raise LoomError(f"{name} must be a regular file")
     charter = sections(thread.text(CHARTER))
     empty = [name for name in CHARTER_SECTIONS if blank(charter.get(name))]
     if empty:
@@ -2316,195 +2270,162 @@ def cmd_done(args) -> int:
     kind, note = args.kind, clip(flat(args.note), MAX_NOTE_CHARS)
 
     commit_sha, commit_warn = None, None
-    done_lock = thread.store / "done.lock"
-    with _open_lockfile(done_lock) as done_handle:
-        fcntl.flock(done_handle.fileno(), fcntl.LOCK_EX)
-        try:
-            report, due = inspect(thread), step_back_due(thread)
-            cycles = thread.cycles()
-            prev_snap = load_snapshot(thread)
-            cleanup_base = load_cleanup_baseline(thread)
-            cur_snap = take_snapshot(thread, report=report, cache_text=False)
-            diff = diff_snapshots(prev_snap, cur_snap, thread=thread) if prev_snap is not None else None
-            refusal = []
-            if len(note.split()) < 3:
-                refusal.append("Say in one sentence how this cycle moved toward the goal.")
-            if kind == "finished":
-                refusal += [p for p in report["blocking"] if p != report["next_problem"]]
+    with _pool._exclusive_lock(thread.store / "done.lock"):
+        report, due = inspect(thread), step_back_due(thread)
+        cycles = thread.cycles()
+        prev_snap = load_snapshot(thread)
+        cleanup_base = load_cleanup_baseline(thread)
+        cur_snap = take_snapshot(thread, report=report, cache_text=False)
+        diff = diff_snapshots(prev_snap, cur_snap, thread=thread) if prev_snap is not None else None
+        refusal = []
+        if len(note.split()) < 3:
+            refusal.append("Say in one sentence how this cycle moved toward the goal.")
+        if kind == "finished":
+            refusal += [p for p in report["blocking"] if p != report["next_problem"]]
+        else:
+            refusal += report["blocking"]
+            if report["next_problem"] and report["next_problem"] not in refusal:
+                refusal.append(report["next_problem"])
+        if kind in WORK:
+            refusal += report["untidy"]
+            if due:
+                refusal.append(f"This cycle had to be a step back ({due}). Do the step back now and "
+                               "close it with `loom done stepback`.")
+        elif kind == "cleanup":
+            refusal += report["budget_problems"]
+            if report["thread_quota_problem"]:
+                refusal.append(report["thread_quota_problem"])
+            base_for_cleanup = cleanup_base if cleanup_base is not None else prev_snap
+            if base_for_cleanup is not None:
+                cdiff = diff_snapshots(base_for_cleanup, cur_snap, thread=thread)
+                empty_host_disk = (
+                    base_for_cleanup.get("file_count", 0) == 0
+                    and base_for_cleanup.get("scratch_bytes", 0) == 0
+                    and base_for_cleanup.get("ignored_bytes", 0) == 0
+                    and not base_for_cleanup.get("ignored_capped", False)
+                    and base_for_cleanup.get("state_lines", 0) <= config["budget"]["state_lines"]
+                    and float(config["resources"]["thread_gb"]) == 0
+                    and report["disk"] >= config["resources"]["disk_clean_at"]
+                )
+                extra_added = _non_flatten_additions(base_for_cleanup, cur_snap, cdiff)
+                if extra_added or cdiff.get("added_child_threads"):
+                    refusal.append("Cleanup cannot add new files; delete or merge existing ones instead.")
+                elif cur_snap["code_bytes"] > base_for_cleanup.get("code_bytes", 0):
+                    refusal.append("Cleanup cannot increase code size; delete or merge code instead.")
+                if cur_snap.get("scratch_bytes", 0) > base_for_cleanup.get("scratch_bytes", 0):
+                    refusal.append(
+                        f"Cleanup cannot move or add files into {config['resources']['scratch']}/; "
+                        "delete or merge files instead."
+                    )
+                elif _ignored_grew(base_for_cleanup, cur_snap):
+                    refusal.append(
+                        "Cleanup cannot move or add files into ignored folders; "
+                        "delete or merge files instead."
+                    )
+                disk_only_cleanup = bool(
+                    report["disk_problems"] and not report["budget_problems"] and not empty_host_disk
+                )
+                if disk_only_cleanup:
+                    if not any(r in SPACE_REDUCTIONS for r in cdiff["reduced"]):
+                        refusal.append(
+                            "Disk cleanup must actually free space (smaller code, smaller scratch/, "
+                            "less ignored data, less thread disk usage, or less disk used); "
+                            "shortening STATE.md alone is not enough."
+                        )
+                elif not empty_host_disk and not cdiff["reduced"]:
+                    refusal.append(
+                        "Cleanup must measurably reduce something (fewer files, shallower folders, "
+                        "shorter STATE.md, smaller code/scratch, or less disk used)."
+                    )
+        elif kind in ("stepback", "finished"):
+            refusal += report["untidy"]
+        if kind == "stepback":
+            if diff is None:
+                seal_path = thread.store / "seal.json"
+                seal_has_snap = bool(seal_path.is_file() and _read_lock_json(seal_path).get("snapshot"))
+                if seal_path.is_file() and (cycles or seal_has_snap):
+                    refusal.append(
+                        f"Cannot verify step-back no-code rule: {STORE}/snapshot.json is missing. "
+                        "Restore it or have the researcher run `loom seal`."
+                    )
+            elif diff["code_changed_paths"]:
+                changed_code = diff["code_changed_paths"]
+                sample = ", ".join(changed_code[:5]) + ("..." if len(changed_code) > 5 else "")
+                refusal.append(
+                    f"Step-back cycles allow no code changes (only {STATE} and notes may change); "
+                    f"revert code edits first (changed: {sample})."
+                )
+        previous = cycles[-1].get("next") if cycles else \
+            hashlib.sha256(flat(sections(STATE_TEMPLATE)["next"]).encode()).hexdigest()[:12]
+        if kind in (*WORK, "stepback") and report["has_state"] and not report["next_problem"] \
+                and next_step(thread) == previous:
+            refusal.append(f'"## Next" in {STATE} is the same as before this cycle. Write the step '
+                           "that comes after this one, so the next cycle can start without you.")
+        if kind == "waiting" and blank(sections(thread.text(STATE)).get("waiting on the researcher")):
+            refusal.append(f'Write the question under "## Waiting on the researcher" in {STATE} first.')
+        verified = False
+        if not refusal and kind == "finished" and config["cycle"].get("verify_cmd"):
+            ok_verify, verify_err = run_verify_cmd(thread, config)
+            if not ok_verify:
+                refusal.append(verify_err)
             else:
-                refusal += report["blocking"]
-                if report["next_problem"] and report["next_problem"] not in refusal:
-                    refusal.append(report["next_problem"])
-            if kind in WORK:
-                refusal += report["untidy"]
-                if due:
-                    refusal.append(f"This cycle had to be a step back ({due}). Do the step back now and "
-                                   "close it with `loom done stepback`.")
-            elif kind == "cleanup":
-                refusal += report["budget_problems"]
-                if report["thread_quota_problem"]:
-                    refusal.append(report["thread_quota_problem"])
-                base_for_cleanup = cleanup_base if cleanup_base is not None else prev_snap
-                if base_for_cleanup is not None:
-                    cdiff = diff_snapshots(base_for_cleanup, cur_snap, thread=thread)
-                    empty_host_disk = (
-                        base_for_cleanup.get("file_count", 0) == 0
-                        and base_for_cleanup.get("scratch_bytes", 0) == 0
-                        and base_for_cleanup.get("ignored_bytes", 0) == 0
-                        and not base_for_cleanup.get("ignored_capped", False)
-                        and base_for_cleanup.get("state_lines", 0) <= config["budget"]["state_lines"]
-                        and float(config["resources"]["thread_gb"]) == 0
-                        and report["disk"] >= config["resources"]["disk_clean_at"]
-                    )
-                    extra_added = _non_flatten_additions(base_for_cleanup, cur_snap, cdiff)
-                    if extra_added or cdiff.get("added_child_threads"):
-                        refusal.append("Cleanup cannot add new files; delete or merge existing ones instead.")
-                    elif cur_snap["code_bytes"] > base_for_cleanup.get("code_bytes", 0):
-                        refusal.append("Cleanup cannot increase code size; delete or merge code instead.")
-                    if cur_snap.get("scratch_bytes", 0) > base_for_cleanup.get("scratch_bytes", 0):
-                        refusal.append(
-                            f"Cleanup cannot move or add files into {config['resources']['scratch']}/; "
-                            "delete or merge files instead."
-                        )
-                    elif _ignored_grew(base_for_cleanup, cur_snap):
-                        refusal.append(
-                            "Cleanup cannot move or add files into ignored folders; "
-                            "delete or merge files instead."
-                        )
-                    disk_only_cleanup = bool(
-                        report["disk_problems"] and not report["budget_problems"] and not empty_host_disk
-                    )
-                    if disk_only_cleanup:
-                        space_reduced = [r for r in cdiff["reduced"] if r in SPACE_REDUCTIONS]
-                        if not space_reduced:
-                            refusal.append(
-                                "Disk cleanup must actually free space (smaller code, smaller scratch/, "
-                                "less ignored data, less thread disk usage, or less disk used); "
-                                "shortening STATE.md alone is not enough."
-                            )
-                    elif not empty_host_disk and not cdiff["reduced"]:
-                        refusal.append(
-                            "Cleanup must measurably reduce something (fewer files, shallower folders, "
-                            "shorter STATE.md, smaller code/scratch, or less disk used)."
-                        )
-            elif kind in ("stepback", "finished"):
-                refusal += report["untidy"]
-            if kind == "stepback":
-                if diff is None:
-                    seal_path = thread.store / "seal.json"
-                    seal_has_snap = False
-                    if seal_path.is_file():
-                        try:
-                            seal_data = json.loads(seal_path.read_text(encoding="utf-8-sig"))
-                            seal_has_snap = bool(isinstance(seal_data, dict) and seal_data.get("snapshot"))
-                        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-                            pass
-                    if seal_path.is_file() and (len(cycles) > 0 or seal_has_snap):
-                        refusal.append(
-                            f"Cannot verify step-back no-code rule: {STORE}/snapshot.json is missing. "
-                            "Restore it or have the researcher run `loom seal`."
-                        )
-                else:
-                    changed_code = diff["code_changed_paths"]
-                    if changed_code:
-                        sample = ", ".join(changed_code[:5]) + ("..." if len(changed_code) > 5 else "")
-                        refusal.append(
-                            f"Step-back cycles allow no code changes (only {STATE} and notes may change); "
-                            f"revert code edits first (changed: {sample})."
-                        )
-            previous = cycles[-1].get("next") if cycles else \
-                hashlib.sha256(flat(sections(STATE_TEMPLATE)["next"]).encode()).hexdigest()[:12]
-            if kind in (*WORK, "stepback") and report["has_state"] and not report["next_problem"] \
-                    and next_step(thread) == previous:
-                refusal.append(f'"## Next" in {STATE} is the same as before this cycle. Write the step '
-                               "that comes after this one, so the next cycle can start without you.")
-            if kind == "waiting" and blank(sections(thread.text(STATE)).get("waiting on the researcher")):
-                refusal.append(f'Write the question under "## Waiting on the researcher" in {STATE} first.')
-            verified = False
-            if not refusal and kind == "finished" and config["cycle"].get("verify_cmd"):
-                ok_verify, verify_err = run_verify_cmd(thread, config)
-                if not ok_verify:
-                    refusal.append(verify_err)
-                else:
-                    verified = True
-            if refusal:
-                allow_baseline = True
-                if kind == "cleanup" and prev_snap is not None:
-                    if not (report["budget_problems"] or report["thread_quota_problem"]):
-                        allow_baseline = False
-                    elif (
-                        cur_snap.get("scratch_bytes", 0) > prev_snap.get("scratch_bytes", 0)
-                        or _ignored_grew(prev_snap, cur_snap)
-                        or bool(diff and diff.get("added_child_threads"))
-                    ):
-                        allow_baseline = False
-                if report["untidy"] and allow_baseline:
-                    ensure_cleanup_baseline(thread, cur_snap)
-                print("Not recorded.")
-                for line in refusal:
-                    print(f"- {line}")
-                return 1
+                verified = True
+        if refusal:
+            allow_baseline = not (
+                kind == "cleanup" and prev_snap is not None and (
+                    not (report["budget_problems"] or report["thread_quota_problem"])
+                    or cur_snap.get("scratch_bytes", 0) > prev_snap.get("scratch_bytes", 0)
+                    or _ignored_grew(prev_snap, cur_snap)
+                    or bool(diff and diff.get("added_child_threads"))
+                )
+            )
+            if report["untidy"] and allow_baseline:
+                ensure_cleanup_baseline(thread, cur_snap)
+            print("Not recorded.")
+            for line in refusal:
+                print(f"- {line}")
+            return 1
 
-            number = len(cycles) + 1
-            entry = {"n": number, "ts": now(), "kind": kind, "note": note,
-                     "disk": report["disk"], "next": next_step(thread)}
-            if diff is not None:
-                entry["diff"] = {
-                    "added": diff["added"],
-                    "removed": diff["removed"],
-                    "modified": diff["modified"],
-                    "code_changed": diff["code_changed"],
-                    "loc_delta": diff["loc_delta"],
-                    "lines_added": diff["lines_added"],
-                    "lines_deleted": diff["lines_deleted"],
-                    "bytes_delta": diff["bytes_delta"],
-                    "state_delta": diff["state_delta"],
-                }
-            else:
-                entry["diff"] = {"baseline_missing": True}
-            if kind == "finished":
-                entry["charter"] = thread.charter_hash()
-                if verified:
-                    entry["verified"] = True
-            agent_label = os.environ.get("LOOM_CYCLE_AGENT", "").strip()
-            if agent_label:
-                entry["agent"] = agent_label
-            raw_started = os.environ.get("LOOM_CYCLE_STARTED", "").strip()
-            if raw_started:
-                try:
-                    started_ts = float(raw_started)
-                except ValueError:
-                    started_ts = math.nan
-                if math.isfinite(started_ts) and started_ts > 0:
-                    delta_s = time.time() - started_ts
-                    if -5.0 <= delta_s <= 365 * 86400:
-                        entry["duration_s"] = round(max(0.0, delta_s), 3)
-            raw_cycle_gpu = os.environ.get("LOOM_CYCLE_GPU", "").strip()
-            if raw_cycle_gpu:
-                try:
-                    parsed_gpu = parse_gpu_spec(raw_cycle_gpu)
-                except _pool.PoolError:
-                    parsed_gpu = ""
-                if parsed_gpu and parsed_gpu.lower() != "none" \
-                        and _pool.pool_request_count(parsed_gpu) == 0:
-                    entry["gpu"] = parsed_gpu
-            for tok_env, tok_field in (
-                ("LOOM_CYCLE_TOKENS_IN", "tokens_in"),
-                ("LOOM_CYCLE_TOKENS_OUT", "tokens_out"),
-            ):
-                raw_tok = os.environ.get(tok_env, "").strip()
-                if raw_tok and raw_tok.isascii() and raw_tok.isdigit():
-                    entry[tok_field] = int(raw_tok)
-            if config["cycle"].get("auto_commit"):
-                commit_sha, commit_warn = auto_commit_cycle(thread, config, number, kind, note)
-                if commit_sha:
-                    entry["commit"] = commit_sha
-            append_jsonl(thread.store / "cycles.jsonl", entry)
-            save_snapshot(thread, cur_snap)
-            clear_cleanup_baseline(thread)
-            clear_last_run(thread)
-        finally:
-            fcntl.flock(done_handle.fileno(), fcntl.LOCK_UN)
+        number = len(cycles) + 1
+        entry = {
+            "n": number, "ts": now(), "kind": kind, "note": note,
+            "disk": report["disk"], "next": next_step(thread),
+            "diff": {k: diff[k] for k in _DIFF_SUMMARY_KEYS} if diff is not None else {"baseline_missing": True},
+        }
+        if kind == "finished":
+            entry["charter"] = thread.charter_hash()
+            if verified:
+                entry["verified"] = True
+        if agent_label := os.environ.get("LOOM_CYCLE_AGENT", "").strip():
+            entry["agent"] = agent_label
+        if raw_started := os.environ.get("LOOM_CYCLE_STARTED", "").strip():
+            try:
+                started_ts = float(raw_started)
+            except ValueError:
+                started_ts = math.nan
+            if math.isfinite(started_ts) and started_ts > 0:
+                delta_s = time.time() - started_ts
+                if -5.0 <= delta_s <= 365 * 86400:
+                    entry["duration_s"] = round(max(0.0, delta_s), 3)
+        if raw_cycle_gpu := os.environ.get("LOOM_CYCLE_GPU", "").strip():
+            try:
+                parsed_gpu = parse_gpu_spec(raw_cycle_gpu)
+            except _pool.PoolError:
+                parsed_gpu = ""
+            if parsed_gpu and parsed_gpu.lower() != "none" and _pool.pool_request_count(parsed_gpu) == 0:
+                entry["gpu"] = parsed_gpu
+        for tok_env, tok_field in (("LOOM_CYCLE_TOKENS_IN", "tokens_in"), ("LOOM_CYCLE_TOKENS_OUT", "tokens_out")):
+            raw_tok = os.environ.get(tok_env, "").strip()
+            if raw_tok and raw_tok.isascii() and raw_tok.isdigit():
+                entry[tok_field] = int(raw_tok)
+        if config["cycle"].get("auto_commit"):
+            commit_sha, commit_warn = auto_commit_cycle(thread, config, number, kind, note)
+            if commit_sha:
+                entry["commit"] = commit_sha
+        append_jsonl(thread.store / "cycles.jsonl", entry)
+        save_snapshot(thread, cur_snap)
+        clear_cleanup_baseline(thread)
+        clear_last_run(thread)
     extra = f" [commit {commit_sha}]" if commit_sha else ""
     print(f"Cycle {number} recorded ({kind}){extra}.")
     if commit_warn:
@@ -2686,6 +2607,20 @@ def discover_threads(folders: list[str] | None, home: str | None = None) -> list
     return roots
 
 
+def _live_status_tag(live: dict) -> str:
+    if live.get("state") == "cooldown":
+        return "COOLDOWN"
+    if live.get("state") == "wait_gpu" or live.get("gpu_mode") == "pool:waiting":
+        return "WAIT-GPU"
+    return "RUNNING"
+
+
+def _failed_run_alert(last_run: dict) -> tuple[int, str]:
+    fail_rc = _safe_int(last_run.get("exit_code"), 1)
+    fail_reason = flat(last_run.get("reason")) or "run exited with error"
+    return fail_rc, f"last run failed (exit {fail_rc}): {fail_reason}"
+
+
 def describe(thread: Thread, live: dict | None = None) -> list[str]:
     cycles, report = thread.cycles(), inspect(thread)
     state, charter = sections(thread.text(STATE)), sections(thread.text(CHARTER))
@@ -2697,15 +2632,9 @@ def describe(thread: Thread, live: dict | None = None) -> list[str]:
         if last else "not started"
     )
     if live:
-        live_tag = (
-            "COOLDOWN" if live.get("state") == "cooldown"
-            else "WAIT-GPU" if (live.get("state") == "wait_gpu" or live.get("gpu_mode") == "pool:waiting")
-            else "RUNNING"
-        )
-        head = f"{thread.root.name}: {live_tag} ({_format_runner_info(live)}) · {progress}"
+        head = f"{thread.root.name}: {_live_status_tag(live)} ({_format_runner_info(live)}) · {progress}"
     elif run_failed:
-        fail_rc = _safe_int(last_run.get("exit_code"), 1)
-        head = f"{thread.root.name}: FAILED (exit {fail_rc}) · {progress}"
+        head = f"{thread.root.name}: FAILED (exit {_safe_int(last_run.get('exit_code'), 1)}) · {progress}"
     else:
         head = f"{thread.root.name}: {progress}"
     out = [head, f"  goal  {first_line(charter.get('goal'))}"]
@@ -2720,9 +2649,7 @@ def describe(thread: Thread, live: dict | None = None) -> list[str]:
         out += [f"  asks  {line.strip(' -*')}" for line in asks.splitlines() if line.strip(" -*")]
     out += [f"  !     {problem}" for problem in report["blocking"] + report["untidy"]]
     if run_failed:
-        fail_rc = _safe_int(last_run.get("exit_code"), 1)
-        fail_reason = flat(last_run.get("reason")) or "run exited with error"
-        out.append(f"  !     last run failed (exit {fail_rc}): {fail_reason}")
+        out.append(f"  !     {_failed_run_alert(last_run)[1]}")
     return out
 
 
@@ -2822,6 +2749,13 @@ def _log_max_bytes(config: dict) -> int:
     return 0 if mb <= 0 else max(1, int(mb * 1024 * 1024))
 
 
+def _safe_fileno(stream) -> int | None:
+    try:
+        return stream.fileno()
+    except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
+        return None
+
+
 def _rotate_run_log(thread: Thread, max_bytes: int, *, in_process: bool = False) -> bool:
     """Rotate `.loom/run.log` to `.loom/run.log.1` when size >= `max_bytes`.
 
@@ -2832,16 +2766,17 @@ def _rotate_run_log(thread: Thread, max_bytes: int, *, in_process: bool = False)
     """
     if max_bytes <= 0 or thread.store.is_symlink():
         return False
-    log_path = thread.store / "run.log"
-    backup_path = thread.store / "run.log.1"
+    log_path, backup_path = thread.store / "run.log", thread.store / "run.log.1"
     if log_path.is_symlink() or backup_path.is_symlink() or backup_path.is_dir():
         return False
+    try:
+        log_st = os.lstat(log_path)
+    except OSError:
+        return False
+    if not stat.S_ISREG(log_st.st_mode):
+        return False
     if not in_process:
-        try:
-            log_st = os.lstat(log_path)
-        except OSError:
-            return False
-        if not stat.S_ISREG(log_st.st_mode) or log_st.st_size < max_bytes:
+        if log_st.st_size < max_bytes:
             return False
         try:
             os.replace(log_path, backup_path)
@@ -2849,42 +2784,35 @@ def _rotate_run_log(thread: Thread, max_bytes: int, *, in_process: bool = False)
         except OSError:
             return False
 
-    try:
-        stdout_fd = sys.stdout.fileno()
-    except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
+    stdout_fd = _safe_fileno(sys.stdout)
+    if stdout_fd is None:
         return False
+    log_key = (log_st.st_dev, log_st.st_ino)
     try:
-        log_st = os.lstat(log_path)
         out_st = os.fstat(stdout_fd)
     except OSError:
         return False
-    if not stat.S_ISREG(log_st.st_mode) or (out_st.st_dev, out_st.st_ino) != (log_st.st_dev, log_st.st_ino):
+    if (out_st.st_dev, out_st.st_ino) != log_key:
         return False
 
-    stderr_fd = None
+    stderr_fd = _safe_fileno(sys.stderr)
     stderr_matches = False
-    try:
-        stderr_fd = sys.stderr.fileno()
-        err_st = os.fstat(stderr_fd)
-        stderr_matches = (err_st.st_dev, err_st.st_ino) == (log_st.st_dev, log_st.st_ino)
-    except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
-        stderr_matches = False
-
-    try:
-        sys.stdout.flush()
-    except OSError:
-        pass
-    if stderr_matches:
+    if stderr_fd is not None:
         try:
-            sys.stderr.flush()
+            err_st = os.fstat(stderr_fd)
+            stderr_matches = (err_st.st_dev, err_st.st_ino) == log_key
         except OSError:
             pass
-
+    for stream in (sys.stdout, *( [sys.stderr] if stderr_matches else [] )):
+        try:
+            stream.flush()
+        except OSError:
+            pass
     try:
         log_st = os.stat(log_path)
     except OSError:
         return False
-    if (out_st.st_dev, out_st.st_ino) != (log_st.st_dev, log_st.st_ino) or log_st.st_size < max_bytes:
+    if (log_st.st_dev, log_st.st_ino) != log_key or log_st.st_size < max_bytes:
         return False
 
     new_fd = None
@@ -2930,32 +2858,23 @@ def _spawn_background(thread: Thread, args, *, note: str = "") -> int:
     config = thread.config()
     cmd = [sys.executable, str(Path(__file__).resolve()), "--home", str(thread.root), "run",
            "--max-cycles", str(args.max_cycles), "--pause", str(args.pause)]
-    if args.hours is not None:
-        cmd.extend(["--hours", str(args.hours)])
-    if args.timeout is not None:
-        cmd.extend(["--timeout", str(args.timeout)])
-    if args.gpu is not None:
-        cmd.extend(["--gpu", args.gpu])
-    if getattr(args, "gpu_pool", None) is not None:
-        cmd.extend(["--gpu-pool", args.gpu_pool])
-    if getattr(args, "gpu_wait", None) is not None:
-        cmd.extend(["--gpu-wait", str(args.gpu_wait)])
-    if args.agent:
-        cmd.extend(["--agent", args.agent])
-    if args.stepback_agent:
-        cmd.extend(["--stepback-agent", args.stepback_agent])
-    if args.cleanup_agent:
-        cmd.extend(["--cleanup-agent", args.cleanup_agent])
+    for attr, flag, truthy in (
+        ("hours", "--hours", False), ("timeout", "--timeout", False),
+        ("gpu", "--gpu", False), ("gpu_pool", "--gpu-pool", False), ("gpu_wait", "--gpu-wait", False),
+        ("agent", "--agent", True), ("stepback_agent", "--stepback-agent", True),
+        ("cleanup_agent", "--cleanup-agent", True),
+    ):
+        val = getattr(args, attr, None)
+        if (val if truthy else val is not None):
+            cmd.extend([flag, str(val)])
     raw_cmd = _strip_leading_dash(args.cmd)
     if raw_cmd:
-        cmd.append("--")
-        cmd.extend(raw_cmd)
+        cmd.extend(["--", *raw_cmd])
 
     child_env = dict(os.environ)
     for key in (
         "LOOM_THREAD", "LOOM_ROOT", "LOOM_SCRATCH", "LOOM_CYCLE_AGENT",
-        "LOOM_GPU", "LOOM_IN_VERIFY", "LOOM_CYCLE_STARTED", "LOOM_CYCLE_GPU",
-        "LOOM_CYCLE_MODE", "LOOM_CYCLE_TOKENS_IN", "LOOM_CYCLE_TOKENS_OUT",
+        "LOOM_GPU", "LOOM_IN_VERIFY", *_CYCLE_ENV_KEYS,
     ):
         child_env.pop(key, None)
     eff_gpu_raw = args.gpu if args.gpu is not None else config["resources"].get("gpu", "")
@@ -3020,20 +2939,15 @@ def _resolve_gpu_settings(thread: Thread, config: dict, args) -> tuple[str, int,
                 pool_ids = [gid for gid in pool_ids if gid in set(auto_allowed)]
                 if not pool_ids:
                     raise _pool.PoolError(f"{gpu_spec} matched no GPUs in pool [{raw_pool}]")
+        elif is_auto and not detected:
+            # 0-GPU host under auto / auto:<csv>: fall back cleanly to CPU instead of hanging.
+            return "none", 0, None, gpu_wait
         elif auto_allowed is not None:
-            if not detected:
-                # 0-GPU host under auto:<csv>: fall back cleanly to CPU instead of hanging.
-                return "none", 0, None, gpu_wait
             pool_ids = [gid for gid in detected if gid in set(auto_allowed)]
             if not pool_ids:
                 raise _pool.PoolError(
                     f"{gpu_spec} matched no detected GPUs (found: {','.join(detected)})"
                 )
-        elif is_auto:
-            if not detected:
-                # 0-GPU host under auto: fall back cleanly to CPU instead of hanging.
-                return "none", 0, None, gpu_wait
-            pool_ids = detected
         else:
             pool_ids = detected
 
@@ -3519,6 +3433,28 @@ def _attempt_cycle_specs(
     return outcome
 
 
+@contextlib.contextmanager
+def _sigterm_guard(*, once: bool = False):
+    """Translate SIGTERM into `_StopSignal` on the main thread and restore the previous handler."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    fired = False
+
+    def _handler(_signum, _frame):
+        nonlocal fired
+        if not once or not fired:
+            fired = True
+            raise _StopSignal()
+
+    prev = signal.getsignal(signal.SIGTERM)
+    signal.signal(signal.SIGTERM, _handler)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, prev)
+
+
 def cmd_run(args) -> int:
     _validate_run_args(args)
 
@@ -3587,9 +3523,6 @@ def cmd_run(args) -> int:
 
     static_lease = None
     static_meta: dict = {}
-    prev_sigterm = None
-    in_main_thread = threading.current_thread() is threading.main_thread()
-    stopping = False
     attempts = 0
     run_exit_code = 1
     run_stop_reason = ""
@@ -3616,122 +3549,114 @@ def cmd_run(args) -> int:
         return _sleep_interruptible(min_rem + jitter, stop_file, hours_deadline)
 
     try:
-        if in_main_thread:
-            def _on_sigterm(_signum, _frame):
-                nonlocal stopping
-                if not stopping:
-                    stopping = True
-                    raise _StopSignal()
-            prev_sigterm = signal.getsignal(signal.SIGTERM)
-            signal.signal(signal.SIGTERM, _on_sigterm)
-
-        if is_static_gpu:
-            static_ids = _pool.parse_gpu_pool_list(gpu_spec)
-            static_meta = {
-                "thread": thread.root.name, "root": str(thread.root), "pid": os.getpid(),
-                "cycle": state["last_known_cycles_n"] + 1, "mode": "static", "acquired": now(),
-            }
-            static_lease = _pool.acquire_static(
-                static_ids, _pool.default_pool_dir(thread.root), meta=static_meta,
-            )
-
-        _clear_stale_stop(stop_file, stale_stop_sig)
-        clear_last_run(thread)
-        write_last_run = True
-        lock.update({**initial_lock_meta, "state": "running"})
-
-        while attempts < args.max_cycles:
-            report, cycles, preflight_stop = _check_cycle_preflight(
-                thread, config, args, stop_file, hours_deadline, log_max_bytes, say,
-            )
-            if cycles is not None:
-                state["last_known_cycles_n"] = len(cycles)
-            if preflight_stop is not None:
-                return finish(*preflight_stop)
-            assert report is not None
-
-            before = len(thread.cycles())
-            state["last_known_cycles_n"] = before
-            if static_lease is not None and static_meta.get("cycle") != before + 1:
-                static_meta["cycle"] = before + 1
-                static_lease.update(static_meta)
-            mode = cycle_mode(thread, report)
-            specs = _resolve_cycle_agents(args, config, mode)
-            state["last_agent_label"] = specs[0].label
-
-            # Wait for provider cooldowns BEFORE acquiring a pooled GPU lease so GPUs stay busy.
-            while True:
-                cooldown_checks = [
-                    (spec, *_agents.cooldown_remaining(spec.provider)) for spec in specs
-                ]
-                if not (cooldown_checks and all(rem > 0 for _, rem, _ in cooldown_checks)):
-                    break
-                soonest_spec, min_rem, _ = min(cooldown_checks, key=lambda item: item[1])
-                if why_stop := _wait_cooldown(soonest_spec, min_rem, "all providers are in cooldown", before + 1):
-                    return finish(0, _stop_msg(why_stop))
-
-            lease = None
-            try:
-                lease, cycle_gpu, gpu_mode, gpu_stop = _acquire_cycle_gpu(
-                    thread, mode, specs, before, gpu_spec, pool_count, gpu_pool_obj, gpu_wait,
-                    is_static_gpu, stop_file, hours_deadline, lock, _lock_meta, say,
+        with _sigterm_guard(once=True):
+            if is_static_gpu:
+                static_ids = _pool.parse_gpu_pool_list(gpu_spec)
+                static_meta = {
+                    "thread": thread.root.name, "root": str(thread.root), "pid": os.getpid(),
+                    "cycle": state["last_known_cycles_n"] + 1, "mode": "static", "acquired": now(),
+                }
+                static_lease = _pool.acquire_static(
+                    static_ids, _pool.default_pool_dir(thread.root), meta=static_meta,
                 )
-                if gpu_stop is not None:
-                    return finish(0, _stop_msg(gpu_stop))
 
-                if unclosed == 0 and snap_taken_for_cycle != before:
-                    snap = take_snapshot(thread, report=report, cache_text=True)
-                    save_snapshot(thread, snap)
-                    snap_taken_for_cycle = before
-                    if mode == "cleanup":
-                        ensure_cleanup_baseline(thread, snap)
+            _clear_stale_stop(stop_file, stale_stop_sig)
+            clear_last_run(thread)
+            write_last_run = True
+            lock.update({**initial_lock_meta, "state": "running"})
 
-                outcome = _attempt_cycle_specs(
-                    thread, config, specs, mode, before, cycle_gpu, gpu_mode, unclosed,
-                    timeout, stop_file, hours_deadline, lock, _lock_meta, _stop_msg, say, state,
+            while attempts < args.max_cycles:
+                report, cycles, preflight_stop = _check_cycle_preflight(
+                    thread, config, args, stop_file, hours_deadline, log_max_bytes, say,
                 )
-            finally:
-                if lease is not None:
-                    lease.release()
+                if cycles is not None:
+                    state["last_known_cycles_n"] = len(cycles)
+                if preflight_stop is not None:
+                    return finish(*preflight_stop)
+                assert report is not None
 
-            if outcome["closed"]:
-                unclosed = 0
-                closed_in_run += 1
-            if outcome["stop"] is not None:
-                return finish(*outcome["stop"])
+                before = len(thread.cycles())
+                state["last_known_cycles_n"] = before
+                if static_lease is not None and static_meta.get("cycle") != before + 1:
+                    static_meta["cycle"] = before + 1
+                    static_lease.update(static_meta)
+                mode = cycle_mode(thread, report)
+                specs = _resolve_cycle_agents(args, config, mode)
+                state["last_agent_label"] = specs[0].label
 
-            if not outcome["closed"] and not outcome["non_rl_unclosed"] and outcome["cooled_specs"]:
-                # Every available provider was in cooldown or rate-limited (remaining fallbacks were
-                # unavailable). Wait without holding a GPU or burning attempts/unclosed strikes.
-                active_rem = [
-                    (s, _agents.cooldown_remaining(s.provider)[0]) for s in outcome["cooled_specs"]
-                ]
-                active_rem = [(s, r) for s, r in active_rem if r > 0]
-                if active_rem:
-                    soonest_spec, min_rem = min(active_rem, key=lambda item: item[1])
-                    if why_stop := _wait_cooldown(
-                        soonest_spec, min_rem, "all available providers are in cooldown", before + 1,
-                    ):
+                # Wait for provider cooldowns BEFORE acquiring a pooled GPU lease so GPUs stay busy.
+                while True:
+                    cooldown_checks = [
+                        (spec, *_agents.cooldown_remaining(spec.provider)) for spec in specs
+                    ]
+                    if not (cooldown_checks and all(rem > 0 for _, rem, _ in cooldown_checks)):
+                        break
+                    soonest_spec, min_rem, _ = min(cooldown_checks, key=lambda item: item[1])
+                    if why_stop := _wait_cooldown(soonest_spec, min_rem, "all providers are in cooldown", before + 1):
                         return finish(0, _stop_msg(why_stop))
-                elif why_stop := _sleep_interruptible(0.05, stop_file, hours_deadline):
-                    return finish(0, _stop_msg(why_stop))
-                continue
 
-            attempts += 1
-            if not outcome["closed"]:
-                if outcome["all_unavailable"] and not outcome["skipped_cooldown"]:
-                    raise LoomError(outcome["last_unavailable"] or "no configured agent is available")
-                unclosed += 1
-                if unclosed >= 3:
-                    return finish(
-                        1,
-                        "stopped: the agent ended three times without closing a cycle. "
-                        "Run `loom brief` yourself to see what it was asked to do.",
+                lease = None
+                try:
+                    lease, cycle_gpu, gpu_mode, gpu_stop = _acquire_cycle_gpu(
+                        thread, mode, specs, before, gpu_spec, pool_count, gpu_pool_obj, gpu_wait,
+                        is_static_gpu, stop_file, hours_deadline, lock, _lock_meta, say,
                     )
-            if args.pause > 0:
-                if why_stop := _sleep_interruptible(args.pause, stop_file, hours_deadline):
-                    return finish(0, _stop_msg(why_stop))
-        return finish(*_run_exhaustion_summary(closed_in_run, unclosed, args.max_cycles))
+                    if gpu_stop is not None:
+                        return finish(0, _stop_msg(gpu_stop))
+
+                    if unclosed == 0 and snap_taken_for_cycle != before:
+                        snap = take_snapshot(thread, report=report, cache_text=True)
+                        save_snapshot(thread, snap)
+                        snap_taken_for_cycle = before
+                        if mode == "cleanup":
+                            ensure_cleanup_baseline(thread, snap)
+
+                    outcome = _attempt_cycle_specs(
+                        thread, config, specs, mode, before, cycle_gpu, gpu_mode, unclosed,
+                        timeout, stop_file, hours_deadline, lock, _lock_meta, _stop_msg, say, state,
+                    )
+                finally:
+                    if lease is not None:
+                        lease.release()
+
+                if outcome["closed"]:
+                    unclosed = 0
+                    closed_in_run += 1
+                if outcome["stop"] is not None:
+                    return finish(*outcome["stop"])
+
+                if not outcome["closed"] and not outcome["non_rl_unclosed"] and outcome["cooled_specs"]:
+                    # Every available provider was in cooldown or rate-limited (remaining fallbacks were
+                    # unavailable). Wait without holding a GPU or burning attempts/unclosed strikes.
+                    active_rem = [
+                        (s, r) for s in outcome["cooled_specs"]
+                        if (r := _agents.cooldown_remaining(s.provider)[0]) > 0
+                    ]
+                    if active_rem:
+                        soonest_spec, min_rem = min(active_rem, key=lambda item: item[1])
+                        if why_stop := _wait_cooldown(
+                            soonest_spec, min_rem, "all available providers are in cooldown", before + 1,
+                        ):
+                            return finish(0, _stop_msg(why_stop))
+                    elif why_stop := _sleep_interruptible(0.05, stop_file, hours_deadline):
+                        return finish(0, _stop_msg(why_stop))
+                    continue
+
+                attempts += 1
+                if not outcome["closed"]:
+                    if outcome["all_unavailable"] and not outcome["skipped_cooldown"]:
+                        raise LoomError(outcome["last_unavailable"] or "no configured agent is available")
+                    unclosed += 1
+                    if unclosed >= 3:
+                        return finish(
+                            1,
+                            "stopped: the agent ended three times without closing a cycle. "
+                            "Run `loom brief` yourself to see what it was asked to do.",
+                        )
+                if args.pause > 0:
+                    if why_stop := _sleep_interruptible(args.pause, stop_file, hours_deadline):
+                        return finish(0, _stop_msg(why_stop))
+            return finish(*_run_exhaustion_summary(closed_in_run, unclosed, args.max_cycles))
     except KeyboardInterrupt:
         return finish(0, "stopped by you.")
     except _StopSignal:
@@ -3754,8 +3679,6 @@ def cmd_run(args) -> int:
         if static_lease is not None:
             static_lease.release()
         lock.release()
-        if in_main_thread and prev_sigterm is not None:
-            signal.signal(signal.SIGTERM, prev_sigterm)
 
 
 # ---------------------------------------------------------------------------
@@ -3790,32 +3713,24 @@ def cmd_up(args) -> int:
             thread = Thread(str(root))
             config = thread.config()
             live = running_info(thread)
-            if live is not None:
-                print(f"{thread.root.name}: skipped (already running: {_format_runner_info(live)})")
-                skipped += 1
-                continue
-            sealed = thread.seal()
-            if sealed != "sealed":
-                reason = "CHARTER.md is not sealed" if sealed == "unsealed" else "seal changed"
-                print(f"{thread.root.name}: skipped ({reason})")
-                skipped += 1
-                continue
-            report = inspect(thread)
-            cycles = thread.cycles()
-            if is_thread_finished(thread, report, cycles):
-                print(f"{thread.root.name}: skipped (already finished)")
-                skipped += 1
-                continue
-            if is_thread_waiting(thread, cycles):
-                print(f"{thread.root.name}: skipped (waiting on researcher)")
-                skipped += 1
-                continue
-            if report["disk"] >= report["stop_at"] and not config["resources"].get("auto_clean_scratch"):
-                print(f"{thread.root.name}: skipped (disk {report['disk']}% full)")
-                skipped += 1
-                continue
-            if args.max_parallel > 0 and (already_running + started) >= args.max_parallel:
-                print(f"{thread.root.name}: skipped (max-parallel {args.max_parallel} reached)")
+            sealed = "" if live is not None else thread.seal()
+            report = inspect(thread) if (live is None and sealed == "sealed") else None
+            cycles = thread.cycles() if report is not None else []
+            skip_reason = (
+                f"already running: {_format_runner_info(live)}" if live is not None
+                else ("CHARTER.md is not sealed" if sealed == "unsealed" else "seal changed") if sealed != "sealed"
+                else "already finished" if is_thread_finished(thread, report, cycles)
+                else "waiting on researcher" if is_thread_waiting(thread, cycles)
+                else f"disk {report['disk']}% full" if (
+                    report["disk"] >= report["stop_at"] and not config["resources"].get("auto_clean_scratch")
+                )
+                else f"max-parallel {args.max_parallel} reached" if (
+                    args.max_parallel > 0 and (already_running + started) >= args.max_parallel
+                )
+                else None
+            )
+            if skip_reason is not None:
+                print(f"{thread.root.name}: skipped ({skip_reason})")
                 skipped += 1
                 continue
 
@@ -3875,19 +3790,27 @@ def cmd_up(args) -> int:
     return 1 if failed else 0
 
 
+_WATCH_STATES = (
+    ("running", "running"), ("waiting_gpu", "waiting gpu"), ("cooldown", "cooldown"),
+    ("failed", "failed"), ("waiting", "waiting"), ("finished", "finished"),
+    ("idle", "idle"), ("error", "error"),
+)
+
+
+def _watch_row(name: str, root: str, state: str, **overrides) -> dict:
+    return {
+        "name": name, "root": root, "state": state, "running": False,
+        "cycle": "-", "cycle_elapsed_seconds": None, "agent": "-", "gpu": "-",
+        "cooldown_provider": None, "cooldown_remaining_seconds": None,
+        "last_run": None, "summary": "", "asks": [], "alerts": [],
+        **overrides,
+    }
+
+
 def watch_snapshot(roots: list[Path]) -> dict:
     """Build structured portfolio snapshot used by both `loom watch` and `loom watch --json`."""
     threads_data: list[dict] = []
-    counts = {
-        "running": 0,
-        "waiting_gpu": 0,
-        "cooldown": 0,
-        "failed": 0,
-        "waiting": 0,
-        "finished": 0,
-        "idle": 0,
-        "error": 0,
-    }
+    counts = {key: 0 for key, _ in _WATCH_STATES}
     for root in roots:
         try:
             thread = Thread(str(root))
@@ -3897,100 +3820,56 @@ def watch_snapshot(roots: list[Path]) -> dict:
             last = cycles[-1] if cycles else None
             last_run = load_last_run(thread)
             alerts = list(report["blocking"] + report["untidy"])
-            cycle_elapsed: int | None = None
-            cooldown_provider: str | None = None
-            cooldown_remaining: int | None = None
+            extra: dict = {"running": live is not None, "last_run": last_run}
             if live:
-                live_state = live.get("state")
+                status_tag = _live_status_tag(live)
                 base_cyc = f"c{live.get('cycle', len(cycles) + 1)}"
-                if live_state == "cooldown":
-                    status_tag = "COOLDOWN"
+                if status_tag == "COOLDOWN":
                     counts["cooldown"] += 1
-                    cooldown_provider = str(live.get("cooldown_provider") or live.get("agent") or "-")
-                    cooldown_remaining = _cooldown_remaining_seconds(live)
-                    agent_col = (
-                        f"{cooldown_provider}({cooldown_remaining}s)"
-                        if cooldown_remaining is not None else cooldown_provider
+                    cp = str(live.get("cooldown_provider") or live.get("agent") or "-")
+                    cr = _cooldown_remaining_seconds(live)
+                    extra.update(
+                        cooldown_provider=cp, cooldown_remaining_seconds=cr,
+                        agent=f"{cp}({cr}s)" if cr is not None else cp,
+                        gpu=str(live.get("gpu") or "-"), cycle=base_cyc,
                     )
-                    gpu_col = str(live.get("gpu") or "-")
-                    cyc_col = base_cyc
-                elif live_state == "wait_gpu" or live.get("gpu_mode") == "pool:waiting":
-                    status_tag = "WAIT-GPU"
+                elif status_tag == "WAIT-GPU":
                     counts["waiting_gpu"] += 1
-                    agent_col = str(live.get("agent") or "-")
-                    gpu_col = "pool:wait"
-                    cyc_col = base_cyc
+                    extra.update(agent=str(live.get("agent") or "-"), gpu="pool:wait", cycle=base_cyc)
                 else:
-                    status_tag = "RUNNING"
                     counts["running"] += 1
-                    agent_col = str(live.get("agent") or "-")
-                    gpu_col = (
-                        f"{live['gpu']}[p]" if live.get("gpu") and live.get("gpu_mode") == "pool"
-                        else str(live.get("gpu") or "-")
-                    )
-                    cycle_elapsed = _cycle_elapsed_seconds(live)
-                    cyc_col = (
-                        f"{base_cyc} ({_format_duration(cycle_elapsed)})"
-                        if cycle_elapsed is not None else base_cyc
+                    ce = _cycle_elapsed_seconds(live)
+                    extra.update(
+                        agent=str(live.get("agent") or "-"),
+                        gpu=(f"{live['gpu']}[p]" if live.get("gpu") and live.get("gpu_mode") == "pool" else str(live.get("gpu") or "-")),
+                        cycle_elapsed_seconds=ce,
+                        cycle=f"{base_cyc} ({_format_duration(ce)})" if ce is not None else base_cyc,
                     )
             else:
                 if report["finished"]:
-                    status_tag = "FINISHED"
-                    counts["finished"] += 1
+                    status_tag, ckey = "FINISHED", "finished"
                 elif is_last_run_failed(last_run, cycles, finished=report["finished"]):
-                    status_tag = "FAILED"
-                    counts["failed"] += 1
-                    fail_rc = _safe_int(last_run.get("exit_code"), 1)
-                    fail_reason = flat(last_run.get("reason")) or "run exited with error"
-                    alerts.append(f"last run failed (exit {fail_rc}): {fail_reason}")
+                    status_tag, ckey = "FAILED", "failed"
+                    alerts.append(_failed_run_alert(last_run)[1])
                 elif is_thread_waiting(thread, cycles, state):
-                    status_tag = "WAITING"
-                    counts["waiting"] += 1
+                    status_tag, ckey = "WAITING", "waiting"
                 else:
-                    status_tag = "IDLE"
-                    counts["idle"] += 1
-                agent_col = str((last or {}).get("agent") or (last_run or {}).get("agent") or "-")
-                gpu_col = "-"
-                cyc_col = f"c{last.get('n', '?')}({last.get('kind', '?')})" if last else "c0"
+                    status_tag, ckey = "IDLE", "idle"
+                counts[ckey] += 1
+                extra.update(
+                    agent=str((last or {}).get("agent") or (last_run or {}).get("agent") or "-"),
+                    cycle=f"c{last.get('n', '?')}({last.get('kind', '?')})" if last else "c0",
+                )
             note = str(last.get("note") or "") if last else first_line(sections(thread.text(CHARTER)).get("goal"))
             asks = state.get("waiting on the researcher")
-            ask_items = []
-            if not blank(asks):
-                ask_items = [line.strip(" -*") for line in asks.splitlines() if line.strip(" -*")]
-            threads_data.append({
-                "name": thread.root.name,
-                "root": str(thread.root),
-                "state": status_tag,
-                "running": live is not None,
-                "cycle": cyc_col,
-                "cycle_elapsed_seconds": cycle_elapsed,
-                "agent": agent_col,
-                "gpu": gpu_col,
-                "cooldown_provider": cooldown_provider,
-                "cooldown_remaining_seconds": cooldown_remaining,
-                "last_run": last_run,
-                "summary": note,
-                "asks": ask_items,
-                "alerts": alerts,
-            })
+            ask_items = [] if blank(asks) else [line.strip(" -*") for line in asks.splitlines() if line.strip(" -*")]
+            threads_data.append(_watch_row(
+                thread.root.name, str(thread.root), status_tag,
+                summary=note, asks=ask_items, alerts=alerts, **extra,
+            ))
         except (LoomError, OSError) as exc:
             counts["error"] += 1
-            threads_data.append({
-                "name": root.name,
-                "root": str(root),
-                "state": "ERROR",
-                "running": False,
-                "cycle": "-",
-                "cycle_elapsed_seconds": None,
-                "agent": "-",
-                "gpu": "-",
-                "cooldown_provider": None,
-                "cooldown_remaining_seconds": None,
-                "last_run": None,
-                "summary": str(exc),
-                "asks": [],
-                "alerts": [str(exc)],
-            })
+            threads_data.append(_watch_row(root.name, str(root), "ERROR", summary=str(exc), alerts=[str(exc)]))
 
     leases = _pool_leases_for(roots[0] if roots else Path.cwd())
     cooldowns = _agents.active_cooldowns()
@@ -4009,13 +3888,7 @@ def watch_snapshot(roots: list[Path]) -> dict:
 def render_watch(roots: list[Path], snap: dict | None = None) -> str:
     snap = watch_snapshot(roots) if snap is None else snap
     counts = snap["counts"]
-    summary_parts = [f"{len(roots)} threads"]
-    for key, label in (("running", "running"), ("waiting_gpu", "waiting gpu"),
-                       ("cooldown", "cooldown"), ("failed", "failed"),
-                       ("waiting", "waiting"), ("finished", "finished"),
-                       ("idle", "idle"), ("error", "error")):
-        if counts.get(key):
-            summary_parts.append(f"{counts[key]} {label}")
+    summary_parts = [f"{len(roots)} threads", *(f"{counts[k]} {lbl}" for k, lbl in _WATCH_STATES if counts.get(k))]
     out = [f"Loom watch · {snap['ts']} · " + ", ".join(summary_parts), ""]
     out.append(f"  {'THREAD':<18} {'STATE':<9} {'CYCLE':<13} {'AGENT':<16} {'GPU':<9} SUMMARY")
     asks_lines: list[str] = []
@@ -4026,10 +3899,8 @@ def render_watch(roots: list[Path], snap: dict | None = None) -> str:
             f"  {name_col:<18} {item['state']:<9} {item['cycle']:<13} "
             f"{clip(flat(item['agent']), 16):<16} {item['gpu']:<9} {clip(flat(item['summary']), 58)}"
         )
-        for ask in item["asks"]:
-            asks_lines.append(f"  {name_col}: {clip(flat(ask), 90)}")
-        for prob in item["alerts"]:
-            alerts.append(f"  {name_col}: {clip(flat(prob), 95)}")
+        asks_lines.extend(f"  {name_col}: {clip(flat(ask), 90)}" for ask in item["asks"])
+        alerts.extend(f"  {name_col}: {clip(flat(prob), 95)}" for prob in item["alerts"])
 
     leases = snap["gpu_pool"]
     if leases:
@@ -4056,45 +3927,35 @@ def render_watch(roots: list[Path], snap: dict | None = None) -> str:
         out += ["", "Alerts:", *alerts]
 
     if roots:
-        out += ["", f"Disk {snap['disk']['used_pct']}% full, {human(snap['disk']['free_bytes'])} free."]
-        for line in gpu_lines(snap["gpus"]):
-            out.append(line)
+        out += ["", f"Disk {snap['disk']['used_pct']}% full, {human(snap['disk']['free_bytes'])} free.",
+                *gpu_lines(snap["gpus"])]
     return "\n".join(out) + "\n"
 
 
 def cmd_watch(args) -> int:
     if not math.isfinite(args.interval) or args.interval <= 0:
         raise LoomError("--interval must be > 0")
-    prev_sigterm = None
-    in_main_thread = threading.current_thread() is threading.main_thread()
-    if in_main_thread:
-        def _on_sigterm(_signum, _frame):
-            raise _StopSignal()
-        prev_sigterm = signal.getsignal(signal.SIGTERM)
-        signal.signal(signal.SIGTERM, _on_sigterm)
     try:
-        while True:
-            roots = discover_threads(args.folders, args.home)
-            if not roots:
-                print("No threads here. A thread is a folder with a CHARTER.md; `loom init NAME` makes one.")
-                return 1
-            snap = watch_snapshot(roots)
-            if args.json:
-                print(json.dumps(snap, indent=2, ensure_ascii=False), flush=True)
-            else:
-                frame = render_watch(roots, snap=snap)
-                if not args.once and sys.stdout.isatty():
-                    sys.stdout.write("\x1b[2J\x1b[H")
-                sys.stdout.write(frame)
-                sys.stdout.flush()
-            if args.once or not any(t["running"] for t in snap["threads"]):
-                return 0
-            time.sleep(args.interval)
+        with _sigterm_guard():
+            while True:
+                roots = discover_threads(args.folders, args.home)
+                if not roots:
+                    print("No threads here. A thread is a folder with a CHARTER.md; `loom init NAME` makes one.")
+                    return 1
+                snap = watch_snapshot(roots)
+                if args.json:
+                    print(json.dumps(snap, indent=2, ensure_ascii=False), flush=True)
+                else:
+                    frame = render_watch(roots, snap=snap)
+                    if not args.once and sys.stdout.isatty():
+                        sys.stdout.write("\x1b[2J\x1b[H")
+                    sys.stdout.write(frame)
+                    sys.stdout.flush()
+                if args.once or not any(t["running"] for t in snap["threads"]):
+                    return 0
+                time.sleep(args.interval)
     except (KeyboardInterrupt, _StopSignal):
         return 0
-    finally:
-        if in_main_thread and prev_sigterm is not None:
-            signal.signal(signal.SIGTERM, prev_sigterm)
 
 
 def start_thread(root: Path) -> list[str]:
@@ -4106,8 +3967,12 @@ def start_thread(root: Path) -> list[str]:
             raise LoomError(f"{root / guarded} must not be a symlink")
     made = []
     for name, body in ((CHARTER, CHARTER_TEMPLATE), (STATE, STATE_TEMPLATE), (CONFIG, CONFIG_TEMPLATE)):
-        if not (root / name).exists():
-            (root / name).write_text(body, encoding="utf-8")
+        path = root / name
+        if path.exists():
+            if not path.is_file():
+                raise LoomError(f"{path} must be a regular file")
+        else:
+            path.write_text(body, encoding="utf-8")
             made.append(name)
     for dirname in (DEFAULTS["resources"]["scratch"], STORE):
         sub = root / dirname

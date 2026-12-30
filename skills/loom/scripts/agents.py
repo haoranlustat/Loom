@@ -11,7 +11,6 @@ import codecs
 import collections
 import datetime as _dt
 import errno
-import fcntl
 import http.client
 import importlib.util
 import json
@@ -313,6 +312,15 @@ def cooldown_remaining(provider: str, now_ts: float | None = None) -> tuple[floa
     return entry["remaining"], entry["reason"]
 
 
+def _prune_cooldowns(data: dict[str, dict], ts: float, *, exclude: str = "") -> dict[str, dict]:
+    """Keep active entries and recently-expired hit counters (within MAX_COOLDOWN_SECONDS)."""
+    return {
+        k: v for k, v in data.items()
+        if k != exclude and (until_val := _finite_number(v.get("until"))) is not None
+        and (until_val + MAX_COOLDOWN_SECONDS) > ts
+    }
+
+
 def record_cooldown(
     provider: str,
     *,
@@ -329,56 +337,39 @@ def record_cooldown(
         return 0.0
     ts = time.time() if now_ts is None else now_ts
     path.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = _cooldown_lock_path(path)
-    with _open_lockfile(lock_path) as lock_handle:
-        fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
-        try:
-            data = _read_cooldown_entries(path)
-            # Keep active entries and recently-expired hit counters (within MAX_COOLDOWN_SECONDS)
-            # so sequential retries after an expired cooldown still back off exponentially until success.
-            pruned: dict[str, dict] = {}
-            for k, v in data.items():
-                until_val = _finite_number(v.get("until"))
-                if until_val is not None and (until_val + MAX_COOLDOWN_SECONDS) > ts:
-                    pruned[k] = v
-            prev_entry = pruned.get(provider, {})
-            prev_hits = _safe_hits(prev_entry.get("hits"), 0)
-            raw_existing = _finite_number(prev_entry.get("until"))
-            existing_until = min(raw_existing, ts + MAX_COOLDOWN_SECONDS) if raw_existing is not None else 0.0
-            env_override = _env_cooldown_override()
-            explicit_secs = _finite_number(seconds) if seconds is not None else None
-            if explicit_secs is not None and explicit_secs > 0:
-                explicit_secs = min(MAX_COOLDOWN_SECONDS, explicit_secs)
-            else:
-                explicit_secs = None
+    with _pool._exclusive_lock(_cooldown_lock_path(path)):
+        pruned = _prune_cooldowns(_read_cooldown_entries(path), ts)
+        prev_entry = pruned.get(provider, {})
+        prev_hits = _safe_hits(prev_entry.get("hits"), 0)
+        raw_existing = _finite_number(prev_entry.get("until"))
+        existing_until = min(raw_existing, ts + MAX_COOLDOWN_SECONDS) if raw_existing is not None else 0.0
+        env_override = _env_cooldown_override()
+        raw_explicit = _finite_number(seconds) if seconds is not None else None
+        explicit_secs = min(MAX_COOLDOWN_SECONDS, raw_explicit) if (raw_explicit is not None and raw_explicit > 0) else None
 
-            if existing_until > ts:
-                # Active cooldown already exists (e.g., concurrent sibling hits on the same burst):
-                # keep hit count steady and only extend if an explicit longer Retry-After arrived.
-                hits = max(1, prev_hits)
-                until = max(existing_until, ts + explicit_secs) if explicit_secs is not None else existing_until
-                duration = max(0.0, until - ts)
+        if existing_until > ts:
+            # Active cooldown already exists (concurrent sibling hits): keep hit count steady.
+            hits = max(1, prev_hits)
+            until = max(existing_until, ts + explicit_secs) if explicit_secs is not None else existing_until
+            duration = max(0.0, until - ts)
+        else:
+            hits = prev_hits + 1
+            if explicit_secs is not None:
+                duration = explicit_secs
+            elif env_override is not None:
+                duration = env_override
             else:
-                hits = prev_hits + 1
-                if explicit_secs is not None:
-                    duration = explicit_secs
-                elif env_override is not None:
-                    duration = env_override
-                else:
-                    exp = min(max(0, hits - 1), 20)
-                    duration = min(MAX_COOLDOWN_SECONDS, BASE_COOLDOWN_SECONDS * (2 ** exp))
-                until = ts + duration
+                duration = min(MAX_COOLDOWN_SECONDS, BASE_COOLDOWN_SECONDS * (2 ** min(max(0, hits - 1), 20)))
+            until = ts + duration
 
-            pruned[provider] = {
-                "until": until,
-                "hits": hits,
-                "reason": (reason[:200] if reason else str(prev_entry.get("reason", ""))[:200]),
-                "by_thread": by or str(prev_entry.get("by_thread") or ""),
-                "updated_at": _dt.datetime.fromtimestamp(ts, _dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            }
-            _atomic_write_json(path, {"version": 1, "entries": pruned})
-        finally:
-            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+        pruned[provider] = {
+            "until": until,
+            "hits": hits,
+            "reason": (reason[:200] if reason else str(prev_entry.get("reason", ""))[:200]),
+            "by_thread": by or str(prev_entry.get("by_thread") or ""),
+            "updated_at": _dt.datetime.fromtimestamp(ts, _dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        _atomic_write_json(path, {"version": 1, "entries": pruned})
     return duration
 
 
@@ -390,23 +381,11 @@ def clear_cooldown(provider: str, now_ts: float | None = None) -> None:
     if path is None or not path.is_file():
         return
     ts = time.time() if now_ts is None else now_ts
-    lock_path = _cooldown_lock_path(path)
-    with _open_lockfile(lock_path) as lock_handle:
-        fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
-        try:
-            data = _read_cooldown_entries(path)
-            if provider not in data:
-                return
-            pruned: dict[str, dict] = {}
-            for k, v in data.items():
-                if k == provider:
-                    continue
-                until_val = _finite_number(v.get("until"))
-                if until_val is not None and (until_val + MAX_COOLDOWN_SECONDS) > ts:
-                    pruned[k] = v
-            _atomic_write_json(path, {"version": 1, "entries": pruned})
-        finally:
-            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+    with _pool._exclusive_lock(_cooldown_lock_path(path)):
+        data = _read_cooldown_entries(path)
+        if provider not in data:
+            return
+        _atomic_write_json(path, {"version": 1, "entries": _prune_cooldowns(data, ts, exclude=provider)})
 
 
 def load_user_aliases() -> dict:
@@ -458,11 +437,7 @@ def resolve_specs(
             if token in seen:
                 raise AgentError(f"circular agent alias: {token}")
             entry = aliases[token]
-            if isinstance(entry, str):
-                for sub in _split_specs(entry):
-                    expand(sub, seen | {token}, model_override)
-                return
-            if isinstance(entry, list):
+            if isinstance(entry, (str, list)):
                 for sub in _split_specs(entry):
                     expand(sub, seen | {token}, model_override)
                 return
@@ -663,91 +638,77 @@ def _reap_process_group(
     if pgid <= 0 or pgid == os.getpgrp():
         return
 
-    def _reap_direct_proc() -> None:
+    def _reap_direct_proc(*, force: bool = False) -> None:
         if proc is None or proc.poll() is not None:
             return
         try:
-            proc.terminate()
-            proc.wait(timeout=max(0.1, grace))
-        except subprocess.TimeoutExpired:
-            try:
+            if force:
                 proc.kill()
                 proc.wait(timeout=1.0)
-            except (OSError, subprocess.TimeoutExpired):
-                pass
+            else:
+                proc.terminate()
+                proc.wait(timeout=max(0.1, grace))
+        except subprocess.TimeoutExpired:
+            if not force:
+                _reap_direct_proc(force=True)
         except OSError:
             pass
 
+    def _signal_and_wait(sig: int, wait_secs: float, *, force: bool = False) -> bool:
+        """Send `sig` to `pgid` and wait up to `wait_secs`; return True if done."""
+        try:
+            os.killpg(pgid, sig)
+        except ProcessLookupError:
+            if proc is not None:
+                proc.poll()
+            return True
+        except PermissionError:
+            _reap_direct_proc(force=force)
+            return True
+        except OSError:
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.kill() if force else proc.terminate()
+                except OSError:
+                    pass
+        deadline = time.monotonic() + max(0.0, wait_secs)
+        while time.monotonic() < deadline:
+            if not _pgid_alive(pgid, proc):
+                return True
+            time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+        return not _pgid_alive(pgid, proc)
+
     if not _pgid_alive(pgid, proc):
         _reap_direct_proc()
         return
-
-    try:
-        os.killpg(pgid, signal.SIGTERM)
-    except ProcessLookupError:
-        if proc is not None:
-            proc.poll()
-        return
-    except PermissionError:
-        _reap_direct_proc()
-        return
-    except OSError:
-        if proc is not None and proc.poll() is None:
-            try:
-                proc.terminate()
-            except OSError:
-                pass
-
-    deadline = time.monotonic() + max(0.0, grace)
-    while time.monotonic() < deadline:
-        if not _pgid_alive(pgid, proc):
-            return
-        time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
-
-    if not _pgid_alive(pgid, proc):
-        return
-
-    try:
-        os.killpg(pgid, signal.SIGKILL)
-    except ProcessLookupError:
-        if proc is not None:
-            proc.poll()
-        return
-    except PermissionError:
-        if proc is not None and proc.poll() is None:
-            try:
-                proc.kill()
-                proc.wait(timeout=1.0)
-            except (OSError, subprocess.TimeoutExpired):
-                pass
-        return
-    except OSError:
-        if proc is not None and proc.poll() is None:
-            try:
-                proc.kill()
-            except OSError:
-                pass
-
-    kill_deadline = time.monotonic() + 1.0
-    while time.monotonic() < kill_deadline:
-        if not _pgid_alive(pgid, proc):
-            return
-        time.sleep(min(0.05, max(0.0, kill_deadline - time.monotonic())))
+    if not _signal_and_wait(signal.SIGTERM, grace):
+        _signal_and_wait(signal.SIGKILL, 1.0, force=True)
     if proc is not None:
         proc.poll()
 
 
-def _kill_group(proc: subprocess.Popen) -> None:
-    _reap_process_group(proc.pid, proc, grace=2.0)
+def _close_stream(stream) -> None:
+    if stream is not None:
+        try:
+            stream.close()
+        except (OSError, ValueError):
+            pass
 
 
 def _close_pipes(proc: subprocess.Popen) -> None:
     for stream in (proc.stdin, proc.stdout, proc.stderr):
-        if stream is not None:
-            try:
-                stream.close()
-            except OSError:
-                pass
+        _close_stream(stream)
+
+
+def _popen_kwargs(
+    cwd: Path, env: dict[str, str], *, stdin_text: str | None, devnull_stdin: bool, **extra,
+) -> dict:
+    kwargs: dict = {"cwd": str(cwd), "env": env, "start_new_session": True, **extra}
+    if stdin_text is not None:
+        kwargs["stdin"] = subprocess.PIPE
+    elif devnull_stdin:
+        kwargs["stdin"] = subprocess.DEVNULL
+    return kwargs
 
 
 def _run_subprocess_capture(
@@ -763,19 +724,13 @@ def _run_subprocess_capture(
     track_pgids: list[int] | None = None,
 ) -> tuple[int, str, bool]:
     """Capture bounded rolling tail of stdout/stderr without hanging on detached pipe holders."""
-    kwargs: dict = {
-        "cwd": str(cwd),
-        "env": env,
-        "start_new_session": True,
-        "bufsize": 0,
-        "stdout": subprocess.PIPE,
-        "stderr": subprocess.STDOUT,
-    }
-    if stdin_text is not None:
-        kwargs["stdin"] = subprocess.PIPE
-    elif devnull_stdin:
-        kwargs["stdin"] = subprocess.DEVNULL
-    proc = subprocess.Popen(cmd, **kwargs)
+    proc = subprocess.Popen(
+        cmd,
+        **_popen_kwargs(
+            cwd, env, stdin_text=stdin_text, devnull_stdin=devnull_stdin,
+            bufsize=0, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        ),
+    )
     assert proc.stdout is not None
     sel: selectors.BaseSelector | None = None
     try:
@@ -813,17 +768,39 @@ def _run_subprocess_capture(
         if stdin_text is not None and proc.stdin is not None:
             stdin_bytes = stdin_text.encode("utf-8")
             if not stdin_bytes:
-                try:
-                    proc.stdin.close()
-                except OSError:
-                    pass
+                _close_stream(proc.stdin)
             else:
                 stdin_fd = proc.stdin.fileno()
                 os.set_blocking(stdin_fd, False)
                 sel.register(stdin_fd, selectors.EVENT_WRITE)
 
-        deadline = (time.monotonic() + timeout) if timeout and timeout > 0 else None
         eof = False
+
+        def _close_stdin() -> None:
+            nonlocal stdin_fd
+            if stdin_fd is not None:
+                try:
+                    sel.unregister(stdin_fd)
+                except (KeyError, ValueError):
+                    pass
+                stdin_fd = None
+            _close_stream(proc.stdin)
+
+        def _read_stdout_once() -> None:
+            nonlocal eof
+            try:
+                chunk = os.read(stdout_fd, 65536)
+            except BlockingIOError:
+                return
+            except OSError:
+                chunk = b""
+            if not chunk:
+                eof = True
+                sel.unregister(stdout_fd)
+            else:
+                _append_chunk(chunk)
+
+        deadline = (time.monotonic() + timeout) if timeout and timeout > 0 else None
         timed_out = False
         rc: int | None = None
 
@@ -847,99 +824,43 @@ def _run_subprocess_capture(
                     pass
             for key, _mask in events:
                 if key.fd == stdout_fd:
-                    try:
-                        chunk = os.read(stdout_fd, 65536)
-                    except BlockingIOError:
-                        continue
-                    except OSError:
-                        eof = True
-                        sel.unregister(stdout_fd)
-                        continue
-                    if not chunk:
-                        eof = True
-                        sel.unregister(stdout_fd)
-                    else:
-                        _append_chunk(chunk)
+                    _read_stdout_once()
                 elif stdin_fd is not None and key.fd == stdin_fd:
                     try:
-                        written = os.write(stdin_fd, stdin_bytes[stdin_offset:stdin_offset + 65536])
-                        stdin_offset += written
+                        stdin_offset += os.write(stdin_fd, stdin_bytes[stdin_offset:stdin_offset + 65536])
                         if stdin_offset >= len(stdin_bytes):
-                            sel.unregister(stdin_fd)
-                            stdin_fd = None
-                            if proc.stdin is not None:
-                                proc.stdin.close()
+                            _close_stdin()
                     except BlockingIOError:
                         pass
                     except OSError:
-                        sel.unregister(stdin_fd)
-                        stdin_fd = None
-                        if proc.stdin is not None:
-                            try:
-                                proc.stdin.close()
-                            except OSError:
-                                pass
+                        _close_stdin()
 
             rc = proc.poll()
             if rc is not None:
-                if stdin_fd is not None:
-                    try:
-                        sel.unregister(stdin_fd)
-                    except (KeyError, ValueError):
-                        pass
-                    stdin_fd = None
-                    if proc.stdin is not None:
-                        try:
-                            proc.stdin.close()
-                        except OSError:
-                            pass
-                if not eof:
-                    drain_until = time.monotonic() + 0.05
-                    while not eof:
-                        rem_drain = drain_until - time.monotonic()
-                        if rem_drain <= 0:
-                            break
-                        ready = sel.select(timeout=rem_drain)
-                        if not ready:
-                            break
-                        for key, _mask in ready:
-                            if key.fd == stdout_fd:
-                                try:
-                                    chunk = os.read(stdout_fd, 65536)
-                                except BlockingIOError:
-                                    continue
-                                except OSError:
-                                    eof = True
-                                    sel.unregister(stdout_fd)
-                                    break
-                                if not chunk:
-                                    eof = True
-                                    sel.unregister(stdout_fd)
-                                    break
-                                _append_chunk(chunk)
+                _close_stdin()
+                drain_until = time.monotonic() + 0.05
+                while not eof:
+                    rem_drain = drain_until - time.monotonic()
+                    if rem_drain <= 0 or not sel.select(timeout=rem_drain):
+                        break
+                    _read_stdout_once()
                 break
 
         if timed_out:
             _reap_process_group(proc.pid, proc)
-            output = b"".join(chunks).decode("utf-8", errors="replace")
-            return 124, output, True
+            return 124, b"".join(chunks).decode("utf-8", errors="replace"), True
 
         if reap_group:
             _reap_process_group(proc.pid, proc)
         elif track_pgids is not None and _pgid_alive(proc.pid, proc):
             track_pgids.append(proc.pid)
 
-        output = b"".join(chunks).decode("utf-8", errors="replace")
-        return (rc if rc is not None else 0), output, False
+        return (rc if rc is not None else 0), b"".join(chunks).decode("utf-8", errors="replace"), False
     except BaseException:
         _reap_process_group(proc.pid, proc)
         raise
     finally:
-        if sel is not None:
-            try:
-                sel.close()
-            except OSError:
-                pass
+        _close_stream(sel)
         _close_pipes(proc)
 
 
@@ -964,31 +885,15 @@ def _run_subprocess(
         )
     if capture:
         return _run_subprocess_capture(
-            cmd, cwd, env,
-            stdin_text=stdin_text,
-            timeout=timeout,
-            devnull_stdin=devnull_stdin,
-            reap_group=reap_group,
-            max_capture_bytes=max_capture_bytes,
-            track_pgids=track_pgids,
+            cmd, cwd, env, stdin_text=stdin_text, timeout=timeout, devnull_stdin=devnull_stdin,
+            reap_group=reap_group, max_capture_bytes=max_capture_bytes, track_pgids=track_pgids,
         )
-    kwargs: dict = {
-        "cwd": str(cwd),
-        "env": env,
-        "start_new_session": True,
-        "text": True,
-        "errors": "replace",
-    }
-    if stdin_text is not None:
-        kwargs["stdin"] = subprocess.PIPE
-    elif devnull_stdin:
-        kwargs["stdin"] = subprocess.DEVNULL
-    proc = subprocess.Popen(cmd, **kwargs)
+    proc = subprocess.Popen(
+        cmd,
+        **_popen_kwargs(cwd, env, stdin_text=stdin_text, devnull_stdin=devnull_stdin, text=True, errors="replace"),
+    )
     try:
-        out, _ = proc.communicate(
-            input=stdin_text,
-            timeout=timeout if timeout and timeout > 0 else None,
-        )
+        out, _ = proc.communicate(input=stdin_text, timeout=timeout if timeout and timeout > 0 else None)
         if reap_group:
             _reap_process_group(proc.pid, proc)
         elif track_pgids is not None and _pgid_alive(proc.pid, proc):
@@ -1014,24 +919,17 @@ def _run_subprocess_tee(
     devnull_stdin: bool = False,
 ) -> tuple[int, str, bool]:
     """Stream subprocess stdout/stderr live to sys.stdout while retaining tail for error detection."""
-    kwargs: dict = {
-        "cwd": str(cwd),
-        "env": env,
-        "start_new_session": True,
-        "stdout": subprocess.PIPE,
-        "stderr": subprocess.STDOUT,
-    }
-    if stdin_text is not None:
-        kwargs["stdin"] = subprocess.PIPE
-    elif devnull_stdin:
-        kwargs["stdin"] = subprocess.DEVNULL
     out_stream = sys.stdout
     tail_buf: list[str] = [""]
-    stdin_thread = None
-    reader = None
-    rc = 0
-    timed_out = False
-    proc = subprocess.Popen(cmd, **kwargs)
+    stdin_thread = reader = None
+    rc, timed_out = 0, False
+    proc = subprocess.Popen(
+        cmd,
+        **_popen_kwargs(
+            cwd, env, stdin_text=stdin_text, devnull_stdin=devnull_stdin,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        ),
+    )
     try:
         def _feed_stdin() -> None:
             assert proc.stdin is not None
@@ -1041,10 +939,7 @@ def _run_subprocess_tee(
             except (OSError, ValueError):
                 pass
             finally:
-                try:
-                    proc.stdin.close()
-                except (OSError, ValueError):
-                    pass
+                _close_stream(proc.stdin)
 
         def _emit(text: str) -> None:
             if text:
@@ -1070,10 +965,7 @@ def _run_subprocess_tee(
                     _emit(decoder.decode(chunk))
                 _emit(decoder.decode(b"", final=True))
             finally:
-                try:
-                    proc.stdout.close()
-                except OSError:
-                    pass
+                _close_stream(proc.stdout)
 
         if stdin_text is not None:
             stdin_thread = threading.Thread(target=_feed_stdin, daemon=True)
@@ -1094,21 +986,11 @@ def _run_subprocess_tee(
         if stdin_thread is not None:
             stdin_thread.join(timeout=0.5)
         # Only close pipes whose owning worker thread has already exited to avoid fd-reuse races.
-        if (reader is None or not reader.is_alive()) and proc.stdout is not None:
-            try:
-                proc.stdout.close()
-            except OSError:
-                pass
-        if (stdin_thread is None or not stdin_thread.is_alive()) and proc.stdin is not None:
-            try:
-                proc.stdin.close()
-            except OSError:
-                pass
-        if proc.stderr is not None:
-            try:
-                proc.stderr.close()
-            except OSError:
-                pass
+        if reader is None or not reader.is_alive():
+            _close_stream(proc.stdout)
+        if stdin_thread is None or not stdin_thread.is_alive():
+            _close_stream(proc.stdin)
+        _close_stream(proc.stderr)
     return rc, tail_buf[0], timed_out
 
 
@@ -1848,6 +1730,14 @@ def _api_error_result(spec: AgentSpec, exc: Exception, totals: list[int | None])
     )
 
 
+def _api_result(ok: bool, totals: list[int | None], reason: str = "") -> RunResult:
+    return RunResult(ok=ok, reason=reason, tokens_in=totals[0], tokens_out=totals[1])
+
+
+def _norm_call_id(raw_id) -> str:
+    return raw_id if isinstance(raw_id, str) else ("" if raw_id is None else str(raw_id))
+
+
 def _loop_openai(
     spec: AgentSpec,
     api_key: str,
@@ -1860,9 +1750,7 @@ def _loop_openai(
     spawned_pgids: list[int],
 ) -> RunResult:
     url = f"{spec.api_base.rstrip('/')}/chat/completions"
-    headers = {"Content-Type": "application/json"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
+    headers = {"Content-Type": "application/json", **({"Authorization": f"Bearer {api_key}"} if api_key else {})}
     tools = [{"type": "function", "function": t} for t in TOOL_DEFS]
     messages: list[dict] = [{"role": "user", "content": prompt}]
     totals: list[int | None] = [None, None]
@@ -1870,7 +1758,7 @@ def _loop_openai(
 
     for turn_idx in range(spec.max_turns):
         if deadline is not None and time.monotonic() >= deadline:
-            return RunResult(ok=False, reason=f"{spec.label} timed out", tokens_in=totals[0], tokens_out=totals[1])
+            return _api_result(False, totals, f"{spec.label} timed out")
         try:
             req_payload: dict = {"model": spec.api_model, "messages": messages, "tools": tools}
             if spec.max_tokens is not None:
@@ -1895,14 +1783,12 @@ def _loop_openai(
             return _api_error_result(spec, exc, totals)
 
         _sync_token_env(tool_env, totals, prior_tokens)
-
         raw_content = msg.get("content")
-        if isinstance(raw_content, str):
-            content_val: str | None = raw_content
-        elif raw_content is None:
-            content_val = None if tool_calls else ""
-        else:
-            content_val = str(raw_content)
+        content_val = (
+            raw_content if isinstance(raw_content, str)
+            else (None if tool_calls else "") if raw_content is None
+            else str(raw_content)
+        )
         assistant_entry: dict = {"role": "assistant", "content": content_val}
         if tool_calls:
             assistant_entry["tool_calls"] = tool_calls
@@ -1913,14 +1799,11 @@ def _loop_openai(
         if not tool_calls:
             if msg.get("content"):
                 print(str(msg["content"]).strip(), flush=True)
-            return RunResult(ok=True, tokens_in=totals[0], tokens_out=totals[1])
+            return _api_result(True, totals)
 
-        added_tool_msgs = 0
         for call in tool_calls:
             if deadline is not None and time.monotonic() >= deadline:
-                return RunResult(ok=False, reason=f"{spec.label} timed out", tokens_in=totals[0], tokens_out=totals[1])
-            raw_id = call.get("id")
-            call_id = raw_id if isinstance(raw_id, str) else ("" if raw_id is None else str(raw_id))
+                return _api_result(False, totals, f"{spec.label} timed out")
             fn = call.get("function") if isinstance(call.get("function"), dict) else {}
             raw_name = fn.get("name")
             if not isinstance(raw_name, str) or not raw_name.strip():
@@ -1929,10 +1812,8 @@ def _loop_openai(
                 raw_args = fn.get("arguments")
                 try:
                     if isinstance(raw_args, dict):
-                        parsed: dict = raw_args
-                    elif isinstance(raw_args, str):
-                        if not raw_args.strip():
-                            raise ValueError("tool arguments must be a JSON object")
+                        parsed = raw_args
+                    elif isinstance(raw_args, str) and raw_args.strip():
                         parsed = json.loads(raw_args)
                     else:
                         raise ValueError("tool arguments must be a JSON object")
@@ -1943,21 +1824,13 @@ def _loop_openai(
                     )
                 except (json.JSONDecodeError, ValueError, TypeError, RecursionError) as exc:
                     result = f"error: invalid tool arguments: {exc}"
-            messages.append({
-                "role": "tool",
-                "tool_call_id": call_id,
-                "content": result,
-            })
-            added_tool_msgs += 1
+            messages.append({"role": "tool", "tool_call_id": _norm_call_id(call.get("id")), "content": result})
             if cycle_closed():
-                return RunResult(ok=True, tokens_in=totals[0], tokens_out=totals[1])
-        if added_tool_msgs and spec.max_turns >= 4 and turn_idx == spec.max_turns - 4:
+                return _api_result(True, totals)
+        if spec.max_turns >= 4 and turn_idx == spec.max_turns - 4:
             messages[-1]["content"] += WRAP_UP_WARNING
 
-    return RunResult(
-        ok=False, reason=f"{spec.label} reached max turns ({spec.max_turns})",
-        tokens_in=totals[0], tokens_out=totals[1],
-    )
+    return _api_result(False, totals, f"{spec.label} reached max turns ({spec.max_turns})")
 
 
 def _loop_anthropic(
@@ -1972,13 +1845,11 @@ def _loop_anthropic(
     spawned_pgids: list[int],
 ) -> RunResult:
     url = f"{spec.api_base.rstrip('/')}/messages"
-    headers = {"Content-Type": "application/json", "anthropic-version": "2023-06-01"}
-    if api_key:
-        headers["x-api-key"] = api_key
-    tools = [
-        {"name": t["name"], "description": t["description"], "input_schema": t["parameters"]}
-        for t in TOOL_DEFS
-    ]
+    headers = {
+        "Content-Type": "application/json", "anthropic-version": "2023-06-01",
+        **({"x-api-key": api_key} if api_key else {}),
+    }
+    tools = [{"name": t["name"], "description": t["description"], "input_schema": t["parameters"]} for t in TOOL_DEFS]
     messages: list[dict] = [{"role": "user", "content": prompt}]
     max_tokens = spec.max_tokens if spec.max_tokens is not None else DEFAULT_ANTHROPIC_MAX_TOKENS
     totals: list[int | None] = [None, None]
@@ -1986,16 +1857,13 @@ def _loop_anthropic(
 
     for turn_idx in range(spec.max_turns):
         if deadline is not None and time.monotonic() >= deadline:
-            return RunResult(ok=False, reason=f"{spec.label} timed out", tokens_in=totals[0], tokens_out=totals[1])
+            return _api_result(False, totals, f"{spec.label} timed out")
         try:
             data = _post_api_dict(
-                url,
-                {"model": spec.api_model, "max_tokens": max_tokens, "messages": messages, "tools": tools},
-                headers,
-                min(180.0, remaining()),
+                url, {"model": spec.api_model, "max_tokens": max_tokens, "messages": messages, "tools": tools},
+                headers, min(180.0, remaining()),
                 ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"),
-                "output_tokens",
-                totals,
+                "output_tokens", totals,
             )
             raw_blocks = data.get("content")
             if raw_blocks is not None and not isinstance(raw_blocks, list):
@@ -2005,7 +1873,6 @@ def _loop_anthropic(
             return _api_error_result(spec, exc, totals)
 
         _sync_token_env(tool_env, totals, prior_tokens)
-
         messages.append({"role": "assistant", "content": blocks})
         uses = [b for b in blocks if isinstance(b, dict) and b.get("type") == "tool_use"]
         if not uses:
@@ -2013,40 +1880,29 @@ def _loop_anthropic(
                      if isinstance(b, dict) and b.get("type") == "text" and b.get("text")]
             if texts:
                 print("\n".join(texts), flush=True)
-            return RunResult(ok=True, tokens_in=totals[0], tokens_out=totals[1])
+            return _api_result(True, totals)
 
         results = []
         for block in uses:
             if deadline is not None and time.monotonic() >= deadline:
-                return RunResult(ok=False, reason=f"{spec.label} timed out", tokens_in=totals[0], tokens_out=totals[1])
-            raw_id = block.get("id")
-            tool_use_id = raw_id if isinstance(raw_id, str) else ("" if raw_id is None else str(raw_id))
-            raw_name = block.get("name")
-            raw_input = block.get("input")
+                return _api_result(False, totals, f"{spec.label} timed out")
+            raw_name, raw_input = block.get("name"), block.get("input")
             if not isinstance(raw_name, str) or not raw_name.strip():
                 output = "error: invalid tool call: missing tool name"
             elif not isinstance(raw_input, dict):
                 output = "error: invalid tool arguments: tool input must be a JSON object"
             else:
                 output = _exec_tool(
-                    raw_name, raw_input, cwd, tool_env,
-                    min(300.0, remaining()), track_pgids=spawned_pgids,
+                    raw_name, raw_input, cwd, tool_env, min(300.0, remaining()), track_pgids=spawned_pgids,
                 )
-            results.append({
-                "type": "tool_result",
-                "tool_use_id": tool_use_id,
-                "content": output,
-            })
+            results.append({"type": "tool_result", "tool_use_id": _norm_call_id(block.get("id")), "content": output})
             if cycle_closed():
-                return RunResult(ok=True, tokens_in=totals[0], tokens_out=totals[1])
-        if results and spec.max_turns >= 4 and turn_idx == spec.max_turns - 4:
+                return _api_result(True, totals)
+        if spec.max_turns >= 4 and turn_idx == spec.max_turns - 4:
             results[-1]["content"] += WRAP_UP_WARNING
         messages.append({"role": "user", "content": results})
 
-    return RunResult(
-        ok=False, reason=f"{spec.label} reached max turns ({spec.max_turns})",
-        tokens_in=totals[0], tokens_out=totals[1],
-    )
+    return _api_result(False, totals, f"{spec.label} reached max turns ({spec.max_turns})")
 
 
 def invoke(

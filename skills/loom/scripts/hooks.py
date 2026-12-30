@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import argparse
 import errno
-import fcntl
 import fnmatch
 import hashlib
 import importlib.util
@@ -60,12 +59,14 @@ FILE_TARGET_KEYS_LOWER = frozenset({
     "source_path", "dest_path", "destination_path",
 })
 _LOOM_HOOK_CMD_RE = re.compile(
-    r"(?:^|[/\\])hooks\.py['\"]?\s+"
+    r"(?:^|[\s/\\'\"])hooks\.py['\"]?\s+"
     r"(?:--client(?:=|\s+)(?:auto|claude|codex|antigravity)\s+)?"
     r"(?:pre-tool(?:-use)?|stop|session-start)\b"
 )
 _LOOM_CLI_HOOK_CMD_RE = re.compile(
-    r"(?:^|[/\\])loom\.py['\"]?\s+(?:--home(?:=|\s+)\S+\s+)?hooks?\s+"
+    r"(?:^|[\s/\\'\"])loom(?:\.py)?['\"]?\s+(?:--home(?:=|\s+)\S+\s+)?hooks?\s+"
+    r"(?:(?:--client(?:=|\s+)\S+|--home(?:=|\s+)\S+)\s+)*"
+    r"(?:pre-tool(?:-use)?|stop|session-start)\b"
 )
 _APPLY_PATCH_HEADER_RE = re.compile(
     r"^\s*\*\*\*\s+(Update\s+File|Add\s+File|Delete\s+File|Move\s+to)\s*:\s*(.+?)\s*$",
@@ -190,32 +191,33 @@ class HookError(Exception):
 # Path resolution, protection, and strict thread-root containment
 # ---------------------------------------------------------------------------
 
-def _find_thread_root(start: Path) -> Path | None:
+def _find_ancestor(start: Path, predicate) -> Path | None:
     try:
         here = start.expanduser().resolve()
     except (OSError, ValueError, RuntimeError):
         return None
     for folder in (here, *here.parents):
         try:
-            if (folder / "CHARTER.md").is_file():
+            if predicate(folder):
                 return folder
         except OSError:
             continue
     return None
+
+
+def _find_thread_root(start: Path) -> Path | None:
+    return _find_ancestor(start, lambda f: (f / "CHARTER.md").is_file())
 
 
 def _find_git_toplevel(start: Path) -> Path | None:
+    return _find_ancestor(start, lambda f: (f / ".git").exists())
+
+
+def _shlex_split_loose(text: str) -> list[str]:
     try:
-        here = start.expanduser().resolve()
-    except (OSError, ValueError, RuntimeError):
-        return None
-    for folder in (here, *here.parents):
-        try:
-            if (folder / ".git").exists():
-                return folder
-        except OSError:
-            continue
-    return None
+        return shlex.split(text)
+    except ValueError:
+        return text.split()
 
 
 def _find_thread_root_for_target(target: Path) -> Path | None:
@@ -812,14 +814,6 @@ def _split_shell(text: str, *, mode: str = "segments") -> list[str]:
     return parts
 
 
-def _split_shell_segments(command: str) -> list[str]:
-    return _split_shell(command, mode="segments")
-
-
-def _split_pipeline(segment: str) -> list[str]:
-    return _split_shell(segment, mode="pipeline")
-
-
 def _extract_substitutions(text: str) -> list[str]:
     """Extract `$(...)`, `` `...` ``, `<(...)`, `>(...)` bodies, skipping single-quoted literals."""
     subs: list[str] = []
@@ -986,10 +980,7 @@ def _extract_sub_emitted_paths(text: str) -> list[str]:
     """Extract literal path-like strings emitted by simple `$(echo ...)` / `$(printf ...)`."""
     emitted: list[str] = []
     for sub_body in _extract_substitutions(text):
-        try:
-            sub_toks = shlex.split(sub_body)
-        except ValueError:
-            sub_toks = sub_body.split()
+        sub_toks = _shlex_split_loose(sub_body)
         if sub_toks and Path(sub_toks[0]).name.lower() in ("echo", "printf"):
             for st in sub_toks[1:]:
                 if st.startswith("-") or st.startswith("%"):
@@ -1071,11 +1062,7 @@ def _unwrap_shell_wrappers(tokens: list[str], cwd: Path) -> tuple[list[str], Pat
                         split_val = v
                 tail = [x for x, _ in rest]
                 if split_val is not None:
-                    try:
-                        split_toks = shlex.split(split_val)
-                    except ValueError:
-                        split_toks = split_val.split()
-                    cur = split_toks + tail
+                    cur = _shlex_split_loose(split_val) + tail
                     continue
                 while tail and (m := _ENV_ASSIGN_RE.fullmatch(tail[0])):
                     inline_env[m.group(1)] = m.group(2)
@@ -1515,11 +1502,7 @@ def _xargs_protected_reason(
 
     piped_targets: list[str] = []
     if prev_stage.strip():
-        try:
-            up_toks = shlex.split(prev_stage)
-        except ValueError:
-            up_toks = prev_stage.split()
-        up_toks, up_cwd, _ = _unwrap_shell_wrappers(up_toks, cwd)
+        up_toks, up_cwd, _ = _unwrap_shell_wrappers(_shlex_split_loose(prev_stage), cwd)
         if up_toks:
             up_cmd, up_args = Path(up_toks[0]).name.lower(), up_toks[1:]
             if up_cmd in ("echo", "printf"):
@@ -1691,11 +1674,7 @@ def _extract_stdin_payload(stage: str, prev_stage: str, rest_segments: list[str]
     if stage:
         hs_idx = _find_unquoted(stage, "<<<")
         if hs_idx != -1:
-            rhs = stage[hs_idx + 3:].strip()
-            try:
-                toks = shlex.split(rhs)
-            except ValueError:
-                toks = rhs.split()
+            toks = _shlex_split_loose(stage[hs_idx + 3:].strip())
             if toks:
                 parts.append(toks[0])
         elif _find_unquoted(stage, "<<") != -1 and rest_segments:
@@ -1703,11 +1682,7 @@ def _extract_stdin_payload(stage: str, prev_stage: str, rest_segments: list[str]
     if prev_stage.strip():
         if _find_unquoted(prev_stage, "<<<") == -1 and _find_unquoted(prev_stage, "<<") != -1 and rest_segments:
             parts.append("\n".join(rest_segments))
-        try:
-            up_toks = shlex.split(prev_stage)
-        except ValueError:
-            up_toks = prev_stage.split()
-        up_toks, _, _ = _unwrap_shell_wrappers(up_toks, cwd)
+        up_toks, _, _ = _unwrap_shell_wrappers(_shlex_split_loose(prev_stage), cwd)
         if up_toks:
             up_cmd, up_args = Path(up_toks[0]).name.lower(), up_toks[1:]
             if up_cmd == "echo":
@@ -1813,6 +1788,34 @@ def _inline_script_protected_reason(
     return None
 
 
+def _stage_writes_shebang(stage: str, prev_stage: str, rest_segments: list[str] | None) -> bool:
+    return (
+        "#!" in prev_stage
+        or "#!" in stage
+        or (_find_unquoted(stage, "<<") != -1 and any("#!" in s for s in (rest_segments or [])))
+    )
+
+
+def _mark_force_code(
+    mutating_out: list[tuple[Path, bool, bool]] | None,
+    before_len: int,
+    force_code_out: set[Path] | None,
+    cond: bool,
+) -> None:
+    if cond and force_code_out is not None and mutating_out is not None:
+        for resolved_t, _c, _d in mutating_out[before_len:]:
+            force_code_out.add(resolved_t)
+
+
+def _is_exempt_rel(rel: Path, scratch_clean: str, ignored_dirs: set[str]) -> bool:
+    rel_posix = rel.as_posix()
+    if rel_posix.lower() == "state.md":
+        return True
+    if scratch_clean and (rel_posix == scratch_clean or rel_posix.startswith(scratch_clean + "/")):
+        return True
+    return bool(rel.parts and any(Path(*rel.parts[:i]).as_posix() in ignored_dirs for i in range(1, len(rel.parts) + 1)))
+
+
 def _check_stage_tokens(
     raw_tokens: list[str], stage: str, cur_cwd: Path, root: Path | None, is_sealed: bool,
     *, depth: int, shell_vars: dict[str, str], loop_vars: dict[str, list[str]],
@@ -1844,31 +1847,29 @@ def _check_stage_tokens(
                 cleaned.append(raw_args[j])
                 j += 1
         flags, rest = _parse_cli_flags(cleaned, short_val="o", stop_at_positional=True)
-        if any(k == "-c" for k, _ in flags) and rest:
-            script = rest[0][0]
-            pos_args = [x for x, _ in rest[2:]]
+
+        def _run_subshell(scripts: list[str], pos_args: list[str]) -> str | None:
             pos_vars = {str(i): v for i, v in enumerate(pos_args, 1)}
             if pos_args:
                 pos_vars["@"] = pos_vars["*"] = " ".join(pos_args)
-            for exp_script in _expand_token_candidates(script, local_vars, loop_vars, stage_cwd):
+            merged_vars = {**local_vars, **pos_vars}
+            for sc in scripts:
                 if r := _bash_protected_reason(
-                    exp_script, stage_cwd, root, is_sealed,
-                    _depth=depth + 1, _vars={**local_vars, **pos_vars},
+                    sc, stage_cwd, root, is_sealed,
+                    _depth=depth + 1, _vars=merged_vars,
                     _loop_vars=loop_vars, _mutating_out=mutating_out, _force_code_out=force_code_out,
                 ):
                     return r
-        else:
-            if stdin_script := _extract_stdin_payload(stage, prev_stage, rest_segments or [], stage_cwd):
-                pos_args = [x for x, _ in rest if not x.startswith("<")] if any(k == "-s" for k, _ in flags) else []
-                pos_vars = {str(i): v for i, v in enumerate(pos_args, 1)}
-                if pos_args:
-                    pos_vars["@"] = pos_vars["*"] = " ".join(pos_args)
-                if r := _bash_protected_reason(
-                    stdin_script, stage_cwd, root, is_sealed,
-                    _depth=depth + 1, _vars={**local_vars, **pos_vars},
-                    _loop_vars=loop_vars, _mutating_out=mutating_out, _force_code_out=force_code_out,
-                ):
-                    return r
+            return None
+
+        if any(k == "-c" for k, _ in flags) and rest:
+            return _run_subshell(
+                _expand_token_candidates(rest[0][0], local_vars, loop_vars, stage_cwd),
+                [x for x, _ in rest[2:]],
+            )
+        if stdin_script := _extract_stdin_payload(stage, prev_stage, rest_segments or [], stage_cwd):
+            pos_args = [x for x, _ in rest if not x.startswith("<")] if any(k == "-s" for k, _ in flags) else []
+            return _run_subshell([stdin_script], pos_args)
         return None
 
     if cmd_name == "eval":
@@ -1889,11 +1890,7 @@ def _check_stage_tokens(
             full_targets.append((em, False))
         is_del = cmd_name in DESTRUCTIVE_DIR_CMDS
         is_create = cmd_name not in ("rm", "rmdir", "unlink", "shred", "srm")
-        writes_shebang = cmd_name in ("tee", "sponge") and (
-            "#!" in prev_stage
-            or "#!" in stage
-            or (_find_unquoted(stage, "<<") != -1 and any("#!" in s for s in (rest_segments or [])))
-        )
+        writes_shebang = cmd_name in ("tee", "sponge") and _stage_writes_shebang(stage, prev_stage, rest_segments)
         for arg, allow_dash in full_targets:
             for cand in _expand_token_candidates(arg, local_vars, loop_vars, stage_cwd):
                 before_len = len(mutating_out) if mutating_out is not None else 0
@@ -1904,9 +1901,7 @@ def _check_stage_tokens(
                     mutating_out=mutating_out, creating=is_create, deleting=is_del,
                 ):
                     return r
-                if writes_shebang and force_code_out is not None and mutating_out is not None:
-                    for resolved_t, _c, _d in mutating_out[before_len:]:
-                        force_code_out.add(resolved_t)
+                _mark_force_code(mutating_out, before_len, force_code_out, writes_shebang)
         for arg, allow_dash in prot_targets:
             for cand in _expand_token_candidates(arg, local_vars, loop_vars, stage_cwd):
                 if r := _check_shell_target(cand, stage_cwd, root, is_sealed, contain_in_root=False, allow_dash_prefix=allow_dash):
@@ -1921,9 +1916,7 @@ def _check_stage_tokens(
                 before_len = len(mutating_out) if mutating_out is not None else 0
                 if r := _check_shell_target(cand, stage_cwd, root, is_sealed, mutating_out=mutating_out, creating=True):
                     return r
-                if inplace_shebang and force_code_out is not None and mutating_out is not None:
-                    for resolved_t, _c, _d in mutating_out[before_len:]:
-                        force_code_out.add(resolved_t)
+                _mark_force_code(mutating_out, before_len, force_code_out, inplace_shebang)
         if cmd_name in ("perl", "ruby"):
             code_str = _extract_inline_code(cmd_name, raw_args, stage, rest_segments or [], prev_stage, stage_cwd)
             if code_str:
@@ -1947,16 +1940,12 @@ def _check_stage_tokens(
         )
     if cmd_name in ("dd", "rsync", "tar", "unzip", "curl", "wget", "patch", "ed", "ex"):
         before_len = len(mutating_out) if mutating_out is not None else 0
-        reason = _extra_cmd_protected_reason(cmd_name, _expand_args(raw_args), stage_cwd, root, is_sealed, mutating_out)
-        if reason:
+        if reason := _extra_cmd_protected_reason(cmd_name, _expand_args(raw_args), stage_cwd, root, is_sealed, mutating_out):
             return reason
-        if cmd_name == "dd" and force_code_out is not None and mutating_out is not None and (
-            "#!" in prev_stage
-            or "#!" in stage
-            or (_find_unquoted(stage, "<<") != -1 and any("#!" in s for s in (rest_segments or [])))
-        ):
-            for resolved_t, _c, _d in mutating_out[before_len:]:
-                force_code_out.add(resolved_t)
+        _mark_force_code(
+            mutating_out, before_len, force_code_out,
+            cmd_name == "dd" and _stage_writes_shebang(stage, prev_stage, rest_segments),
+        )
         return None
 
     if code_str := _extract_inline_code(cmd_name, raw_args, stage, rest_segments or [], prev_stage, stage_cwd):
@@ -2028,7 +2017,7 @@ def _bash_protected_reason(
     dir_stack: list[Path] = []
     shell_vars = dict(_vars or {})
     loop_vars = {k: list(v) for k, v in (_loop_vars or {}).items()}
-    segments = _split_shell_segments(decoded)
+    segments = _split_shell(decoded, mode="segments")
 
     for seg_idx, segment in enumerate(segments):
         seg = segment.strip()
@@ -2043,9 +2032,7 @@ def _bash_protected_reason(
             ):
                 return r
 
-        seg_has_shebang = "#!" in seg or (
-            _find_unquoted(seg, "<<") != -1 and any("#!" in s for s in segments[seg_idx + 1:])
-        )
+        seg_has_shebang = _stage_writes_shebang(seg, "", segments[seg_idx + 1:])
         for target in _extract_redirect_targets(seg):
             for cand in _expand_token_candidates(target, shell_vars, loop_vars, cur_cwd):
                 before_len = len(_mutating_out) if _mutating_out is not None else 0
@@ -2054,9 +2041,7 @@ def _bash_protected_reason(
                     mutating_out=_mutating_out, creating=True,
                 ):
                     return r
-                if seg_has_shebang and _force_code_out is not None and _mutating_out is not None:
-                    for resolved_t, _c, _d in _mutating_out[before_len:]:
-                        _force_code_out.add(resolved_t)
+                _mark_force_code(_mutating_out, before_len, _force_code_out, seg_has_shebang)
 
         if (inner := _strip_outer_group(seg)) is not None:
             if r := _bash_protected_reason(
@@ -2067,7 +2052,7 @@ def _bash_protected_reason(
                 return r
             continue
 
-        stages = _split_pipeline(seg)
+        stages = _split_shell(seg, mode="pipeline")
         prev_stage = ""
         for stage_idx, stage in enumerate(stages):
             stage = stage.strip()
@@ -2083,26 +2068,19 @@ def _bash_protected_reason(
                 prev_stage = stage
                 continue
 
-            try:
-                tokens = shlex.split(stage)
-            except ValueError:
-                tokens = stage.split()
+            tokens = _shlex_split_loose(stage)
             if not tokens:
                 prev_stage = stage
                 continue
 
             if len(stages) == 1:
                 head_low = tokens[0].lower()
-                if head_low in ("export", "local", "declare", "typeset", "readonly"):
-                    for tok in tokens[1:]:
+                if head_low in ("export", "local", "declare", "typeset", "readonly") or all(
+                    _ENV_ASSIGN_RE.fullmatch(t) for t in tokens
+                ):
+                    assign_toks = tokens[1:] if head_low in ("export", "local", "declare", "typeset", "readonly") else tokens
+                    for tok in assign_toks:
                         if not tok.startswith("-") and (m := _ENV_ASSIGN_RE.fullmatch(tok)):
-                            shell_vars[m.group(1)] = m.group(2)
-                    prev_stage = stage
-                    continue
-                if all(_ENV_ASSIGN_RE.fullmatch(t) for t in tokens):
-                    for tok in tokens:
-                        m = _ENV_ASSIGN_RE.fullmatch(tok)
-                        if m:
                             shell_vars[m.group(1)] = m.group(2)
                     prev_stage = stage
                     continue
@@ -2193,17 +2171,14 @@ def check_shell_command(
                     scratch_rel = cfg["resources"]["scratch"]
         except Exception:
             pass
+        scratch_clean = scratch_rel.strip("/")
         for target, creating, _deleting in mutating_targets:
             if not target.is_relative_to(root_resolved):
                 continue
             rel = target.relative_to(root_resolved)
+            if _is_exempt_rel(rel, scratch_clean, ign):
+                continue
             rel_posix = rel.as_posix()
-            if rel_posix.lower() == "state.md":
-                continue
-            if rel_posix == scratch_rel or rel_posix.startswith(scratch_rel.rstrip("/") + "/"):
-                continue
-            if rel.parts and any(Path(*rel.parts[:i]).as_posix() in ign for i in range(1, len(rel.parts) + 1)):
-                continue
             try:
                 exists = target.exists()
             except OSError:
@@ -2313,11 +2288,30 @@ def _extract_tool_call(payload: dict) -> tuple[str, dict | str | None]:
     return name, _parse_tool_input_obj(payload.get("tool_input"))
 
 
+def _iter_edit_items(tool_input: dict):
+    for key, val in tool_input.items():
+        if isinstance(key, str) and key.lower() in ("edits", "replacementchunks") and isinstance(val, list):
+            for item in val:
+                if isinstance(item, dict):
+                    yield item
+
+
+def _iter_patch_blobs(tool_input: dict | str) -> list[str]:
+    if isinstance(tool_input, str):
+        return [tool_input]
+    if isinstance(tool_input, dict):
+        return [
+            val for key, val in tool_input.items()
+            if isinstance(key, str) and isinstance(val, str)
+            and (key.lower() in APPLY_PATCH_TEXT_KEYS_LOWER or "*** " in val)
+        ]
+    return []
+
+
 def _extract_apply_patch_info(
     tool_input: dict | str,
 ) -> tuple[list[str], set[str], set[str], set[str], bool]:
     """Extract (targets, added_targets, deleted_targets, shebang_targets, has_nul) from `apply_patch`."""
-    blobs: list[str] = []
     targets: list[str] = []
     seen: set[str] = set()
     added, deleted, shebang = set(), set(), set()
@@ -2333,9 +2327,9 @@ def _extract_apply_patch_info(
             targets.append(cleaned)
         return cleaned
 
+    blobs = _iter_patch_blobs(tool_input)
     if isinstance(tool_input, str):
         has_nul = "\x00" in tool_input
-        blobs.append(tool_input)
     elif isinstance(tool_input, dict):
         for key, val in tool_input.items():
             if not isinstance(key, str) or not isinstance(val, str):
@@ -2343,9 +2337,7 @@ def _extract_apply_patch_info(
             if "\x00" in val:
                 has_nul = True
             low = key.lower()
-            if low in APPLY_PATCH_TEXT_KEYS_LOWER or "*** " in val:
-                blobs.append(val)
-            elif low in FILE_TARGET_KEYS_LOWER:
+            if low not in APPLY_PATCH_TEXT_KEYS_LOWER and "*** " not in val and low in FILE_TARGET_KEYS_LOWER:
                 _add(val)
 
     for blob in blobs:
@@ -2363,43 +2355,23 @@ def _extract_apply_patch_info(
     return targets, added, deleted, shebang, has_nul
 
 
-def _extract_apply_patch_targets(tool_input: dict | str) -> list[str]:
-    return _extract_apply_patch_info(tool_input)[0]
-
-
 def _extract_file_targets(tool_input: dict) -> list[str]:
     targets, seen = [], set()
-
-    def _collect(mapping: dict) -> None:
+    for mapping in (tool_input, *_iter_edit_items(tool_input)):
         for key, val in mapping.items():
             if isinstance(key, str) and key.lower() in FILE_TARGET_KEYS_LOWER and isinstance(val, str):
                 if (cleaned := val.strip()) and cleaned not in seen:
                     seen.add(cleaned)
                     targets.append(cleaned)
-
-    _collect(tool_input)
-    for key, val in tool_input.items():
-        if isinstance(key, str) and key.lower() in ("edits", "replacementchunks") and isinstance(val, list):
-            for item in val:
-                if isinstance(item, dict):
-                    _collect(item)
     return targets
 
 
 def _has_shebang_payload(tool_input: dict) -> bool:
-    def _has(m: dict) -> bool:
-        return any(
-            isinstance(k, str) and k.lower() in _SHEBANG_KEYS_LOWER and isinstance(v, str)
-            and v.lstrip("\ufeff").startswith("#!")
-            for k, v in m.items()
-        )
-    if _has(tool_input):
-        return True
     return any(
-        isinstance(item, dict) and _has(item)
-        for k, v in tool_input.items()
-        if isinstance(k, str) and k.lower() in ("edits", "replacementchunks") and isinstance(v, list)
-        for item in v
+        isinstance(k, str) and k.lower() in _SHEBANG_KEYS_LOWER and isinstance(v, str)
+        and v.lstrip("\ufeff").startswith("#!")
+        for mapping in (tool_input, *_iter_edit_items(tool_input))
+        for k, v in mapping.items()
     )
 
 
@@ -2454,16 +2426,12 @@ def _edit_introduces_shebang(target: Path, tool_input: dict, cwd: Path) -> bool:
     ops: list[tuple[str, str, bool]] = []
     if (top_op := _extract_op(tool_input)) is not None:
         ops.append(top_op)
-    for k, v in tool_input.items():
-        if isinstance(k, str) and k.lower() in ("edits", "replacementchunks") and isinstance(v, list):
-            for item in v:
-                if not isinstance(item, dict):
-                    continue
-                item_targets = _extract_file_targets(item)
-                if item_targets and not any(_resolve_target(cwd, raw) == target for raw in item_targets):
-                    continue
-                if (op := _extract_op(item)) is not None:
-                    ops.append(op)
+    for item in _iter_edit_items(tool_input):
+        item_targets = _extract_file_targets(item)
+        if item_targets and not any(_resolve_target(cwd, raw) == target for raw in item_targets):
+            continue
+        if (op := _extract_op(item)) is not None:
+            ops.append(op)
 
     low_top = {k.lower(): v for k, v in tool_input.items() if isinstance(k, str)}
     append_content = (
@@ -2486,13 +2454,7 @@ def _edit_introduces_shebang(target: Path, tool_input: dict, cwd: Path) -> bool:
 
 def _apply_patch_exposes_shebang(target: Path, tool_input: dict | str, cwd: Path) -> bool:
     """Return True if an `apply_patch` Update deletes leading line(s) to expose `#!` at line 1."""
-    blobs: list[str] = []
-    if isinstance(tool_input, str):
-        blobs.append(tool_input)
-    elif isinstance(tool_input, dict):
-        for key, val in tool_input.items():
-            if isinstance(key, str) and isinstance(val, str) and (key.lower() in APPLY_PATCH_TEXT_KEYS_LOWER or "*** " in val):
-                blobs.append(val)
+    blobs = _iter_patch_blobs(tool_input)
     text = _read_small_regular_text(target)
     if text is None:
         return False
@@ -2632,25 +2594,21 @@ def _code_hashes(loom, thread) -> dict[str, str]:
 
 
 def _ensure_session_baseline(loom, thread, session_id: str, overwrite: bool = False) -> dict:
-    with _open_hook_lock(thread.store) as lock_handle:
-        fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
-        try:
-            sessions = _load_hook_sessions(thread.store)
-            changed = False
-            if overwrite or session_id not in sessions:
-                sessions.pop(session_id, None)
-                sessions[session_id] = {"cycles": len(thread.cycles()), "code_hashes": _code_hashes(loom, thread)}
-                changed = True
-            elif next(reversed(sessions)) != session_id:
-                sessions[session_id] = sessions.pop(session_id)
-                changed = True
-            if len(sessions) > MAX_HOOK_SESSIONS:
-                sessions, changed = _trim_hook_sessions(sessions), True
-            if changed:
-                _save_hook_sessions(thread.store, sessions)
-            return sessions[session_id]
-        finally:
-            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+    with _load_pool_module()._exclusive_lock(thread.store / "hook_session.lock"):
+        sessions = _load_hook_sessions(thread.store)
+        changed = False
+        if overwrite or session_id not in sessions:
+            sessions.pop(session_id, None)
+            sessions[session_id] = {"cycles": len(thread.cycles()), "code_hashes": _code_hashes(loom, thread)}
+            changed = True
+        elif next(reversed(sessions)) != session_id:
+            sessions[session_id] = sessions.pop(session_id)
+            changed = True
+        if len(sessions) > MAX_HOOK_SESSIONS:
+            sessions, changed = _trim_hook_sessions(sessions), True
+        if changed:
+            _save_hook_sessions(thread.store, sessions)
+        return sessions[session_id]
 
 
 def _pre_tool_allow_json(client: str = "claude") -> str:
@@ -2746,14 +2704,9 @@ def _check_cycle_guards(
         scratch_clean = scratch_name.strip("/")
         for target, creating, _deleting in t_entries:
             rel = target.relative_to(t_root)
+            if _is_exempt_rel(rel, scratch_clean, ignored_dirs):
+                continue
             rel_posix = rel.as_posix()
-            if rel_posix.lower() == "state.md":
-                continue
-            if (
-                (scratch_clean and (rel_posix == scratch_clean or rel_posix.startswith(scratch_clean + "/")))
-                or (rel.parts and any(Path(*rel.parts[:i]).as_posix() in ignored_dirs for i in range(1, len(rel.parts) + 1)))
-            ):
-                continue
             try:
                 target_exists = target.exists()
             except OSError:
@@ -3026,26 +2979,24 @@ def build_antigravity_hooks(script_path: Path | None = None) -> dict:
     }
 
 
+_GUARDED_HOOK_DIRS = frozenset({".claude", ".codex", ".agents", ".gemini"})
+
+
 def _is_loom_hook_command(cmd: str) -> bool:
-    return (
-        HOOK_MARKER in cmd or "hooks.py pre-tool" in cmd or "hooks.py stop" in cmd
-        or "hooks.py session-start" in cmd or bool(_LOOM_HOOK_CMD_RE.search(cmd))
-        or bool(_LOOM_CLI_HOOK_CMD_RE.search(cmd))
-    )
+    return HOOK_MARKER in cmd or bool(_LOOM_HOOK_CMD_RE.search(cmd)) or bool(_LOOM_CLI_HOOK_CMD_RE.search(cmd))
 
 
 def _is_loom_handler(item: dict) -> bool:
     return isinstance(item, dict) and _is_loom_hook_command(str(item.get("command", "")))
 
 
-def _is_loom_hook_entry(entry: dict) -> bool:
-    return isinstance(entry, dict) and isinstance(entry.get("hooks"), list) and any(_is_loom_handler(h) for h in entry["hooks"])
-
-
 def _strip_loom_entries(entries: list) -> tuple[list, bool]:
-    """Remove Loom handlers while preserving user handlers even inside mixed matcher groups."""
+    """Remove Loom handlers (flat or grouped) while preserving user handlers even inside mixed groups."""
     kept, removed = [], False
     for entry in entries:
+        if _is_loom_handler(entry):
+            removed = True
+            continue
         if not isinstance(entry, dict) or not isinstance(entry.get("hooks"), list):
             kept.append(entry)
             continue
@@ -3059,32 +3010,117 @@ def _strip_loom_entries(entries: list) -> tuple[list, bool]:
     return kept, removed
 
 
-def resolve_settings_path(
+def _resolve_scope_and_path(
     scope: str, explicit: str | None, home: str | None = None, *, client: str = "claude",
-) -> Path:
+) -> tuple[Path, Path | None]:
     norm_client = _normalize_config_client(client)
     if explicit:
-        return Path(explicit).expanduser().resolve()
+        p = Path(explicit).expanduser()
+        if not p.is_absolute():
+            p = Path.cwd() / p
+        preserve_from: Path | None = None
+        for cand in (p, *p.parents):
+            if cand == cand.parent:
+                break
+            if (cand in (p, p.parent) or cand.name in _GUARDED_HOOK_DIRS) and cand.is_symlink():
+                preserve_from = cand
+        if preserve_from is not None:
+            return preserve_from.parent.resolve() / p.relative_to(preserve_from.parent), None
+        return p.resolve(), None
     if scope == "user":
         if norm_client == "antigravity":
-            return Path.home() / ".gemini" / "config" / "hooks.json"
+            home_dir = Path.home()
+            return home_dir / ".gemini" / "config" / "hooks.json", home_dir
         if norm_client == "codex":
             codex_home = os.environ.get("CODEX_HOME", "").strip()
-            return (Path(codex_home).expanduser() if codex_home else Path.home() / ".codex") / "hooks.json"
-        return Path.home() / ".claude" / "settings.json"
+            base_dir = Path(codex_home).expanduser() if codex_home else Path.home() / ".codex"
+            return base_dir / "hooks.json", (base_dir if codex_home else Path.home())
+        home_dir = Path.home()
+        return home_dir / ".claude" / "settings.json", home_dir
     base = Path(home).expanduser().resolve() if home else Path.cwd().resolve()
     root = _find_thread_root(base) or base
     rel = {"antigravity": (".agents", "hooks.json"), "codex": (".codex", "hooks.json"), "claude": (".claude", "settings.json")}[norm_client]
-    return root.joinpath(*rel)
+    return root.joinpath(*rel), root
 
 
-def _read_settings(path: Path) -> dict:
-    if path.is_dir():
-        raise HookError(f"{path} is a directory, not a settings file")
-    if not path.is_file():
-        return {}
+def resolve_settings_path(
+    scope: str, explicit: str | None, home: str | None = None, *, client: str = "claude",
+) -> Path:
+    return _resolve_scope_and_path(scope, explicit, home, client=client)[0]
+
+
+def _validate_dir_not_escaping(cur: Path, allowed_root: Path) -> None:
     try:
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        st = os.lstat(cur)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise HookError(f"cannot access settings directory {cur}: {exc}")
+    if stat.S_ISLNK(st.st_mode):
+        try:
+            resolved = cur.resolve()
+        except (OSError, RuntimeError) as exc:
+            raise HookError(f"refusing to traverse symlink directory {cur}: {exc}")
+        if cur.name in _GUARDED_HOOK_DIRS or not resolved.is_dir() or not resolved.is_relative_to(allowed_root):
+            raise HookError(f"refusing to traverse symlink directory {cur}")
+    elif not stat.S_ISDIR(st.st_mode):
+        raise HookError(f"{cur} is not a directory")
+
+
+def _validate_settings_path(path: Path, *, scope_root: Path | None = None) -> os.stat_result | None:
+    if "\x00" in str(path):
+        raise HookError("settings path must not contain NUL bytes")
+    if scope_root is not None:
+        try:
+            scope_res = scope_root.resolve()
+            rel_parent = path.parent.relative_to(scope_root)
+        except (OSError, ValueError) as exc:
+            raise HookError(f"settings path {path} is outside expected scope {scope_root}: {exc}")
+        cur = scope_root
+        for part in rel_parent.parts:
+            cur = cur / part
+            _validate_dir_not_escaping(cur, scope_res)
+    else:
+        parent = path.parent
+        for anc in reversed((parent, *parent.parents)):
+            if anc != anc.parent and (anc == parent or anc.name in _GUARDED_HOOK_DIRS):
+                _validate_dir_not_escaping(anc, anc.parent.resolve())
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise HookError(f"cannot inspect {path}: {exc}")
+    if stat.S_ISLNK(st.st_mode):
+        raise HookError(f"{path} must be a regular file, not a symlink")
+    if stat.S_ISDIR(st.st_mode):
+        raise HookError(f"{path} is a directory, not a settings file")
+    if not stat.S_ISREG(st.st_mode):
+        raise HookError(f"{path} is not a regular file")
+    return st
+
+
+def _read_settings(path: Path, *, scope_root: Path | None = None) -> dict:
+    if _validate_settings_path(path, scope_root=scope_root) is None:
+        return {}
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except FileNotFoundError:
+        return {}
+    except OSError as exc:
+        raise HookError(f"cannot read {path}: {exc}")
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise HookError(f"{path} is not a regular file")
+        os.set_inheritable(fd, False)
+        handle = os.fdopen(fd, "r", encoding="utf-8-sig")
+    except BaseException:
+        os.close(fd)
+        raise
+    try:
+        with handle:
+            data = json.load(handle)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
         raise HookError(f"{path} is not valid JSON: {exc}")
     if not isinstance(data, dict):
@@ -3096,34 +3132,58 @@ def _atomic_write_json(path: Path, data: dict) -> None:
     _load_pool_module()._atomic_write_json(path, data)
 
 
-def _install_hooks_envelope(settings_path: Path, new_hooks: dict) -> Path:
-    data = _read_settings(settings_path)
-    existing = data.get("hooks") if data.get("hooks") is not None else {}
-    if not isinstance(existing, dict):
-        raise HookError(f"{settings_path}: `hooks` must be a JSON object")
-    merged = dict(existing)
+def _install_hooks_envelope(
+    settings_path: Path,
+    new_hooks: dict,
+    *,
+    envelope_key: str = "hooks",
+    clear_disabled: bool = False,
+    scope_root: Path | None = None,
+) -> Path:
+    data = _read_settings(settings_path, scope_root=scope_root)
+    existing = data.get(envelope_key)
+    if existing is None:
+        existing = {}
+    elif not isinstance(existing, dict):
+        raise HookError(f"{settings_path}: `{envelope_key}` must be a JSON object")
+    merged: dict = {}
+    for event, current in existing.items():
+        if event not in new_hooks and isinstance(current, list):
+            kept, removed = _strip_loom_entries(current)
+            if kept or not removed:
+                merged[event] = kept
+        else:
+            merged[event] = current
     for event, entries in new_hooks.items():
-        current = merged.get(event) if merged.get(event) is not None else []
-        if not isinstance(current, list):
-            raise HookError(f"{settings_path}: `hooks.{event}` must be a JSON array")
+        current = merged.get(event)
+        if current is None:
+            current = []
+        elif not isinstance(current, list):
+            raise HookError(f"{settings_path}: `{envelope_key}.{event}` must be a JSON array")
         preserved, _ = _strip_loom_entries(current)
         merged[event] = preserved + entries
-    data["hooks"] = merged
+    if clear_disabled and merged.get("enabled") is False:
+        merged.pop("enabled", None)
+    data[envelope_key] = merged
     _atomic_write_json(settings_path, data)
     return settings_path
 
 
-def install_claude_hooks(settings_path: Path, script_path: Path | None = None) -> Path:
-    return _install_hooks_envelope(settings_path, build_claude_hooks(script_path))
-
-
-def uninstall_claude_hooks(settings_path: Path) -> bool:
-    if not settings_path.is_file():
+def _uninstall_hooks_envelope(
+    settings_path: Path,
+    *,
+    envelope_key: str = "hooks",
+    drop_only_keys: frozenset[str] = frozenset(),
+    scope_root: Path | None = None,
+) -> bool:
+    if _validate_settings_path(settings_path, scope_root=scope_root) is None:
         return False
-    data = _read_settings(settings_path)
-    existing = data.get("hooks")
+    data = _read_settings(settings_path, scope_root=scope_root)
+    existing = data.get(envelope_key)
+    if existing is None:
+        return False
     if not isinstance(existing, dict):
-        return False
+        raise HookError(f"{settings_path}: `{envelope_key}` must be a JSON object")
     removed, updated = False, {}
     for event, current in existing.items():
         if not isinstance(current, list):
@@ -3131,45 +3191,51 @@ def uninstall_claude_hooks(settings_path: Path) -> bool:
             continue
         kept, ev_removed = _strip_loom_entries(current)
         removed = removed or ev_removed
-        if kept:
+        if kept or not ev_removed:
             updated[event] = kept
     if not removed:
         return False
-    if updated:
-        data["hooks"] = updated
+    if set(updated) - drop_only_keys:
+        data[envelope_key] = updated
     else:
-        data.pop("hooks", None)
+        data.pop(envelope_key, None)
     _atomic_write_json(settings_path, data)
     return True
 
 
-def install_codex_hooks(settings_path: Path, script_path: Path | None = None) -> Path:
-    return _install_hooks_envelope(settings_path, build_codex_hooks(script_path))
+def install_claude_hooks(settings_path: Path, script_path: Path | None = None, *, _scope_root: Path | None = None) -> Path:
+    return _install_hooks_envelope(settings_path, build_claude_hooks(script_path), scope_root=_scope_root)
 
 
-def uninstall_codex_hooks(settings_path: Path) -> bool:
-    return uninstall_claude_hooks(settings_path)
+def uninstall_claude_hooks(settings_path: Path, *, _scope_root: Path | None = None) -> bool:
+    return _uninstall_hooks_envelope(settings_path, scope_root=_scope_root)
 
 
-def install_antigravity_hooks(settings_path: Path, script_path: Path | None = None) -> Path:
-    data = _read_settings(settings_path)
-    existing = data.get(ANTIGRAVITY_HOOK_KEY)
-    if existing is not None and not isinstance(existing, dict):
-        raise HookError(f"{settings_path}: `{ANTIGRAVITY_HOOK_KEY}` must be a JSON object")
-    _atomic_write_json(settings_path, {**data, ANTIGRAVITY_HOOK_KEY: build_antigravity_hooks(script_path)[ANTIGRAVITY_HOOK_KEY]})
-    return settings_path
+def install_codex_hooks(settings_path: Path, script_path: Path | None = None, *, _scope_root: Path | None = None) -> Path:
+    return _install_hooks_envelope(settings_path, build_codex_hooks(script_path), scope_root=_scope_root)
 
 
-def uninstall_antigravity_hooks(settings_path: Path) -> bool:
-    if not settings_path.is_file():
-        return False
-    data = _read_settings(settings_path)
-    if ANTIGRAVITY_HOOK_KEY not in data:
-        return False
-    merged = dict(data)
-    merged.pop(ANTIGRAVITY_HOOK_KEY, None)
-    _atomic_write_json(settings_path, merged)
-    return True
+def uninstall_codex_hooks(settings_path: Path, *, _scope_root: Path | None = None) -> bool:
+    return _uninstall_hooks_envelope(settings_path, scope_root=_scope_root)
+
+
+def install_antigravity_hooks(settings_path: Path, script_path: Path | None = None, *, _scope_root: Path | None = None) -> Path:
+    return _install_hooks_envelope(
+        settings_path,
+        build_antigravity_hooks(script_path)[ANTIGRAVITY_HOOK_KEY],
+        envelope_key=ANTIGRAVITY_HOOK_KEY,
+        clear_disabled=True,
+        scope_root=_scope_root,
+    )
+
+
+def uninstall_antigravity_hooks(settings_path: Path, *, _scope_root: Path | None = None) -> bool:
+    return _uninstall_hooks_envelope(
+        settings_path,
+        envelope_key=ANTIGRAVITY_HOOK_KEY,
+        drop_only_keys=frozenset({"enabled"}),
+        scope_root=_scope_root,
+    )
 
 
 def _extract_hook_script_tokens(cmd: str) -> tuple[list[str], bool]:
@@ -3217,40 +3283,32 @@ def _extract_event_commands(entries, *, grouped: bool) -> list[str]:
     return [str(item.get("command", "")) for item in entries if _is_loom_handler(item)]
 
 
+_HEALTH_SCHEMAS = {
+    "antigravity": (ANTIGRAVITY_HOOK_KEY, (("PreToolUse", True), ("Stop", False)), ("SessionStart", False)),
+    "codex": ("hooks", (("PreToolUse", True), ("Stop", True), ("SessionStart", True)), None),
+    "claude": ("hooks", (("PreToolUse", True), ("Stop", True)), ("SessionStart", True)),
+}
+
+
 def hooks_health(settings_path: Path, client: str = "claude") -> dict:
     """Inspect installed Loom hooks read-only and detect missing script targets."""
     norm_client = _normalize_config_client(client)
     path = Path(settings_path)
-    if not path.is_file():
-        return {"events": [], "missing_scripts": []}
     try:
         data = _read_settings(path)
     except HookError:
         return {"events": [], "missing_scripts": []}
-
-    events: list[str] = []
-    commands: list[str] = []
-    if norm_client == "antigravity":
-        entry = data.get(ANTIGRAVITY_HOOK_KEY)
-        if not isinstance(entry, dict) or entry.get("enabled") is False:
-            return {"events": [], "missing_scripts": []}
-        for event, grouped in (("PreToolUse", True), ("Stop", False)):
-            if ev_cmds := _extract_event_commands(entry.get(event), grouped=grouped):
-                events.append(event)
-                commands.extend(ev_cmds)
-        commands.extend(_extract_event_commands(entry.get("SessionStart"), grouped=False))
-        return {"events": events, "missing_scripts": _collect_missing_scripts(commands, path, "antigravity")}
-
-    existing = data.get("hooks")
-    if not isinstance(existing, dict):
+    env_key, tracked, extra_scan = _HEALTH_SCHEMAS[norm_client]
+    envelope = data.get(env_key)
+    if not isinstance(envelope, dict) or (norm_client == "antigravity" and envelope.get("enabled") is False):
         return {"events": [], "missing_scripts": []}
-    tracked = ("PreToolUse", "Stop", "SessionStart") if norm_client == "codex" else ("PreToolUse", "Stop")
-    for event in tracked:
-        if ev_cmds := _extract_event_commands(existing.get(event), grouped=True):
+    events, commands = [], []
+    for event, grouped in tracked:
+        if ev_cmds := _extract_event_commands(envelope.get(event), grouped=grouped):
             events.append(event)
             commands.extend(ev_cmds)
-    if "SessionStart" not in tracked:
-        commands.extend(_extract_event_commands(existing.get("SessionStart"), grouped=True))
+    if extra_scan is not None:
+        commands.extend(_extract_event_commands(envelope.get(extra_scan[0]), grouped=extra_scan[1]))
     return {"events": events, "missing_scripts": _collect_missing_scripts(commands, path, norm_client)}
 
 
@@ -3283,22 +3341,22 @@ def cmd_hooks(args) -> int:
         print(json.dumps(builders[client](), indent=2, ensure_ascii=False))
         return 0
     if action == "install":
-        path = resolve_settings_path(args.scope, args.settings, getattr(args, "home", None), client=client)
+        path, scope_root = _resolve_scope_and_path(args.scope, args.settings, getattr(args, "home", None), client=client)
         fn, label = {
             "antigravity": (install_antigravity_hooks, "Antigravity hooks (PreToolUse, Stop)"),
             "codex": (install_codex_hooks, "Codex hooks (PreToolUse, Stop, SessionStart)"),
             "claude": (install_claude_hooks, "Claude Code hooks (PreToolUse, Stop)"),
         }[client]
-        fn(path)
+        fn(path, _scope_root=scope_root)
         print(f"Installed Loom {label} in {path}")
         return 0
     if action == "uninstall":
-        path = resolve_settings_path(args.scope, args.settings, getattr(args, "home", None), client=client)
+        path, scope_root = _resolve_scope_and_path(args.scope, args.settings, getattr(args, "home", None), client=client)
         fn = {"antigravity": uninstall_antigravity_hooks, "codex": uninstall_codex_hooks, "claude": uninstall_claude_hooks}[client]
-        print(f"Removed Loom hooks from {path}" if fn(path) else f"No Loom hooks found in {path}")
+        print(f"Removed Loom hooks from {path}" if fn(path, _scope_root=scope_root) else f"No Loom hooks found in {path}")
         return 0
     if action == "status":
-        paths = [("custom", Path(args.settings).expanduser().resolve())] if args.settings else [
+        paths = [("custom", resolve_settings_path(args.scope, args.settings, getattr(args, "home", None), client=client))] if args.settings else [
             ("project", resolve_settings_path("project", None, getattr(args, "home", None), client=client)),
             ("user", resolve_settings_path("user", None, getattr(args, "home", None), client=client)),
         ]
@@ -3376,45 +3434,31 @@ def _run_hook_from_stdin(event: str, home: str | None = None, *, client: str = "
 
 def register(sub, parents=None) -> None:
     command = sub.add_parser(
-        "hooks",
-        aliases=["hook"],
-        parents=list(parents or []),
+        "hooks", aliases=["hook"], parents=list(parents or []),
         help="show, install, or run interactive lifecycle hooks (Claude Code, Codex & Antigravity)",
     )
     command.add_argument(
-        "action",
-        nargs="?",
-        default="show",
+        "action", nargs="?", default="show",
         choices=["show", "install", "uninstall", "status", "pre-tool", "pre-tool-use", "stop", "session-start"],
         help="show JSON template (default), install/uninstall/status, or run hook event",
     )
     command.add_argument(
-        "--client",
-        choices=list(VALID_EXEC_CLIENTS),
-        default=None,
+        "--client", choices=list(VALID_EXEC_CLIENTS), default=None,
         help="client format: claude (default for config), codex, antigravity, or auto (default for events)",
     )
     command.add_argument(
-        "--scope",
-        choices=["project", "user"],
-        default="project",
+        "--scope", choices=["project", "user"], default="project",
         help="where to install/uninstall hooks (project: .claude/settings.json, .codex/hooks.json, or .agents/hooks.json; "
              "user: ~/.claude/settings.json, ~/.codex/hooks.json, or ~/.gemini/config/hooks.json)",
     )
-    command.add_argument(
-        "--settings",
-        metavar="FILE",
-        help="explicit settings.json / hooks.json path (overrides --scope)",
-    )
+    command.add_argument("--settings", metavar="FILE", help="explicit settings.json / hooks.json path (overrides --scope)")
     command.set_defaults(func=cmd_hooks)
 
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="loom-hooks")
     parser.add_argument(
-        "--client",
-        choices=list(VALID_EXEC_CLIENTS),
-        default="auto",
+        "--client", choices=list(VALID_EXEC_CLIENTS), default="auto",
         help="hook wire protocol: auto (default), claude, codex, or antigravity",
     )
     parser.add_argument("event", choices=["pre-tool", "pre-tool-use", "stop", "session-start"])

@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import csv
 import datetime as _dt
-import fcntl
 import hashlib
 import json
 import math
@@ -30,61 +29,23 @@ SHA_RE = re.compile(r"^[0-9a-fA-F]{4,64}$")
 CLI_NAMES = ("claude", "codex", "agy", "grok", "dsh")
 
 API_ENV_NAMES = (
-    "DEEPSEEK_API_KEY",
-    "XAI_API_KEY",
-    "OPENAI_API_KEY",
-    "GEMINI_API_KEY",
-    "ANTHROPIC_API_KEY",
-    "LOOM_API_KEY",
+    "DEEPSEEK_API_KEY", "XAI_API_KEY", "OPENAI_API_KEY",
+    "GEMINI_API_KEY", "ANTHROPIC_API_KEY", "LOOM_API_KEY",
 )
 
 REPORT_CSV_COLUMNS = (
-    "thread",
-    "root",
-    "status",
-    "sealed",
-    "finished",
-    "verified",
-    "finished_verified",
-    "finished_unverified",
-    "cycles_total",
-    "cycles_principle",
-    "cycles_detail",
-    "cycles_stepback",
-    "cycles_cleanup",
-    "cycles_waiting",
-    "cycles_finished",
-    "rollbacks",
-    "principle_ratio",
-    "oscillations",
-    "stepback_code_edits",
-    "baseline_missing_cycles",
-    "files",
-    "files_budget",
-    "depth",
-    "depth_budget",
-    "state_lines",
-    "state_lines_budget",
-    "within_budget",
-    "budget_violations",
-    "net_loc_delta",
-    "net_bytes_delta",
-    "lines_added",
-    "lines_deleted",
-    "disk_peak_pct",
-    "commits",
-    "elapsed_seconds",
-    "gpu_config",
-    "running",
-    "agents",
-    "error",
-    "last_exit_code",
-    "last_stop_reason",
-    "total_cycle_seconds",
-    "median_cycle_seconds",
-    "total_gpu_seconds",
-    "total_tokens_in",
-    "total_tokens_out",
+    "thread", "root", "status", "sealed", "finished", "verified",
+    "finished_verified", "finished_unverified",
+    "cycles_total", "cycles_principle", "cycles_detail", "cycles_stepback",
+    "cycles_cleanup", "cycles_waiting", "cycles_finished", "rollbacks",
+    "principle_ratio", "oscillations", "stepback_code_edits", "baseline_missing_cycles",
+    "files", "files_budget", "depth", "depth_budget", "state_lines", "state_lines_budget",
+    "within_budget", "budget_violations",
+    "net_loc_delta", "net_bytes_delta", "lines_added", "lines_deleted",
+    "disk_peak_pct", "commits", "elapsed_seconds", "gpu_config", "running", "agents",
+    "error", "last_exit_code", "last_stop_reason",
+    "total_cycle_seconds", "median_cycle_seconds", "total_gpu_seconds",
+    "total_tokens_in", "total_tokens_out",
 )
 
 
@@ -114,7 +75,7 @@ def _format_cycle_tokens(cycle: dict) -> str | None:
 
 
 def cmd_history(args, core) -> int:
-    if args.last < 0:
+    if isinstance(args.last, bool) or not isinstance(args.last, int) or args.last < 0:
         raise OpsError("--last must be >= 0")
     thread = core.Thread(args.home)
     cycles = thread.cycles()
@@ -521,8 +482,10 @@ def _compute_rollback_plan(
             )
             if lex == ".." or lex.startswith("../") or lex.startswith("/"):
                 raise OpsError(f"refusing to restore escaping symlink {rel} -> {link_target}")
-            lex_parts = [p.lower() for p in Path(lex).parts]
-            if lex.lower() in sealed_files_lower or ".loom" in lex_parts:
+            def _hits_protected_rel(rel_str: str) -> bool:
+                return rel_str.lower() in sealed_files_lower or ".loom" in [p.lower() for p in Path(rel_str).parts]
+
+            if _hits_protected_rel(lex):
                 raise OpsError(f"refusing to restore symlink targeting protected file {rel} -> {link_target}")
             target_hits_removed = ancestor_removed
             if not target_hits_removed:
@@ -542,11 +505,7 @@ def _compute_rollback_plan(
                 resolved_target = (dest.parent / link_path).resolve()
                 if not resolved_target.is_relative_to(thread_root_resolved):
                     raise OpsError(f"refusing to restore escaping symlink {rel} -> {link_target}")
-                target_rel_parts = [p.lower() for p in resolved_target.relative_to(thread_root_resolved).parts]
-                if (
-                    resolved_target.relative_to(thread_root_resolved).as_posix().lower() in sealed_files_lower
-                    or ".loom" in target_rel_parts
-                ):
+                if _hits_protected_rel(resolved_target.relative_to(thread_root_resolved).as_posix()):
                     raise OpsError(f"refusing to restore symlink targeting protected file {rel} -> {link_target}")
             needs = (
                 ancestor_removed
@@ -657,7 +616,7 @@ def cmd_rollback(args, core) -> int:
     cycles = thread.cycles()
     if not cycles:
         raise OpsError("no cycles recorded yet; nothing to roll back to")
-    if args.cycle < 1 or args.cycle > len(cycles):
+    if isinstance(args.cycle, bool) or not isinstance(args.cycle, int) or args.cycle < 1 or args.cycle > len(cycles):
         raise OpsError(f"cycle {args.cycle} out of range (1..{len(cycles)})")
 
     target_cycle = cycles[args.cycle - 1]
@@ -715,113 +674,105 @@ def cmd_rollback(args, core) -> int:
         "gpu_mode": "",
     })
     try:
-        with core._open_lockfile(thread.store / "done.lock") as done_handle:
-            fcntl.flock(done_handle.fileno(), fcntl.LOCK_EX)
-            try:
-                with core._open_lockfile(common_dir / "loom-commit.lock") as commit_handle:
-                    fcntl.flock(commit_handle.fileno(), fcntl.LOCK_EX)
+        with core._pool._exclusive_lock(thread.store / "done.lock"), \
+             core._pool._exclusive_lock(common_dir / "loom-commit.lock"):
+            has_head = _check_clean_index(git_bin, toplevel, core)
+
+            # Re-read cycles under locks to prevent TOCTOU.
+            cycles = thread.cycles()
+            if args.cycle > len(cycles):
+                raise OpsError(f"cycle {args.cycle} out of range (1..{len(cycles)})")
+            if str(cycles[args.cycle - 1].get("commit") or "").strip() != commit_sha:
+                raise OpsError(f"cycle {args.cycle} commit changed concurrently; retry rollback")
+            plan = _compute_rollback_plan(
+                git_bin, toplevel, thread_prefix, thread, config,
+                commit_sha, short_sha, has_head, core,
+            )
+            restore_list = plan["restore"]
+            remove_list = plan["remove"]
+            preserved_sealed = plan["preserved_sealed"]
+
+            # 1. Unlink post-N files and prune empty dirs strictly below thread.root.
+            for rel in remove_list:
+                dest = _verify_safe_thread_path(thread_root_resolved, rel, core)
+                if dest.is_symlink() or dest.is_file():
+                    dest.unlink()
+                parent = dest.parent
+                while parent != thread_root_resolved and parent.is_relative_to(thread_root_resolved):
                     try:
-                        has_head = _check_clean_index(git_bin, toplevel, core)
+                        parent.rmdir()
+                    except OSError:
+                        break
+                    parent = parent.parent
 
-                        # Re-read cycles under locks to prevent TOCTOU.
-                        cycles = thread.cycles()
-                        if args.cycle > len(cycles):
-                            raise OpsError(f"cycle {args.cycle} out of range (1..{len(cycles)})")
-                        if str(cycles[args.cycle - 1].get("commit") or "").strip() != commit_sha:
-                            raise OpsError(f"cycle {args.cycle} commit changed concurrently; retry rollback")
-                        plan = _compute_rollback_plan(
-                            git_bin, toplevel, thread_prefix, thread, config,
-                            commit_sha, short_sha, has_head, core,
+            # 2. Extract target bytes directly to worktree (never mutating .git/index).
+            for rel, _repo_rel, mode, data in restore_list:
+                dest = _verify_safe_thread_path(thread_root_resolved, rel, core)
+                cur = thread_root_resolved
+                for part in Path(rel).parts[:-1]:
+                    cur = cur / part
+                    if cur.is_symlink():
+                        bad = cur.relative_to(thread_root_resolved).as_posix()
+                        raise OpsError(f"refusing to write through symlink directory: {bad}")
+                    if cur.exists() and not cur.is_dir():
+                        bad = cur.relative_to(thread_root_resolved).as_posix()
+                        raise OpsError(f"cannot create directory over existing file: {bad}")
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                if dest.is_symlink():
+                    dest.unlink()
+                elif dest.is_dir():
+                    try:
+                        _remove_empty_dir_tree(dest, thread_root_resolved)
+                    except OSError:
+                        raise OpsError(
+                            f"cannot restore file {rel}: non-empty directory exists at path"
                         )
-                        restore_list = plan["restore"]
-                        remove_list = plan["remove"]
-                        preserved_sealed = plan["preserved_sealed"]
+                if mode == "120000":
+                    link_target = data.decode("utf-8", errors="surrogateescape")
+                    _atomic_replace_symlink(dest, link_target)
+                else:
+                    _atomic_write_bytes(dest, data, executable=(mode == "100755"), core=core)
 
-                        # 1. Unlink post-N files and prune empty dirs strictly below thread.root.
-                        for rel in remove_list:
-                            dest = _verify_safe_thread_path(thread_root_resolved, rel, core)
-                            if dest.is_symlink() or dest.is_file():
-                                dest.unlink()
-                            parent = dest.parent
-                            while parent != thread_root_resolved and parent.is_relative_to(thread_root_resolved):
-                                try:
-                                    parent.rmdir()
-                                except OSError:
-                                    break
-                                parent = parent.parent
+            # 3. Optional forward commit when auto_commit is enabled and files changed.
+            new_commit_sha, commit_warn = None, None
+            changed_files = bool(restore_list or remove_list)
+            if config["cycle"].get("auto_commit") and changed_files:
+                head_files = plan["head_files"]
+                restore_repo_paths: set[str] = {
+                    repo_rel for _rel, repo_rel, _mode, _data in restore_list
+                }
+                remove_repo_paths: set[str] = {
+                    (rel if thread_prefix == Path(".") else (thread_prefix / rel).as_posix())
+                    for rel in remove_list
+                    if rel in head_files
+                } - restore_repo_paths
+                new_commit_sha, commit_warn = _forward_commit_rollback(
+                    git_bin, toplevel, thread_prefix, thread, config,
+                    args.cycle, short_sha, restore_repo_paths, remove_repo_paths,
+                    has_head, core,
+                )
 
-                        # 2. Extract target bytes directly to worktree (never mutating .git/index).
-                        for rel, _repo_rel, mode, data in restore_list:
-                            dest = _verify_safe_thread_path(thread_root_resolved, rel, core)
-                            cur = thread_root_resolved
-                            for part in Path(rel).parts[:-1]:
-                                cur = cur / part
-                                if cur.is_symlink():
-                                    bad = cur.relative_to(thread_root_resolved).as_posix()
-                                    raise OpsError(f"refusing to write through symlink directory: {bad}")
-                                if cur.exists() and not cur.is_dir():
-                                    bad = cur.relative_to(thread_root_resolved).as_posix()
-                                    raise OpsError(f"cannot create directory over existing file: {bad}")
-                            dest.parent.mkdir(parents=True, exist_ok=True)
-                            if dest.is_symlink():
-                                dest.unlink()
-                            elif dest.is_dir():
-                                try:
-                                    _remove_empty_dir_tree(dest, thread_root_resolved)
-                                except OSError:
-                                    raise OpsError(
-                                        f"cannot restore file {rel}: non-empty directory exists at path"
-                                    )
-                            if mode == "120000":
-                                link_target = data.decode("utf-8", errors="surrogateescape")
-                                _atomic_replace_symlink(dest, link_target)
-                            else:
-                                _atomic_write_bytes(dest, data, executable=(mode == "100755"), core=core)
+            # 4. Append rollback record to cycles.jsonl (never truncate).
+            number = len(cycles) + 1
+            used_disk, _ = core.disk(thread.root)
+            record_commit = new_commit_sha or short_sha
+            entry = {
+                "n": number,
+                "ts": core.now(),
+                "kind": "rollback",
+                "rollback_to": args.cycle,
+                "target_commit": short_sha,
+                "commit": record_commit,
+                "note": f"Rolled back thread files to cycle {args.cycle} ({short_sha}).",
+                "disk": used_disk,
+                "next": core.next_step(thread),
+            }
+            core.append_jsonl(thread.store / "cycles.jsonl", entry)
 
-                        # 3. Optional forward commit when auto_commit is enabled and files changed.
-                        new_commit_sha, commit_warn = None, None
-                        changed_files = bool(restore_list or remove_list)
-                        if config["cycle"].get("auto_commit") and changed_files:
-                            head_files = plan["head_files"]
-                            restore_repo_paths: set[str] = {
-                                repo_rel for _rel, repo_rel, _mode, _data in restore_list
-                            }
-                            remove_repo_paths: set[str] = {
-                                (rel if thread_prefix == Path(".") else (thread_prefix / rel).as_posix())
-                                for rel in remove_list
-                                if rel in head_files
-                            } - restore_repo_paths
-                            new_commit_sha, commit_warn = _forward_commit_rollback(
-                                git_bin, toplevel, thread_prefix, thread, config,
-                                args.cycle, short_sha, restore_repo_paths, remove_repo_paths,
-                                has_head, core,
-                            )
-
-                        # 4. Append rollback record to cycles.jsonl (never truncate).
-                        number = len(cycles) + 1
-                        used_disk, _ = core.disk(thread.root)
-                        record_commit = new_commit_sha or short_sha
-                        entry = {
-                            "n": number,
-                            "ts": core.now(),
-                            "kind": "rollback",
-                            "rollback_to": args.cycle,
-                            "target_commit": short_sha,
-                            "commit": record_commit,
-                            "note": f"Rolled back thread files to cycle {args.cycle} ({short_sha}).",
-                            "disk": used_disk,
-                            "next": core.next_step(thread),
-                        }
-                        core.append_jsonl(thread.store / "cycles.jsonl", entry)
-
-                        # 5. Clear cleanup baseline, clear stale last_run, and refresh snapshot.json immediately.
-                        core.clear_cleanup_baseline(thread)
-                        core.clear_last_run(thread)
-                        core.save_snapshot(thread, core.take_snapshot(thread, cache_text=True))
-                    finally:
-                        fcntl.flock(commit_handle.fileno(), fcntl.LOCK_UN)
-            finally:
-                fcntl.flock(done_handle.fileno(), fcntl.LOCK_UN)
+            # 5. Clear cleanup baseline, clear stale last_run, and refresh snapshot.json immediately.
+            core.clear_cleanup_baseline(thread)
+            core.clear_last_run(thread)
+            core.save_snapshot(thread, core.take_snapshot(thread, cache_text=True))
     finally:
         lock.release()
 
@@ -898,35 +849,9 @@ def cmd_answer(args, core) -> int:
 
     thread = core.Thread(args.home)
     config = thread.config()
-    sealed = thread.seal()
-    if sealed != "sealed":
-        raise OpsError(
-            f"{core.CHARTER} is {sealed}; seal the thread with `loom seal` before running `loom answer`"
-        )
     state_path = thread.root / core.STATE
-    if state_path.is_symlink():
-        raise OpsError(f"{core.STATE} must be a regular file, not a symlink")
-    if not state_path.is_file():
-        raise OpsError(f"{core.STATE} is missing or empty; create it before running `loom answer`")
-    try:
-        initial_state_text = state_path.read_text(encoding="utf-8-sig")
-    except (UnicodeDecodeError, OSError) as exc:
-        raise OpsError(f"{core.STATE} could not be read: {exc}") from exc
-    if not initial_state_text.strip():
-        raise OpsError(f"{core.STATE} is missing or empty; create it before running `loom answer`")
 
-    cycles = thread.cycles()
-    lock = core.ThreadLock(thread)
-    lock.acquire({
-        "pid": os.getpid(),
-        "agent": "answer",
-        "started": core.now(),
-        "cycle": len(cycles) + 1,
-        "gpu": "",
-        "gpu_mode": "",
-    })
-    try:
-        # Re-validate under ThreadLock to avoid TOCTOU races.
+    def _load_sealed_state() -> str:
         sealed = thread.seal()
         if sealed != "sealed":
             raise OpsError(
@@ -934,12 +859,26 @@ def cmd_answer(args, core) -> int:
             )
         if state_path.is_symlink():
             raise OpsError(f"{core.STATE} must be a regular file, not a symlink")
+        if not state_path.is_file():
+            raise OpsError(f"{core.STATE} is missing or empty; create it before running `loom answer`")
         try:
-            state_text = state_path.read_text(encoding="utf-8-sig") if state_path.is_file() else ""
+            text = state_path.read_text(encoding="utf-8-sig")
         except (UnicodeDecodeError, OSError) as exc:
             raise OpsError(f"{core.STATE} could not be read: {exc}") from exc
-        if not state_text.strip():
+        if not text.strip():
             raise OpsError(f"{core.STATE} is missing or empty; create it before running `loom answer`")
+        return text
+
+    _load_sealed_state()
+    cycles = thread.cycles()
+    lock = core.ThreadLock(thread)
+    lock.acquire({
+        "pid": os.getpid(), "agent": "answer", "started": core.now(),
+        "cycle": len(cycles) + 1, "gpu": "", "gpu_mode": "",
+    })
+    try:
+        # Re-validate under ThreadLock to avoid TOCTOU races.
+        state_text = _load_sealed_state()
 
         cycles = thread.cycles()
         prev_next_hash = core.next_step(thread)
@@ -1045,35 +984,25 @@ def _as_int(value, default: int = 0) -> int:
 def _as_nonneg_int(value) -> int | None:
     if isinstance(value, bool) or value is None:
         return None
-    if isinstance(value, int):
-        return value if value >= 0 else None
     if isinstance(value, float):
-        return int(value) if math.isfinite(value) and value >= 0 and value == int(value) else None
-    if isinstance(value, str):
-        raw = value.strip()
-        if not raw:
-            return None
+        return int(value) if math.isfinite(value) and value >= 0 and value.is_integer() else None
+    if isinstance(value, (int, str)):
         try:
-            num = int(raw)
+            num = value if isinstance(value, int) else int(value.strip())
+            return num if num >= 0 else None
         except ValueError:
             return None
-        return num if num >= 0 else None
     return None
 
 
 def _as_float(value) -> float | None:
-    if isinstance(value, bool) or value is None:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
         return None
-    if isinstance(value, (int, float)):
-        num = float(value)
+    try:
+        num = float(value.strip() if isinstance(value, str) else value)
         return num if math.isfinite(num) and num >= 0.0 else None
-    if isinstance(value, str):
-        try:
-            num = float(value.strip())
-        except ValueError:
-            return None
-        return num if math.isfinite(num) and num >= 0.0 else None
-    return None
+    except ValueError:
+        return None
 
 
 def _concrete_gpu_count(raw_gpu, core) -> int:
@@ -1103,54 +1032,28 @@ def _parse_iso_ts(raw) -> _dt.datetime | None:
         return None
 
 
+_REPORT_ZERO_FIELDS = {
+    k: 0 for k in (
+        "cycles_total", "cycles_principle", "cycles_detail", "cycles_stepback",
+        "cycles_cleanup", "cycles_waiting", "cycles_finished", "rollbacks",
+        "oscillations", "stepback_code_edits", "baseline_missing_cycles",
+        "files", "files_budget", "depth", "depth_budget", "state_lines",
+        "state_lines_budget", "budget_violations", "net_loc_delta", "net_bytes_delta",
+        "lines_added", "lines_deleted", "disk_peak_pct", "commits", "elapsed_seconds",
+        "total_tokens_in", "total_tokens_out",
+    )
+}
+
+
 def _error_report_row(root: Path, exc: Exception) -> dict:
     return {
-        "thread": root.name,
-        "root": str(root),
-        "status": "error",
-        "sealed": "error",
-        "finished": False,
-        "verified": False,
-        "finished_verified": False,
-        "finished_unverified": False,
-        "cycles_total": 0,
-        "cycles_principle": 0,
-        "cycles_detail": 0,
-        "cycles_stepback": 0,
-        "cycles_cleanup": 0,
-        "cycles_waiting": 0,
-        "cycles_finished": 0,
-        "rollbacks": 0,
-        "principle_ratio": None,
-        "oscillations": 0,
-        "stepback_code_edits": 0,
-        "baseline_missing_cycles": 0,
-        "files": 0,
-        "files_budget": 0,
-        "depth": 0,
-        "depth_budget": 0,
-        "state_lines": 0,
-        "state_lines_budget": 0,
-        "within_budget": False,
-        "budget_violations": 0,
-        "net_loc_delta": 0,
-        "net_bytes_delta": 0,
-        "lines_added": 0,
-        "lines_deleted": 0,
-        "disk_peak_pct": 0,
-        "commits": 0,
-        "elapsed_seconds": 0,
-        "gpu_config": "",
-        "running": False,
-        "agents": [],
-        "error": str(exc),
-        "last_exit_code": None,
-        "last_stop_reason": "",
-        "total_cycle_seconds": 0.0,
-        "median_cycle_seconds": None,
-        "total_gpu_seconds": 0.0,
-        "total_tokens_in": 0,
-        "total_tokens_out": 0,
+        **_REPORT_ZERO_FIELDS,
+        "thread": root.name, "root": str(root), "status": "error", "sealed": "error",
+        "finished": False, "verified": False, "finished_verified": False,
+        "finished_unverified": False, "within_budget": False, "running": False,
+        "principle_ratio": None, "last_exit_code": None, "median_cycle_seconds": None,
+        "gpu_config": "", "agents": [], "error": str(exc), "last_stop_reason": "",
+        "total_cycle_seconds": 0.0, "total_gpu_seconds": 0.0,
     }
 
 
@@ -1189,15 +1092,7 @@ def _collect_thread_metrics(root: Path, core) -> tuple[dict, dict | None]:
     else:
         status = "idle"
 
-    kind_counts = {
-        "principle": 0,
-        "detail": 0,
-        "stepback": 0,
-        "cleanup": 0,
-        "waiting": 0,
-        "finished": 0,
-        "rollback": 0,
-    }
+    kind_counts = {k: 0 for k in ("principle", "detail", "stepback", "cleanup", "waiting", "finished", "rollback")}
     oscillations = 0
     work_nexts: list[str] = []
     stepback_code_edits = 0
@@ -1581,22 +1476,17 @@ def _doctor_resolve_target(args, core) -> tuple[Path, bool, object | None, str |
     return target_dir, target_is_dir, thread, explicit, explicit_missing, explicit_error
 
 
+def _chk(name: str, status: str, detail: str, **extra) -> dict:
+    return {"name": name, "status": status, "detail": detail, **extra}
+
+
 def _doctor_env_checks(target_dir: Path, target_is_dir: bool, thread, core) -> list[dict]:
-    checks: list[dict] = []
-
     ver = sys.version_info
-    checks.append({
-        "name": "python",
-        "status": "ok" if ver >= (3, 11) else "fail",
-        "detail": f"Python {ver.major}.{ver.minor}.{ver.micro}",
-    })
-
     git_bin = shutil.which("git")
-    checks.append({
-        "name": "git",
-        "status": "ok" if git_bin else "warn",
-        "detail": git_bin if git_bin else "git not found in PATH (auto_commit and rollback unavailable)",
-    })
+    checks = [
+        _chk("python", "ok" if ver >= (3, 11) else "fail", f"Python {ver.major}.{ver.minor}.{ver.micro}"),
+        _chk("git", "ok" if git_bin else "warn", git_bin or "git not found in PATH (auto_commit and rollback unavailable)"),
+    ]
 
     found_gpus = core.gpus()
     pool_base = thread.root if thread is not None else (target_dir if target_is_dir else Path.cwd())
@@ -1613,34 +1503,25 @@ def _doctor_env_checks(target_dir: Path, target_is_dir: bool, thread, core) -> l
     if not pool_ok:
         gpu_status, gpu_detail = "fail", pool_err
     elif found_gpus:
-        gpu_status = "ok"
-        gpu_detail = f"{len(found_gpus)} GPU(s) detected; pool_dir={pool_dir} ({active_leases} active lease(s))"
+        gpu_status, gpu_detail = "ok", f"{len(found_gpus)} GPU(s) detected; pool_dir={pool_dir} ({active_leases} active lease(s))"
     else:
-        gpu_status = "warn"
-        gpu_detail = f"no GPUs detected (CPU-only); pool_dir={pool_dir} ({active_leases} active lease(s))"
-    checks.append({
-        "name": "gpus", "status": gpu_status, "detail": gpu_detail,
-        "count": len(found_gpus), "active_leases": active_leases,
-    })
+        gpu_status, gpu_detail = "warn", f"no GPUs detected (CPU-only); pool_dir={pool_dir} ({active_leases} active lease(s))"
+    checks.append(_chk("gpus", gpu_status, gpu_detail, count=len(found_gpus), active_leases=active_leases))
 
     cds = core._agents.active_cooldowns()
     if cds:
         cd_parts = [f"{prov} ({int(math.ceil(info['remaining']))}s)" for prov, info in sorted(cds.items())]
-        checks.append({"name": "cooldowns", "status": "warn", "detail": ", ".join(cd_parts), "active": sorted(cds)})
+        checks.append(_chk("cooldowns", "warn", ", ".join(cd_parts), active=sorted(cds)))
     else:
-        checks.append({"name": "cooldowns", "status": "ok", "detail": "none active", "active": []})
+        checks.append(_chk("cooldowns", "ok", "none active", active=[]))
 
     cli_found = {name: bool(shutil.which(core._agents.CLI_PRESETS[name][0])) for name in CLI_NAMES}
     ready_clis = [name for name in CLI_NAMES if cli_found[name]]
-    checks.append({
-        "name": "clis",
-        "status": "ok" if ready_clis else "warn",
-        "detail": (
-            "found: " + ", ".join(ready_clis)
-            if ready_clis else "none found (checked: " + ", ".join(CLI_NAMES) + ")"
-        ),
-        "found": cli_found,
-    })
+    checks.append(_chk(
+        "clis", "ok" if ready_clis else "warn",
+        ("found: " + ", ".join(ready_clis)) if ready_clis else ("none found (checked: " + ", ".join(CLI_NAMES) + ")"),
+        found=cli_found,
+    ))
 
     # Env var NAMES + booleans ONLY — NEVER expose secret values or prefixes.
     api_env_set = {env_key: bool(os.environ.get(env_key, "").strip()) for env_key in API_ENV_NAMES}
@@ -1654,41 +1535,27 @@ def _doctor_env_checks(target_dir: Path, target_is_dir: bool, thread, core) -> l
         api_status, api_detail = "ok", "none set (CLI agents available)"
     else:
         api_status, api_detail = "warn", "none set (and no CLI agents found)"
-    checks.append({
-        "name": "apis", "status": api_status, "detail": api_detail,
-        "env": api_env_set, "local_api": local_api,
-    })
+    checks.append(_chk("apis", api_status, api_detail, env=api_env_set, local_api=local_api))
 
     raw_agents_file = os.environ.get("LOOM_AGENTS_FILE")
     agents_path = Path(raw_agents_file).expanduser() if raw_agents_file else Path.home() / ".loom" / "agents.toml"
     try:
         has_agents_file = agents_path.is_file()
     except OSError as exc:
-        checks.append({
-            "name": "user_aliases", "status": "fail",
-            "detail": f"{agents_path} could not be accessed: {exc}", "aliases": [],
-        })
+        checks.append(_chk("user_aliases", "fail", f"{agents_path} could not be accessed: {exc}", aliases=[]))
     else:
         if not has_agents_file:
-            checks.append({
-                "name": "user_aliases", "status": "ok",
-                "detail": f"{agents_path} not present (using built-ins)", "aliases": [],
-            })
+            checks.append(_chk("user_aliases", "ok", f"{agents_path} not present (using built-ins)", aliases=[]))
         else:
             try:
-                aliases = core._agents.load_user_aliases()
-                alias_names = sorted(str(k) for k in aliases)
-                sample = (", ".join(alias_names)) if alias_names else "none"
-                checks.append({
-                    "name": "user_aliases", "status": "ok",
-                    "detail": f"{agents_path} valid ({len(alias_names)} alias(es): {sample})",
-                    "aliases": alias_names,
-                })
+                alias_names = sorted(str(k) for k in core._agents.load_user_aliases())
+                checks.append(_chk(
+                    "user_aliases", "ok",
+                    f"{agents_path} valid ({len(alias_names)} alias(es): {', '.join(alias_names) or 'none'})",
+                    aliases=alias_names,
+                ))
             except (core._agents.AgentError, OSError) as exc:
-                checks.append({
-                    "name": "user_aliases", "status": "fail",
-                    "detail": _sanitize_alias_error(agents_path, exc), "aliases": [],
-                })
+                checks.append(_chk("user_aliases", "fail", _sanitize_alias_error(agents_path, exc), aliases=[]))
     return checks
 
 
@@ -1701,25 +1568,16 @@ def _doctor_hook_check(
     core,
 ) -> dict:
     try:
-        proj_path = core._hooks.resolve_settings_path("project", None, hook_home, client=client)
-        user_path = core._hooks.resolve_settings_path("user", None, hook_home, client=client)
-        proj_info = core._hooks.hooks_health(proj_path, client)
-        user_info = core._hooks.hooks_health(user_path, client)
+        proj_info = core._hooks.hooks_health(core._hooks.resolve_settings_path("project", None, hook_home, client=client), client)
+        user_info = core._hooks.hooks_health(core._hooks.resolve_settings_path("user", None, hook_home, client=client), client)
     except (core._hooks.HookError, OSError) as exc:
-        return {
-            "name": check_name, "status": "warn",
-            "detail": f"could not inspect hooks ({exc})",
-            "project": [], "user": [], "stale": [],
-        }
+        return _chk(check_name, "warn", f"could not inspect hooks ({exc})", project=[], user=[], stale=[])
     proj_events = list(proj_info.get("events") or [])
     user_events = list(user_info.get("events") or [])
     stale = sorted(set(proj_info.get("missing_scripts") or []) | set(user_info.get("missing_scripts") or []))
-    ready = ("PreToolUse" in proj_events and "Stop" in proj_events) or (
-        "PreToolUse" in user_events and "Stop" in user_events
-    )
+    ready = ("PreToolUse" in proj_events and "Stop" in proj_events) or ("PreToolUse" in user_events and "Stop" in user_events)
     if stale:
-        status = "warn"
-        detail = f"stale hook script missing on disk ({', '.join(stale)}); re-run `{reinstall_cmd}`"
+        status, detail = "warn", f"stale hook script missing on disk ({', '.join(stale)}); re-run `{reinstall_cmd}`"
     elif ready:
         where = [
             *([] if not proj_events else [f"project ({', '.join(proj_events)})"]),
@@ -1728,10 +1586,7 @@ def _doctor_hook_check(
         status, detail = "ok", "installed: " + "; ".join(where)
     else:
         status, detail = "warn", f"not installed (optional: run `{reinstall_cmd}` for {label})"
-    return {
-        "name": check_name, "status": status, "detail": detail,
-        "project": proj_events, "user": user_events, "stale": stale,
-    }
+    return _chk(check_name, status, detail, project=proj_events, user=user_events, stale=stale)
 
 
 def _doctor_thread_checks(
@@ -1742,9 +1597,9 @@ def _doctor_thread_checks(
     core,
 ) -> list[dict]:
     if explicit_missing:
-        return [{"name": "thread_config", "status": "fail", "detail": f"folder not found: {explicit}"}]
+        return [_chk("thread_config", "fail", f"folder not found: {explicit}")]
     if explicit_error:
-        return [{"name": "thread_config", "status": "fail", "detail": explicit_error}]
+        return [_chk("thread_config", "fail", explicit_error)]
     if thread is None:
         return []
 
@@ -1754,36 +1609,32 @@ def _doctor_thread_checks(
         thread.config()
         thread.cycles()
         config_ok = True
-        checks.append({"name": "thread_config", "status": "ok", "detail": f"{core.CONFIG} and cycles.jsonl valid"})
+        checks.append(_chk("thread_config", "ok", f"{core.CONFIG} and cycles.jsonl valid"))
     except (core.LoomError, OSError) as exc:
-        checks.append({"name": "thread_config", "status": "fail", "detail": str(exc)})
+        checks.append(_chk("thread_config", "fail", str(exc)))
 
     try:
         sealed = thread.seal()
         if sealed == "sealed":
-            checks.append({"name": "thread_seal", "status": "ok", "detail": f"{core.CHARTER} and {core.CONFIG} sealed"})
+            checks.append(_chk("thread_seal", "ok", f"{core.CHARTER} and {core.CONFIG} sealed"))
         elif sealed == "unsealed":
-            checks.append({"name": "thread_seal", "status": "warn", "detail": "not sealed yet (run `loom seal`)"})
+            checks.append(_chk("thread_seal", "warn", "not sealed yet (run `loom seal`)"))
         else:
-            checks.append({"name": "thread_seal", "status": "fail", "detail": f"{core.CHARTER} or {core.CONFIG} changed after sealing"})
+            checks.append(_chk("thread_seal", "fail", f"{core.CHARTER} or {core.CONFIG} changed after sealing"))
     except (core.LoomError, OSError) as exc:
-        checks.append({"name": "thread_seal", "status": "fail", "detail": str(exc)})
+        checks.append(_chk("thread_seal", "fail", str(exc)))
 
     if config_ok:
         try:
             rep = core.inspect(thread)
             if rep["disk"] >= rep["stop_at"]:
-                checks.append({
-                    "name": "thread_budget", "status": "fail",
-                    "detail": f"disk {rep['disk']}% >= stop_at {rep['stop_at']}%",
-                })
+                checks.append(_chk("thread_budget", "fail", f"disk {rep['disk']}% >= stop_at {rep['stop_at']}%"))
             elif rep["budget_problems"] or rep["disk_problems"]:
-                probs = rep["budget_problems"] + rep["disk_problems"]
-                checks.append({"name": "thread_budget", "status": "warn", "detail": "; ".join(probs)})
+                checks.append(_chk("thread_budget", "warn", "; ".join(rep["budget_problems"] + rep["disk_problems"])))
             else:
-                checks.append({"name": "thread_budget", "status": "ok", "detail": rep["facts"]})
+                checks.append(_chk("thread_budget", "ok", rep["facts"]))
         except (core.LoomError, OSError) as exc:
-            checks.append({"name": "thread_budget", "status": "fail", "detail": str(exc)})
+            checks.append(_chk("thread_budget", "fail", str(exc)))
 
     live = core.running_info(thread)
     try:
@@ -1791,11 +1642,11 @@ def _doctor_thread_checks(
     except OSError:
         stop_present = False
     if live is not None:
-        checks.append({"name": "thread_lock", "status": "ok", "detail": f"active runner ({core._format_runner_info(live)})"})
+        checks.append(_chk("thread_lock", "ok", f"active runner ({core._format_runner_info(live)})"))
     elif stop_present:
-        checks.append({"name": "thread_lock", "status": "warn", "detail": ".loom/STOP present (cleared on next `loom run`)"})
+        checks.append(_chk("thread_lock", "warn", ".loom/STOP present (cleared on next `loom run`)"))
     else:
-        checks.append({"name": "thread_lock", "status": "ok", "detail": "idle (no active runner lock)"})
+        checks.append(_chk("thread_lock", "ok", "idle (no active runner lock)"))
     return checks
 
 
@@ -1841,65 +1692,29 @@ def register(sub, parents=None, core=None) -> None:
         raise OpsError("ops.register requires live core module")
     shared = list(parents or [])
 
-    cmd = sub.add_parser(
-        "history",
-        aliases=["log"],
-        parents=shared,
-        help="show chronological cycle history",
-    )
-    cmd.add_argument(
-        "--last",
-        type=int,
-        default=20,
-        metavar="N",
-        help="show last N cycles (0 = all; default 20)",
-    )
+    cmd = sub.add_parser("history", aliases=["log"], parents=shared, help="show chronological cycle history")
+    cmd.add_argument("--last", type=int, default=20, metavar="N", help="show last N cycles (0 = all; default 20)")
     cmd.add_argument("--json", action="store_true", help="emit cycle records as a JSON array")
     cmd.set_defaults(func=lambda args, _c=core: cmd_history(args, _c))
 
-    cmd = sub.add_parser(
-        "rollback",
-        parents=shared,
-        help="restore thread files to cycle N's git checkpoint (thread-scoped)",
-    )
+    cmd = sub.add_parser("rollback", parents=shared, help="restore thread files to cycle N's git checkpoint (thread-scoped)")
     cmd.add_argument("cycle", type=int, metavar="N", help="1-based cycle number to restore")
-    cmd.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="preview files to restore/remove without modifying disk",
-    )
+    cmd.add_argument("--dry-run", action="store_true", help="preview files to restore/remove without modifying disk")
     cmd.set_defaults(func=lambda args, _c=core: cmd_rollback(args, _c))
 
-    cmd = sub.add_parser(
-        "answer",
-        parents=shared,
-        help="record researcher decision in STATE.md and unblock a waiting thread",
-    )
-    cmd.add_argument(
-        "--next",
-        dest="next_step",
-        metavar="STEP",
-        help="explicit replacement text for `## Next` in STATE.md",
-    )
+    cmd = sub.add_parser("answer", parents=shared, help="record researcher decision in STATE.md and unblock a waiting thread")
+    cmd.add_argument("--next", dest="next_step", metavar="STEP", help="explicit replacement text for `## Next` in STATE.md")
     cmd.add_argument("message", help="researcher answer or decision to record")
     cmd.set_defaults(func=lambda args, _c=core: cmd_answer(args, _c))
 
-    cmd = sub.add_parser(
-        "report",
-        parents=shared,
-        help="portfolio metrics table, JSON, or CSV",
-    )
+    cmd = sub.add_parser("report", parents=shared, help="portfolio metrics table, JSON, or CSV")
     fmt = cmd.add_mutually_exclusive_group()
     fmt.add_argument("--json", action="store_true", help="emit machine-readable JSON report")
     fmt.add_argument("--csv", action="store_true", help="emit fixed-column CSV rows")
     cmd.add_argument("folders", nargs="*", help="threads, or folders that contain threads")
     cmd.set_defaults(func=lambda args, _c=core: cmd_report(args, _c))
 
-    cmd = sub.add_parser(
-        "doctor",
-        parents=shared,
-        help="check environment, GPUs, agents, hooks, and thread health",
-    )
+    cmd = sub.add_parser("doctor", parents=shared, help="check environment, GPUs, agents, hooks, and thread health")
     cmd.add_argument("folder", nargs="?", help="optional thread folder (default: --home or cwd)")
     cmd.add_argument("--json", action="store_true", help="emit machine-readable JSON diagnostics")
     cmd.set_defaults(func=lambda args, _c=core: cmd_doctor(args, _c))
