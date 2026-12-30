@@ -3867,13 +3867,27 @@ class TestUpGpuMixAndWatchNonTty(LoomOpsTestBase):
             # Real piped subprocess emits >= 2 frames with zero ANSI escape sequences.
             proc = subprocess.Popen(
                 [sys.executable, str(LOOM_SCRIPT), "watch", "--interval", "0.1", str(t)],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
                 env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "TERM": "xterm-256color"},
             )
             try:
-                time.sleep(0.35)
+                assert proc.stdout is not None
+                chunks = bytearray()
+                deadline = time.monotonic() + 10.0
+                while time.monotonic() < deadline and chunks.count(b"Loom watch") < 2:
+                    rem = max(0.0, deadline - time.monotonic())
+                    ready, _, _ = select.select([proc.stdout], [], [], min(0.1, rem))
+                    if ready:
+                        part = proc.stdout.read(4096)
+                        if not part:
+                            break
+                        chunks.extend(part)
+                    elif proc.poll() is not None:
+                        break
                 proc.terminate()
-                out_pipe, err_pipe = proc.communicate(timeout=5.0)
+                rem_out, err_bytes = proc.communicate(timeout=10.0)
+                out_pipe = (bytes(chunks) + rem_out).decode("utf-8", errors="replace")
+                err_pipe = err_bytes.decode("utf-8", errors="replace")
                 self.assertEqual(proc.returncode, 0, out_pipe + err_pipe)
                 self.assertNotIn("\x1b", out_pipe)
                 self.assertGreaterEqual(out_pipe.count("Loom watch"), 2)

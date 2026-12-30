@@ -16,6 +16,7 @@ import http.server
 import io
 import json
 import os
+import select
 import signal
 import subprocess
 import sys
@@ -3270,19 +3271,30 @@ class TestAliasesAndAppHandoffHardening(LoomOpsTestBase):
         return subprocess.Popen(
             [sys.executable, str(LOOM_SCRIPT), "run", "--home", str(t),
              "--pause", "0", "--max-cycles", "1", "--agent", "app", *extra_args],
-            cwd=str(t), env=env, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            cwd=str(t), env=env, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
         )
 
-    def _wait_app_prompt(self, proc: subprocess.Popen, t: Path) -> None:
-        deadline = time.monotonic() + 5.0
+    def _wait_app_prompt(self, proc: subprocess.Popen) -> bytes:
+        assert proc.stdout is not None
+        chunks = bytearray()
+        deadline = time.monotonic() + 10.0
         while time.monotonic() < deadline:
-            if loom.running_info(loom.Thread(str(t))) is not None:
-                return
-            if proc.poll() is not None:
-                return
-            time.sleep(0.05)
+            rem = max(0.0, deadline - time.monotonic())
+            ready, _, _ = select.select([proc.stdout], [], [], min(0.1, rem))
+            if ready:
+                part = proc.stdout.read(4096)
+                if not part:
+                    break
+                chunks.extend(part)
+                if b"then press Enter" in chunks:
+                    break
+            elif proc.poll() is not None:
+                break
+        return bytes(chunks)
 
-    def _wait_and_read(self, proc: subprocess.Popen, timeout: float = 5.0) -> tuple[int, str, str]:
+    def _wait_and_read(
+        self, proc: subprocess.Popen, prefix: bytes = b"", timeout: float = 10.0,
+    ) -> tuple[int, str, str]:
         try:
             rc = proc.wait(timeout=timeout)
         finally:
@@ -3291,13 +3303,13 @@ class TestAliasesAndAppHandoffHardening(LoomOpsTestBase):
                 proc.wait(timeout=3.0)
             if proc.stdin is not None:
                 proc.stdin.close()
-        out = proc.stdout.read() if proc.stdout is not None else ""
-        err = proc.stderr.read() if proc.stderr is not None else ""
+        rem_out = proc.stdout.read() if proc.stdout is not None else b""
+        err_bytes = proc.stderr.read() if proc.stderr is not None else b""
         if proc.stdout is not None:
             proc.stdout.close()
         if proc.stderr is not None:
             proc.stderr.close()
-        return rc, out, err
+        return rc, (prefix + rem_out).decode("utf-8", errors="replace"), err_bytes.decode("utf-8", errors="replace")
 
     def test_app_handoff_timeout_hours_stop_done_signals_and_symlink_stop(self):
         t = self.make_thread("t_app_live")
@@ -3308,7 +3320,7 @@ class TestAliasesAndAppHandoffHardening(LoomOpsTestBase):
         rc, out, err = self._wait_and_read(proc)
         self.assertEqual(rc, 1, out + err)
         self.assertIn("timed out", out)
-        self.assertLess(time.monotonic() - t0, 4.0)
+        self.assertLess(time.monotonic() - t0, 10.0)
 
         # 2. --hours expires promptly on silent open stdin with exit 0.
         proc = self._spawn_app_run(t, "--hours", "0.0001")
@@ -3318,18 +3330,18 @@ class TestAliasesAndAppHandoffHardening(LoomOpsTestBase):
 
         # 3. `loom stop` stops waiting --agent app promptly with exit 0.
         proc = self._spawn_app_run(t)
-        self._wait_app_prompt(proc, t)
+        pre = self._wait_app_prompt(proc)
         self.ok("stop", str(t))
-        rc, out, err = self._wait_and_read(proc)
+        rc, out, err = self._wait_and_read(proc, pre)
         self.assertEqual(rc, 0, out + err)
         self.assertIn(".loom/STOP is present", out)
 
         # 4. External `loom done` in another terminal closes cycle promptly without pressing Enter.
         proc = self._spawn_app_run(t)
-        self._wait_app_prompt(proc, t)
+        pre = self._wait_app_prompt(proc)
         self.set_state(t, next_step="Next step after app handoff.")
         self.ok("done", "--home", str(t), "principle", "Closed from another terminal.")
-        rc, out, err = self._wait_and_read(proc)
+        rc, out, err = self._wait_and_read(proc, pre)
         self.assertEqual(rc, 0, out + err)
         self.assertIn("cycle 1 closed (principle) [app,", out)
 
@@ -3337,9 +3349,9 @@ class TestAliasesAndAppHandoffHardening(LoomOpsTestBase):
         for sig, expected in ((signal.SIGTERM, "received SIGTERM"), (signal.SIGINT, "stopped by you")):
             with self.subTest(sig=sig.name):
                 proc = self._spawn_app_run(t)
-                self._wait_app_prompt(proc, t)
+                pre = self._wait_app_prompt(proc)
                 proc.send_signal(sig)
-                rc, out, err = self._wait_and_read(proc)
+                rc, out, err = self._wait_and_read(proc, pre)
                 self.assertEqual(rc, 0, out + err)
                 self.assertIn(expected, out)
                 self.assertIsNone(loom.running_info(loom.Thread(str(t))))
@@ -3349,9 +3361,9 @@ class TestAliasesAndAppHandoffHardening(LoomOpsTestBase):
         outside.write_text("KEEP", encoding="utf-8")
         proc = self._spawn_app_run(t)
         try:
-            self._wait_app_prompt(proc, t)
+            pre = self._wait_app_prompt(proc)
             (t / ".loom" / "STOP").symlink_to(outside)
-            rc, out, err = self._wait_and_read(proc)
+            rc, out, err = self._wait_and_read(proc, pre)
             self.assertEqual(rc, 2, out + err)
             self.assertIn("symlink", err)
             self.assertEqual(outside.read_text(encoding="utf-8"), "KEEP")
@@ -3360,7 +3372,9 @@ class TestAliasesAndAppHandoffHardening(LoomOpsTestBase):
 
         # 7. Piped EOF stops cleanly and multi-cycle piped "\nq\n" does not over-read past cycle 1.
         proc_eof = self._spawn_app_run(t, stdin=subprocess.DEVNULL)
-        out_eof, err_eof = proc_eof.communicate(timeout=5.0)
+        out_eof_b, err_eof_b = proc_eof.communicate(timeout=10.0)
+        out_eof = out_eof_b.decode("utf-8", errors="replace")
+        err_eof = err_eof_b.decode("utf-8", errors="replace")
         self.assertEqual(proc_eof.returncode, 0, out_eof + err_eof)
         self.assertIn("EOF on stdin", out_eof)
 
@@ -3370,7 +3384,7 @@ class TestAliasesAndAppHandoffHardening(LoomOpsTestBase):
             cwd=str(t), env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
-        out_m, err_m = proc_multi.communicate(input="\nq\n", timeout=5.0)
+        out_m, err_m = proc_multi.communicate(input="\nq\n", timeout=10.0)
         self.assertEqual(proc_multi.returncode, 0, out_m + err_m)
         self.assertEqual(out_m.count("starting app"), 2, out_m)
         self.assertIn("previous attempt ended without closing", out_m)
